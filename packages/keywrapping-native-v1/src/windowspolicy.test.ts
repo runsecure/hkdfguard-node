@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import { UntrustedError } from './errors.js';
 import {
   ACE_FLAG_INHERIT_ONLY, AceType, PE_FILE_DLL, PeMachine, Rights, WIN_CODE_SIGNING_EKU, WIN_EXPECTED_PROFILE_EKU, WIN_EXPECTED_PUBLISHER,
-  WIN_EXPECTED_ROOT_SHA256, WIN_GUARDED_RIGHTS, WIN_GUARDED_ROOT_RIGHTS, winReadPeHeader, winRequireMinimumVersion, winRevocationDecision, winVerifyImageKind, winVerifyLoadedModule, winVerifySignerIdentity,
+  WIN_EXPECTED_ROOT_SHA256, WIN_GUARDED_RIGHTS, WIN_MINIMUM_LIBRARY_VERSION, WIN_GUARDED_ROOT_RIGHTS, winReadPeHeader, winRequireMinimumVersion, winRevocationDecision, winVerifyImageKind, winVerifyLoadedModule, winVerifySignerIdentity,
   winVerifyTrustedOnly, type WinAce, type WinSecurity,
 } from './windowspolicy.js';
 
@@ -28,7 +28,7 @@ describe('Windows ACLs', () => {
   });
 
   it('refuse any write right for an untrusted principal', () => {
-    for (const right of [Rights.writeData, Rights.appendData, Rights.writeExtendedAttributes, Rights.deleteChild, Rights.delete, Rights.writeDac, Rights.writeOwner, 0x001301bf, Rights.genericAll, Rights.genericWrite]) {
+    for (const right of [Rights.writeData, Rights.appendData, Rights.writeExtendedAttributes, Rights.writeAttributes, Rights.deleteChild, Rights.delete, Rights.writeDac, Rights.writeOwner, 0x001301bf, Rights.genericAll, Rights.genericWrite]) {
       untrusted(() => verifyTrustedOnly(security(ADMINISTRATORS, allow(USERS, right))), USERS);
     }
   });
@@ -129,13 +129,14 @@ describe('winRevocationDecision', () => {
 
 describe('winRequireMinimumVersion', () => {
   it('accepts the minimum or later', () => {
-    for (const version of [[0, 9, 0], [0, 9, 1], [0, 10, 0], [1, 0, 0]] as const) {
+    assert.deepEqual(WIN_MINIMUM_LIBRARY_VERSION, [0, 9, 2]);
+    for (const version of [[0, 9, 2], [0, 9, 3], [0, 10, 0], [1, 0, 0]] as const) {
       assert.doesNotThrow(() => winRequireMinimumVersion('test', version), version.join('.'));
     }
   });
 
   it('refuses an older version, or none at all', () => {
-    for (const version of [[0, 8, 9], [0, 8, 65535], [0, 0, 0]] as const) {
+    for (const version of [[0, 9, 1], [0, 9, 0], [0, 8, 65535], [0, 0, 0]] as const) {
       assert.throws(() => winRequireMinimumVersion('test', version), (e: unknown) => e instanceof UntrustedError && e.message.includes('older than the minimum'), version.join('.'));
     }
     assert.throws(() => winRequireMinimumVersion('test', null), (e: unknown) => e instanceof UntrustedError && e.message.includes('no readable version resource'));

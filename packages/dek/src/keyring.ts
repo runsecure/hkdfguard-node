@@ -4,6 +4,7 @@ import {
 } from '@runsecure/hkdfguard-abstractions';
 import { AttributeNames, HkdfGuardLog, HkdfGuardTelemetry, recordException, SpanNames, type Logger } from '@runsecure/hkdfguard-diagnostics';
 import { DefaultFormatProvider } from './format.js';
+import { quietly } from './quietly.js';
 
 /** An add for a version that is already registered. */
 export class DuplicateVersionError extends HkdfGuardError {
@@ -64,7 +65,9 @@ export class KeyRing implements KeyRingContract {
 
   /**
    * Registers `key` for `version`; a version higher than every one registered becomes current. On
-   * success the ring owns `key`; on failure ownership stays with the caller.
+   * success the ring owns `key`; on failure ownership stays with the caller. Telemetry can't make a
+   * successful add fail (withSpan and logSensitiveOperation never throw the tracer's errors), so a
+   * caller that closes a key whose add failed never closes one the ring holds.
    *
    * @throws DuplicateVersionError, InvalidArgumentError (not a 32-bit integer), ClosedError
    */
@@ -198,8 +201,16 @@ export class Rotation {
     return this.#inFlight;
   }
 
+  // Every call into the tracer or the logger is made quietly: they are the application's code, and
+  // one that throws must not stop a rotation, leave an unadded key unreleased, or stop retirement.
   async #rotateOnce(): Promise<boolean> {
-    const span = HkdfGuardTelemetry.dataProtection.tracer.startSpan(SpanNames.dataProtection.keyRingRotateEphemeral);
+    let span: ReturnType<typeof HkdfGuardTelemetry.dataProtection.tracer.startSpan> | undefined;
+    quietly(() => { span = HkdfGuardTelemetry.dataProtection.tracer.startSpan(SpanNames.dataProtection.keyRingRotateEphemeral); });
+    const failed = (current: number, error: unknown): false => {
+      quietly(() => recordException(span, error));
+      quietly(() => HkdfGuardLog.ephemeralKeyRotationFailed(this.logger, current, error));
+      return false;
+    };
     try {
       let current = 0;
       try {
@@ -208,9 +219,7 @@ export class Rotation {
           throw new InvalidArgumentError(`Version ${current} is current, so there is no higher version to rotate to; the current key stays in use.`, 'ERR_HKDFGUARD_VERSION_OUT_OF_RANGE');
         }
       } catch (error) {
-        recordException(span, error);
-        HkdfGuardLog.ephemeralKeyRotationFailed(this.logger, current, error);
-        return false;
+        return failed(current, error);
       }
 
       const next = current + 1;
@@ -222,18 +231,16 @@ export class Rotation {
         // Not added, so not owned by the ring: release its revealed key here.
         if (isClosable(key)) await Promise.resolve(key.close()).catch(() => undefined);
         if (this.#shutdown.signal.aborted) return false;
-        recordException(span, error);
-        HkdfGuardLog.ephemeralKeyRotationFailed(this.logger, current, error);
-        return false;
+        return failed(current, error);
       }
 
       this.ephemeral.add(next);
-      span.setAttribute(AttributeNames.keyVersion, next);
-      HkdfGuardLog.ephemeralKeyRotated(this.logger, next);
+      quietly(() => span?.setAttribute(AttributeNames.keyVersion, next));
+      quietly(() => HkdfGuardLog.ephemeralKeyRotated(this.logger, next));
       await this.retire(performance.now());
       return true;
     } finally {
-      span.end();
+      quietly(() => span?.end());
     }
   }
 
@@ -253,10 +260,10 @@ export class Rotation {
       this.supersededAt.delete(version);
       this.ephemeral.delete(version);
       try {
-        if (await this.ring.remove(version)) HkdfGuardLog.ephemeralKeyRetired(this.logger, version);
+        if (await this.ring.remove(version)) quietly(() => HkdfGuardLog.ephemeralKeyRetired(this.logger, version));
       } catch (error) {
         // Already out of the ring; a failure to release it must not stop the rotation.
-        HkdfGuardLog.ephemeralKeyRetirementFailed(this.logger, version, error);
+        quietly(() => HkdfGuardLog.ephemeralKeyRetirementFailed(this.logger, version, error));
       }
     }
   }

@@ -46,6 +46,8 @@ export const Rights = {
   appendData: 0x00000004,
   writeExtendedAttributes: 0x00000010,
   deleteChild: 0x00000040,
+  /** FILE_WRITE_ATTRIBUTES: also enough for NTFS to make an empty folder a junction. */
+  writeAttributes: 0x00000100,
   delete: 0x00010000,
   writeDac: 0x00040000,
   writeOwner: 0x00080000,
@@ -54,7 +56,7 @@ export const Rights = {
 } as const;
 
 /** Any right that lets a principal change what this path loads; generic bits too, since an ACE can carry them unmapped. */
-export const WIN_GUARDED_RIGHTS = Rights.writeData | Rights.appendData | Rights.writeExtendedAttributes | Rights.deleteChild
+export const WIN_GUARDED_RIGHTS = Rights.writeData | Rights.appendData | Rights.writeExtendedAttributes | Rights.writeAttributes | Rights.deleteChild
   | Rights.delete | Rights.writeDac | Rights.writeOwner | Rights.genericAll | Rights.genericWrite;
 
 /** On the drive root, only what lets a principal rename or delete an entry directly beneath it. */
@@ -129,10 +131,10 @@ export function winRevocationDecision(path: string, status: number): void {
 }
 
 /**
- * The oldest Windows native library release this package loads ([major, minor, patch]): 0.9.0, the
- * first to carry a version resource. Raise it when a release fixes a security issue.
+ * The oldest Windows native library release this package loads ([major, minor, patch]): 0.9.2. (0.9.0
+ * was the first to carry a version resource.) Raise it when a release fixes a security issue.
  */
-export const WIN_MINIMUM_LIBRARY_VERSION: readonly [number, number, number] = [0, 9, 0];
+export const WIN_MINIMUM_LIBRARY_VERSION: readonly [number, number, number] = [0, 9, 2];
 
 /**
  * Refuses a library whose file version - [major, minor, patch] from its signed version resource, or

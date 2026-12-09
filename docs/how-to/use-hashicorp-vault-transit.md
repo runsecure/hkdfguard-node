@@ -140,8 +140,9 @@ npm install @runsecure/hkdfguard-keywrapping-hashicorpvault @runsecure/hkdfguard
 
 The package has no third-party dependency. It brings `@runsecure/hkdfguard-securefile`, which on
 Windows compiles a small C add-on when it is installed - so installing on Windows needs Python 3 and
-Visual Studio Build Tools, as `@runsecure/hkdfguard-keywrapping-native-v1` does. Nothing is compiled
-on Linux or macOS.
+Visual Studio Build Tools, as `@runsecure/hkdfguard-keywrapping-native-v1` does. On Linux and macOS
+it compiles one too, to read access control lists, which Node can't: installing there needs Python 3
+and a C compiler (`build-essential` on Debian and Ubuntu, the Xcode command line tools on macOS).
 
 ```ts
 import { HashiCorpVaultTransitKeyWrapper } from '@runsecure/hkdfguard-keywrapping-hashicorpvault';
@@ -151,7 +152,10 @@ const wrapper = new HashiCorpVaultTransitKeyWrapper('https://vault.example.com:8
 ```
 
 - **The address must be https**, except on a loopback address (a local Vault Agent or dev server):
-  every request carries a token, and wrap and unwrap carry plaintext DEKs. A path is kept as a
+  every request carries a token, and wrap and unwrap carry plaintext DEKs. `http://localhost` connects to
+  127.0.0.1, never to whichever address a resolver gives the name; a Vault listening only on IPv6
+  loopback is `http://[::1]:8200`. Loopback http trusts the machine: with nothing listening on the
+  port (the agent stopped, say), any local account can listen there and be sent the token. A path is kept as a
   prefix, for Vault behind a reverse proxy. Node never follows a redirect, which would carry the
   token elsewhere; a redirect is reported as an error.
 - **The context** is bound into every wrapped DEK as Vault's `associated_data` and must be given
@@ -174,22 +178,79 @@ The options set a mount other than `transit`, a Vault Enterprise namespace, the 
 (`timeoutMs`, 30 seconds), and retries: a request that gets no answer, loses its connection, times
 out, or is answered 429 or a 5xx other than 501 is retried 3 times by default (`retryCount`, 3-10),
 waiting 200 ms (`retryDelayMs`) and doubling, up to 10 seconds, plus up to 100 ms of jitter. To
-trust a private CA, or present a client certificate, supply an `https.Agent`:
+trust a private CA, or present a client certificate (Vault's cert auth method, or a Vault requiring
+mutual TLS), give `tls`, a `VaultTlsOptions` - the same settings the .NET, Java and Python wrappers
+and Vault's own `VAULT_CACERT`, `VAULT_CLIENT_CERT`, `VAULT_CLIENT_KEY` and `VAULT_TLS_SERVER_NAME`
+take:
 
 ```ts
-import { readFileSync } from 'node:fs';
-import { Agent } from 'node:https';
-
-const agent = new Agent({ ca: readFileSync('vault-ca.pem'), keepAlive: true });
 const wrapper = new HashiCorpVaultTransitKeyWrapper('https://vault.example.com:8200', 'myapp-kek', token, {
   context: 'com.example.myapp',
   mountPath: 'transit/team-a',
   namespace: 'team-a/prod',
-  agent,
+  tls: {
+    serverCertificateFile: '/etc/myapp/vault-ca.pem',
+    clientCertificateFile: '/etc/myapp/myapp.pem',
+    clientCertificateKeyFile: '/etc/myapp/myapp-key.pem',
+    // fileTrust: new KeyFileTrust({ ... }) - the account that deploys these files, besides administrators
+  },
 });
 ```
 
-An agent that is a proxy sends the token and the DEKs through it.
+Each file is read through `readTrustedFile` (`@runsecure/hkdfguard-securefile`) and refused unless
+it, and every folder above it, is owned by an administrator or a principal in `fileTrust`
+(administrators only by default) and writable by no one else: whoever could replace the CA file
+could point the wrapper at a server of their own, and be handed every DEK it wraps.
+
+### Certificates in a password-protected key store
+
+The CA certificates and the client key can come from PKCS#12 stores instead: a trust store in place
+of the PEM CA certificates, a client key store in place of the PEM certificate and key. A store's
+password is never held in the clear. Protect it once with a protector on a key ring, and give the
+options the result and that protector:
+
+```ts
+import { VaultTlsOptions } from '@runsecure/hkdfguard-keywrapping-hashicorpvault';
+
+const protector = keyRing.createProtector(VaultTlsOptions.PASSWORD_PURPOSE);
+const password = VaultTlsOptions.protectPassword(protector, process.env.MYAPP_KEYSTORE_PASSWORD!);
+
+const tls: VaultTlsOptions = {
+  trustStoreFile: 'vault-trust.p12', trustStorePassword: password,
+  clientKeyStoreFile: 'myapp.p12', clientKeyStorePassword: password,
+  clientKeyStoreAlias: 'myapp', // only if the store holds several keys
+  passwordProtector: protector,
+};
+```
+
+Store `password` - the protected form - in your configuration, not the password. The stores are read
+once, when the wrapper is created, into one TLS secure context every connection shares: each
+password is decrypted into a buffer only while its store is read, and zeroed at once. A password
+that `protector` didn't protect is refused without being quoted. The alias is matched ignoring case,
+as Java's PKCS#12 key store does.
+
+Some things to know:
+
+- The key ring that protects the password can't be the one this wrapper unwraps keys for, since that
+  ring isn't built until the wrapper exists. Use an earlier ring - for example one whose wrapper is
+  the native platform's - or pass PEM files, protected by file permissions, instead.
+- Only PKCS#12 is read. A JKS or JCEKS store is refused; convert one with
+  `keytool -importkeystore -srckeystore myapp.jks -destkeystore myapp.p12 -deststoretype PKCS12`.
+- Node's own `pfx` option takes the password only as a string, which JavaScript can't erase, and
+  presents only the first key a store holds. So the stores are read by HkdfGuard's own PKCS#12
+  reader instead, which takes the password as bytes. It reads what OpenSSL 3 and keytool (Java
+  11.0.12 or later) write - PBKDF2 with AES-CBC, or PKCS#12's triple-DES encryption, under an HMAC -
+  and refuses the legacy RC2 and RC4 that `openssl pkcs12 -legacy` and older Java write: re-export
+  such a store with a current `openssl pkcs12 -export` or keytool. It also refuses a store without
+  its integrity MAC (`-nomac`), which nothing would tie to its password, and a client key that
+  isn't encrypted (`-keypbe NONE`).
+- The client key reaches OpenSSL as PEM from a buffer zeroed once the secure context holds it. What
+  OpenSSL keeps of it, it keeps in its own memory.
+
+Without `tls`, Node's trust store (plus `NODE_EXTRA_CA_CERTS`) verifies the certificate and host
+name. An `https.Agent` of your own (`new Agent({ ca: readFileSync('vault-ca.pem'), keepAlive: true })`,
+say) can be given as `agent` instead of `tls`, but not with it; one that is a proxy sends the token
+and the DEKs through it.
 
 Use it as any other key wrapper, with ephemeral keys or key files, as in
 [Wrap keys with AWS KMS](use-aws-kms.md#5-build-a-key-ring-with-an-ephemeral-key). An ephemeral key
@@ -261,12 +322,16 @@ fails before Vault is called, as described for [AWS KMS](use-aws-kms.md#if-somet
 | `400 BadRequest` ... `encryption key not found` | No key by that name in this mount (or namespace) | Check the key name, `mountPath` and `namespace` |
 | `400 BadRequest` ... `cipher: message authentication failed` | The key file was altered, wrapped under another key, or with a different context | Restore the file; use the key and context it was created with |
 | `400 BadRequest` ... `missing 'context' for key derivation` | The key is derived | Create a key with `derived=false` and rewrap |
+| `... isn't an AEAD key` | The transit key is another type - RSA, say - whose ciphertext isn't nonce, data and tag; or a key file was made with one | Use an `aes256-gcm96`, `aes128-gcm96` or `chacha20-poly1305` key, and rewrap |
 | `400 BadRequest` ... `disallowed by policy (too old)` | The file's key version is below `min_decryption_version` | Lower it, or rewrap the file under the current version |
 | `ignored a parameter` | This Vault doesn't support `associated_data` | Upgrade Vault (the integration tests run against 1.19) |
 | `503 ServiceUnavailable` | Vault is sealed, or electing a leader, beyond the retries | Unseal Vault; check its HA status |
 | `307 TemporaryRedirect` | A proxy or load balancer redirects, which the wrapper never follows | Point the address at Vault itself, or the active node's listener |
 | `no answer within` | No answer within `timeoutMs`, on every attempt | Check the address and network path |
 | `ECONNREFUSED`, `ENOTFOUND` | Nothing listens at the address, or the name doesn't resolve | Check the address |
-| `SELF_SIGNED_CERT_IN_CHAIN`, `UNABLE_TO_VERIFY_LEAF_SIGNATURE` | Vault's certificate isn't trusted | Supply an `https.Agent` with its CA |
+| `SELF_SIGNED_CERT_IN_CHAIN`, `UNABLE_TO_VERIFY_LEAF_SIGNATURE` | Vault's certificate isn't trusted | Give `tls` its CA (`serverCertificateFile` or `trustStoreFile`) |
+| `ERR_TLS_CERT_ALTNAME_INVALID` | Vault's certificate isn't issued to the address's host | Use the name it is issued to, or set `tls.serverName` |
+| `password is wrong, or the store was altered` | The key store's password isn't the one protected, or the file changed | Protect the store's password again |
+| `legacy RC2`, `JKS or JCEKS` | A key store Node can't read | Re-export it as PKCS#12 with AES, as the message says |
 | `must be https` (`InvalidArgumentError`) | An http address that isn't loopback | Use https, or a local Vault Agent on loopback |
 | `ERR_HKDFGUARD_INVALID_VAULT_TOKEN` | The token source supplied no token, or one with spaces or non-ASCII characters | Check what the source reads |

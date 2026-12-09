@@ -9,6 +9,8 @@ import { KeyRing, MAX_TIMER_DELAY_MS, Rotation } from './keyring.js';
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
+/** How far past now a key file's modification time may be before it counts as the future (and as now). */
+const FUTURE_TOLERANCE_MS = 60_000;
 
 /** How often a ring with ephemeral keys rotates them, unless configured otherwise. */
 export const DEFAULT_EPHEMERAL_KEY_ROTATION_HOURS = 24;
@@ -101,7 +103,9 @@ export interface KeyRingConfig {
   /**
    * Days (1-3650) after a key file was last written that it stops encrypting; 365 when omitted. Its
    * age is its modification time, so copy key files with their timestamps preserved (cp -p, rsync
-   * -t). A warning is logged at 90% of the age; past it, encrypt throws EncryptionLimitReachedError
+   * -t): a copy that doesn't keep it starts the count again, and a key file rewritten more often than
+   * this never stops encrypting, however old its key. The time is read through the same open file as
+   * the key by every key wrapper but the native one, whose library returns only the key. A warning is logged at 90% of the age; past it, encrypt throws EncryptionLimitReachedError
    * and decryption still works. Only the current version ever encrypts, so only it is reported.
    */
   keyFileMaxAgeDays?: number;
@@ -173,15 +177,32 @@ function entries(keyFiles: KeyRingConfig['keyFiles']): [number, string][] {
 /**
  * A key file's wrapped DEK, read through the key wrapper - whose own checks decide whether anyone but
  * a trusted account could have written or replaced it - and its modification time, the key file's age.
+ * The time comes from the key wrapper when it can give it (readKeyFileWithModified): it is then read
+ * through the same open file as the key, so it can't be the time of a file put at the path between
+ * the read and a second look. A key wrapper that can't - the native one, whose library opens the
+ * file itself and returns only its bytes - leaves the path's own modification time.
+ * A modification time in the future - a deploying host's clock running ahead, a copy keeping a bad
+ * timestamp - counts as now: taken as it is, it would put keyFileMaxAgeDays off until long after it
+ * should have stopped the key encrypting, and say nothing.
  */
 async function readKeyFileFor(wrapper: KeyWrapper, path: string, signal: AbortSignal | undefined): Promise<{ wrapped: Uint8Array; modifiedMs: number }> {
-  const wrapped = await wrapper.readKeyFile(path, signal);
+  const read = wrapper.readKeyFileWithModified !== undefined
+    ? await wrapper.readKeyFileWithModified(path, signal)
+    : { wrapped: await wrapper.readKeyFile(path, signal), modifiedMs: undefined };
+  const wrapped = read.wrapped;
   // Whatever the key wrapper, a wrapped key is never empty and never over the limit.
   if (wrapped.length === 0) throw new InvalidKeyFileError(`Key file '${path}' is empty.`);
   if (wrapped.length > MAX_WRAPPED_KEY_BYTES) {
     throw new InvalidKeyFileError(`Key file '${path}' is larger than ${MAX_WRAPPED_KEY_BYTES} bytes (MAX_WRAPPED_KEY_BYTES); a wrapped key never is.`);
   }
-  return { wrapped, modifiedMs: (await stat(path)).mtimeMs };
+  const modifiedMs = read.modifiedMs ?? (await stat(path)).mtimeMs;
+  if (typeof modifiedMs !== 'number' || !Number.isFinite(modifiedMs)) {
+    throw new InvalidKeyFileError(`The key wrapper gave no usable modification time for key file '${path}'.`);
+  }
+  const now = Date.now();
+  // A file written this instant can carry a time a fraction of a millisecond (or a little clock drift)
+  // past Date.now(); only a time beyond that is the future.
+  return { wrapped, modifiedMs: modifiedMs > now + FUTURE_TOLERANCE_MS ? now : modifiedMs };
 }
 
 async function addOwned(ring: KeyRing, version: number, provider: CryptoProvider, deadline?: EncryptionDeadline): Promise<void> {

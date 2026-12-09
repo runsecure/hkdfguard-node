@@ -6,4 +6,8 @@
 export * from './abort.js';
 export * from './crc32c.js';
 export * from './json.js';
-export * from './vault.js';
+export * from './stream.js';
+/** The BER/DER reader and DER writer (der.ts), as a namespace: its names are too general to export flat. */
+export * as der from './der.js';
+/** The PKCS#12 and encrypted PKCS#8 reader (pkcs12.ts), as a namespace. */
+export * as pkcs12 from './pkcs12.js';

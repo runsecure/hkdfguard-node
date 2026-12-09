@@ -1,12 +1,12 @@
 // Test support (not part of the package API): in-memory OpenTelemetry providers registered as the
 // global ones, so tests can inspect the spans and metrics a component records.
-import { metrics, trace } from '@opentelemetry/api';
-import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor, type ReadableSpan } from '@opentelemetry/sdk-trace-base';
+import { INVALID_SPAN_CONTEXT, metrics, trace, type Span, type Tracer, type TracerProvider as ApiTracerProvider } from '@opentelemetry/api';
+import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider, type ReadableSpan } from '@opentelemetry/sdk-trace';
 import { AggregationTemporality, InMemoryMetricExporter, MeterProvider, PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
 
 export function useSpanRecorder(): { spans(): ReadableSpan[]; dispose(): Promise<void> } {
   const exporter = new InMemorySpanExporter();
-  const provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+  const provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
   trace.disable();
   trace.setGlobalTracerProvider(provider);
   return {
@@ -16,6 +16,34 @@ export function useSpanRecorder(): { spans(): ReadableSpan[]; dispose(): Promise
       await provider.shutdown();
     },
   };
+}
+
+/**
+ * Registers a global tracer that throws, as a misbehaving application tracer would: 'start' when a
+ * span is started; 'span' from every method of a span it did start, which claims to be recording;
+ * 'after' once an active span's callback has returned or thrown. Nothing traced should fail, or
+ * change what it does, because of it.
+ */
+export function useFailingTracer(failAt: 'start' | 'span' | 'after' = 'span'): { dispose(): void } {
+  const boom = (): never => { throw new Error('the tracing backend is down'); };
+  const span = {
+    spanContext: () => INVALID_SPAN_CONTEXT, isRecording: () => failAt === 'span' || boom(),
+    setAttribute: boom, setAttributes: boom, addEvent: boom, addLink: boom, addLinks: boom, setStatus: boom, updateName: boom,
+    recordException: boom, end: boom,
+  } as unknown as Span;
+  const quiet = trace.wrapSpanContext(INVALID_SPAN_CONTEXT);
+  const started = (): Span => (failAt === 'start' ? boom() : failAt === 'span' ? span : quiet);
+  const tracer = {
+    startSpan: started,
+    startActiveSpan: (_name: string, ...rest: unknown[]) => {
+      const callback = rest.at(-1) as (span: Span) => unknown;
+      const result = callback(started());
+      return failAt === 'after' ? boom() : result;
+    },
+  } as unknown as Tracer;
+  trace.disable();
+  trace.setGlobalTracerProvider({ getTracer: () => tracer } as ApiTracerProvider);
+  return { dispose: () => { trace.disable(); } };
 }
 
 export function useMetricRecorder(): { collect(): Promise<Map<string, number>>; dispose(): Promise<void> } {

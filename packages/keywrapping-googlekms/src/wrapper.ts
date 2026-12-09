@@ -2,7 +2,7 @@ import { randomFillSync } from 'node:crypto';
 import type { protos } from '@google-cloud/kms';
 import { InvalidArgumentError, isWellFormed, MAX_WRAPPED_KEY_BYTES, wipe, type KeyWrapper } from '@runsecure/hkdfguard-abstractions';
 import { crc32c } from '@runsecure/hkdfguard-abstractions/internal';
-import { KeyFileTrust, readTrustedKeyFile } from '@runsecure/hkdfguard-securefile';
+import { KeyFileTrust, readTrustedKeyFile, readTrustedKeyFileWithModified } from '@runsecure/hkdfguard-securefile';
 import { GoogleKmsError } from './errors.js';
 
 /** The length of the DEK {@link GoogleKmsKeyWrapper.generateAndWrap} generates: 32 bytes (AES-256). */
@@ -265,6 +265,15 @@ export class GoogleKmsKeyWrapper implements KeyWrapper {
    */
   async readKeyFile(path: string, signal?: AbortSignal): Promise<Uint8Array> {
     return readTrustedKeyFile(path, this.keyFileTrust, signal);
+  }
+
+  /**
+   * {@link readKeyFile}, with when the file was last written - read through the same open file that
+   * was checked and read, so it is that file's time. buildKeyRing takes the key file's age
+   * (keyFileMaxAgeDays) from it. Fails as readKeyFile does.
+   */
+  async readKeyFileWithModified(path: string, signal?: AbortSignal): ReturnType<typeof readTrustedKeyFileWithModified> {
+    return readTrustedKeyFileWithModified(path, this.keyFileTrust, signal);
   }
 
   // Encrypts `key` - this wrapper's own buffer, zeroed once the client is done with the request,

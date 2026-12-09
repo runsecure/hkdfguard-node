@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -644,6 +644,11 @@ describe('reading key files', () => {
     const read = await wrapper.readKeyFile(path);
     assert.deepEqual(read, wrapped.subarray(0, length));
     assert.equal(await wrapper.unwrap(read, new Uint8Array(32)), 32);
+
+    // With when it was last written, for buildKeyRing's key-file age.
+    const stamped = await wrapper.readKeyFileWithModified(path);
+    assert.deepEqual(stamped.wrapped, read);
+    assert.ok(Math.abs(stamped.modifiedMs - statSync(path).mtimeMs) < 1, `${stamped.modifiedMs} isn't the file's ${statSync(path).mtimeMs}`);
   });
 
   it('refuses to trust everyone (Windows)', { skip: !isWindows && 'Windows only.' }, async (t) => {
@@ -663,5 +668,10 @@ describe('reading key files', () => {
     const read = await wrapper.readKeyFile(path);
     assert.deepEqual(read, wrapped.subarray(0, length));
     assert.equal(await wrapper.unwrap(read, new Uint8Array(32)), 32);
+
+    // With when it was last written, for buildKeyRing's key-file age.
+    const stamped = await wrapper.readKeyFileWithModified(path);
+    assert.deepEqual(stamped.wrapped, read);
+    assert.ok(Math.abs(stamped.modifiedMs - statSync(path).mtimeMs) < 1, `${stamped.modifiedMs} isn't the file's ${statSync(path).mtimeMs}`);
   });
 });

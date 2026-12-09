@@ -77,11 +77,12 @@ describe('macOS library version', () => {
   });
 
   it('accepts the minimum and above, and refuses below it', () => {
-    assert.equal(MAC_MINIMUM_LIBRARY_VERSION, version(0, 9, 0));
-    for (const v of [version(0, 9, 0), version(0, 9, 1), version(0, 10, 0), version(1, 0, 0)]) {
+    assert.equal(MAC_MINIMUM_LIBRARY_VERSION, version(0, 9, 2));
+    for (const v of [version(0, 9, 2), version(0, 9, 3), version(0, 10, 0), version(1, 0, 0)]) {
       macRequireMinimumVersion('/lib.dylib', thinImage(ARM64, idDylib(v)));
     }
-    untrusted(() => macRequireMinimumVersion('/lib.dylib', thinImage(ARM64, idDylib(version(0, 8, 0)))), '0.8.0', '0.9.0', '/lib.dylib');
+    untrusted(() => macRequireMinimumVersion('/lib.dylib', thinImage(ARM64, idDylib(version(0, 9, 1)))), '0.9.1', '0.9.2', '/lib.dylib');
+    untrusted(() => macRequireMinimumVersion('/lib.dylib', thinImage(ARM64, idDylib(version(0, 8, 0)))), '0.8.0', '0.9.2', '/lib.dylib');
   });
 
   it('refuses what is not a well-formed arm64 dylib', () => {
@@ -112,6 +113,19 @@ describe('macOS library version', () => {
     assert.throws(() => macDylibCurrentVersion(data.subarray(0, 2 * 4096 + 16)));
     assert.throws(() => macDylibCurrentVersion(data.subarray(0, 2 * 4096)));
     assert.equal(macFormatVersion(version(0, 10, 0)), '0.10.0');
+  });
+
+  it('takes the lowest version among several arm64 slices, wherever the old one is listed', () => {
+    const current = thinImage(ARM64, idDylib(version(1, 2, 0)));
+    const old = thinImage(ARM64, idDylib(version(0, 8, 0)));
+    for (const slices of [[current, old], [old, current]]) {
+      const data = fatImage(slices.map((image): [number, Uint8Array] => [ARM64, image]));
+      assert.equal(macDylibCurrentVersion(data), version(0, 8, 0));
+      untrusted(() => macRequireMinimumVersion('/lib.dylib', data), '0.8.0', '/lib.dylib');
+    }
+    // One that can't be read refuses the file, even beside one that can.
+    assert.throws(() => macDylibCurrentVersion(fatImage([[ARM64, current], [ARM64, thinImage(ARM64, otherCommand())]])), /LC_ID_DYLIB/);
+    assert.throws(() => macDylibCurrentVersion(fatImage([[ARM64, current], [ARM64, old]]).subarray(0, 2 * 4096)), /beyond/);
   });
 
   it('accepts the release installed on this machine, when there is one', (t) => {
@@ -145,7 +159,7 @@ describe('macOS home folder', () => {
 
   it('with no usable home, considers only the system install', () => {
     const probed: string[] = [];
-    assert.throws(() => macChoosePath((path) => { probed.push(path); return ENOENT; }, macHomeFromAccount(null)), NotInstalledError);
+    assert.throws(() => macChoosePath((path) => { probed.push(path); return ENOENT; }, macHomeFromAccount(null), true), NotInstalledError);
     assert.deepEqual(probed, [MAC_SYSTEM_PATH]);
   });
 });

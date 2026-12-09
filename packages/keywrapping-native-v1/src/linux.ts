@@ -6,7 +6,8 @@ import { UntrustedError } from './errors.js';
 import { NativeKmsLibrary } from './library.js';
 import {
   linuxCandidatePaths, linuxChoosePath, linuxListingEnvironment, linuxParseListing, linuxReadEnvironment, linuxResolveTrusted,
-  linuxVerifyDependencies, linuxVerifyEnvironment, linuxVerifyListing, linuxVerifyLoadedImage,
+  linuxVerifyDependencies, linuxVerifyPreloaded, linuxVerifyEnvironment, linuxVerifyListing, linuxVerifyLoadedImage,
+  linuxStartupEnvironment, LINUX_STARTUP_ENVIRONMENT, linuxPackagePaths, linuxPackageVersion, linuxRequireMinimumVersion,
 } from './linuxpolicy.js';
 import { PROBE_EXPORT } from './macpolicy.js';
 import { nativeAddon } from './native.js';
@@ -36,6 +37,29 @@ export function linuxReadLink(path: string): string | undefined {
 /** Resolves `path` to a regular file, failing unless it passes the path checks. */
 export function linuxTrustedFile(path: string): string {
   return linuxResolveTrusted(path, FileType.Regular, linuxStatus, linuxReadLink)!;
+}
+
+/** Bounds a package manager's answer, in milliseconds: it reads its own database. */
+const LINUX_PACKAGE_QUERY_TIMEOUT_MS = 30_000;
+
+/**
+ * Runs a package manager - never through a shell, with an environment of its own, and only from a
+ * path that passes the path checks - and returns what it printed; undefined when it isn't installed,
+ * fails, or doesn't answer in time. A package manager somewhere untrusted refuses the load.
+ */
+export function linuxQueryPackages(program: string, args: readonly string[]): string | undefined {
+  if (linuxStatus(program) === undefined) return undefined;
+  const result = spawnSync(linuxTrustedFile(program), [...args], {
+    env: { LC_ALL: 'C' }, // never this process's: no PATH, no options from the environment
+    shell: false,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    encoding: 'utf8',
+    timeout: LINUX_PACKAGE_QUERY_TIMEOUT_MS,
+    killSignal: 'SIGKILL',
+    maxBuffer: LINUX_LISTING_MAX_BYTES,
+    windowsHide: true,
+  });
+  return result.error === undefined && result.status === 0 ? result.stdout : undefined;
 }
 
 /** Bounds the dynamic linker's list run, in milliseconds: it only maps files and reads headers. */
@@ -74,7 +98,7 @@ export function linuxListDependencies(interpreter: string, library: string, envi
  * that would fail them ever runs here (see linuxpolicy.ts, check 4). `initialEnvironment` is
  * /proc/self/environ's block.
  */
-export function linuxVerifyBeforeLoading(library: string, initialEnvironment: Uint8Array | undefined): void {
+export function linuxVerifyBeforeLoading(library: string, initialEnvironment: Uint8Array): void {
   let interpreter: string | undefined;
   try {
     interpreter = elfReadInterpreterFile('/proc/self/exe');
@@ -100,15 +124,20 @@ export function linuxVerifyBeforeLoading(library: string, initialEnvironment: Ui
 /** Verifies and loads the Linux native KMS library (see linuxpolicy.ts). */
 export function loadLinuxLibrary(): NativeKmsLibrary {
   const native = nativeAddon();
-  const path = linuxTrustedFile(linuxChoosePath(linuxCandidatePaths(process.arch), unixProbe));
+  const found = linuxChoosePath(linuxCandidatePaths(process.arch), unixProbe);
+  const path = linuxTrustedFile(found);
+  const queried = linuxPackagePaths(path, found, (folder) => {
+    try {
+      return linuxResolveTrusted(folder, FileType.Directory, linuxStatus, linuxReadLink, true);
+    } catch {
+      return undefined; // not a trusted folder: no alias
+    }
+  });
+  linuxRequireMinimumVersion(path, linuxPackageVersion(queried, linuxQueryPackages));
 
-  let initial: Uint8Array | undefined;
-  try {
-    initial = readFileSync('/proc/self/environ');
-  } catch {
-    initial = undefined;
-  }
-  linuxVerifyEnvironment(linuxReadEnvironment(process.env, initial), (p, expected) => {
+  const initial = linuxStartupEnvironment(() => readFileSync(LINUX_STARTUP_ENVIRONMENT));
+  const environment = linuxReadEnvironment(process.env, initial);
+  linuxVerifyEnvironment(environment, (p, expected) => {
     linuxResolveTrusted(p, expected, linuxStatus, linuxReadLink, true);
   });
   linuxVerifyBeforeLoading(path, initial);
@@ -123,6 +152,7 @@ export function loadLinuxLibrary(): NativeKmsLibrary {
     const loaded = native.symbolImagePath!(handle, PROBE_EXPORT);
     linuxVerifyLoadedImage(path, loaded === null ? null : linuxTrustedFile(loaded));
     linuxVerifyDependencies(path, elfReadNeededFile, (soname) => native.loadedPath!(soname), linuxTrustedFile);
+    linuxVerifyPreloaded(environment, (soname) => native.loadedPath!(soname), linuxTrustedFile);
     return NativeKmsLibrary.bind(native, handle, path, linuxStatusDescriptions);
   } catch (error) {
     native.unload(handle);

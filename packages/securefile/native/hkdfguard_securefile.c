@@ -12,14 +12,22 @@
  *     sharing only (CreateFileW), the path its handle actually refers to
  *     (GetFinalPathNameByHandleW), its owner and DACL read through that same handle
  *     (GetSecurityInfo), and its contents read through it (ReadFile).
+ *   - fileTime: when that file was last written, through the same handle (GetFileTime).
  *   - namedSecurity: a folder's owner and DACL, by path (GetNamedSecurityInfoW).
  *   - sddlSecurity: a descriptor written in SDDL, parsed exactly as the others are - for the tests.
  *   - canonicalSid / accountName: a SID string's canonical form; the account a SID names.
  *
  * Only kernel32 and advapi32 are called, both linked at build time, never loaded by name at run time;
  * the linker's /DEPENDENTLOADFLAG (binding.gyp) makes the loader resolve them from System32 only,
- * never from the application's directory or PATH. Windows only: on other platforms the add-on isn't
- * built (scripts/build-addon.js), and this file compiles to a module with no exports.
+ * never from the application's directory or PATH.
+ *
+ * On Linux and macOS it reads only what Node's fs can't: a path's access control list, which can
+ * grant write to accounts the permission bits don't show.
+ *   - posixAcl (Linux): the raw system.posix_acl_access extended attribute (lgetxattr, in libc).
+ *   - extendedAcl (macOS): the extended ACL's entries (acl_get_link_np), each principal resolved
+ *     to a user or group id (mbr_uuid_to_id), both in libSystem.
+ *   - filesystem (macOS): whether the filesystem a path is on is a local one, and its name (statfs).
+ * Neither ACL read follows a symbolic link: the walk in src/unix.ts reads each component itself.
  */
 #define NAPI_VERSION 8
 #include <node_api.h>
@@ -335,15 +343,71 @@ static open_file* file_arg(napi_env env, napi_value value) {
   return file;
 }
 
+/* How long openFile waits for CreateFileW before cancelling it, in milliseconds. An open returns at
+ * once unless another process holds an opportunistic lock on the file - which any account that may
+ * read it can take - and doesn't acknowledge the break: the open then waits for as long as that
+ * process likes, on the thread that runs JavaScript. */
+#define OPEN_TIMEOUT_MS 5000
+
+typedef struct {
+  HANDLE thread; /* the thread calling CreateFileW, with THREAD_TERMINATE: what CancelSynchronousIo needs */
+  HANDLE opened; /* signalled once CreateFileW has returned */
+} open_watch;
+
+/* Cancels the watched thread's CreateFileW if it hasn't returned within OPEN_TIMEOUT_MS, and again
+ * each interval until it has. A cancel finds nothing to cancel once the open has returned: the
+ * watched thread does no other I/O before this one exits (see open_for_reading). */
+static DWORD WINAPI cancel_slow_open(LPVOID parameter) {
+  const open_watch* watch = parameter;
+  while (WaitForSingleObject(watch->opened, OPEN_TIMEOUT_MS) == WAIT_TIMEOUT) CancelSynchronousIo(watch->thread);
+  return 0;
+}
+
+/* CreateFileW for reading, with read sharing only, given OPEN_TIMEOUT_MS: the handle, or
+ * INVALID_HANDLE_VALUE with the Windows error in *error - ERROR_OPERATION_ABORTED for an open that
+ * was cancelled. An open that can't be watched isn't made. */
+static HANDLE open_for_reading(const wchar_t* path, DWORD* error) {
+  open_watch watch;
+  HANDLE watchdog = NULL;
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  watch.thread = NULL;
+  watch.opened = NULL;
+  *error = ERROR_SUCCESS;
+  if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &watch.thread, THREAD_TERMINATE, FALSE, 0)) {
+    *error = GetLastError();
+    watch.thread = NULL;
+  }
+  if (*error == ERROR_SUCCESS) {
+    watch.opened = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (watch.opened == NULL) *error = GetLastError();
+  }
+  if (*error == ERROR_SUCCESS) {
+    watchdog = CreateThread(NULL, 0, cancel_slow_open, &watch, 0, NULL);
+    if (watchdog == NULL) *error = GetLastError();
+  }
+  if (*error == ERROR_SUCCESS) {
+    handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    *error = GetLastError();
+    /* The watchdog exits before this thread does anything else, so a late cancel can't reach a later call. */
+    SetEvent(watch.opened);
+    WaitForSingleObject(watchdog, INFINITE);
+  }
+  if (watchdog != NULL) CloseHandle(watchdog);
+  if (watch.opened != NULL) CloseHandle(watch.opened);
+  if (watch.thread != NULL) CloseHandle(watch.thread);
+  return handle;
+}
+
 /* openFile(path): the file opened for reading with read sharing only - refused if another process
- * has it open for writing, and no one can open it for writing while it is held - as an opaque
- * handle, or the Windows error number. Closed by closeFile, or when the handle is collected. */
+ * has it open for writing or without sharing it for reading, and no one can open it for writing
+ * while it is held - as an opaque handle, or the Windows error number (ERROR_OPERATION_ABORTED if
+ * the open didn't return within OPEN_TIMEOUT_MS). Closed by closeFile, or when the handle is collected. */
 static napi_value open_file_call(napi_env env, napi_callback_info info) {
   wchar_t* path = single_wide_arg(env, info);
   if (path == NULL) return NULL;
-  HANDLE handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-  DWORD error = GetLastError();
+  DWORD error = ERROR_SUCCESS;
+  HANDLE handle = open_for_reading(path, &error);
   free(path);
   if (handle == INVALID_HANDLE_VALUE) return js_uint(env, error);
 
@@ -400,6 +464,29 @@ static napi_value final_path(napi_env env, napi_callback_info info) {
     }
     capacity = length; /* too small: length is the size needed, terminator included */
   }
+}
+
+/* fileTime(file): when the opened file was last written, read through its handle (GetFileTime) - so
+ * it is the time of the very file whose owner and DACL were checked and whose contents are read,
+ * never of whatever a path names a moment later - in milliseconds since the Unix epoch. */
+static napi_value file_time(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+  open_file* file = file_arg(env, argv[0]);
+  if (file == NULL) return NULL;
+
+  FILETIME written;
+  if (!GetFileTime(file->handle, NULL, NULL, &written)) {
+    throw_win32(env, "GetFileTime", GetLastError());
+    return NULL;
+  }
+  ULARGE_INTEGER ticks; /* 100 ns intervals since 1601-01-01 */
+  ticks.LowPart = written.dwLowDateTime;
+  ticks.HighPart = written.dwHighDateTime;
+  napi_value result;
+  CHECK(napi_create_double(env, (double)ticks.QuadPart / 10000.0 - 11644473600000.0, &result));
+  return result;
 }
 
 /* fileSecurity(file): the opened file's owner and DACL, read through its handle - or the Windows
@@ -468,6 +555,213 @@ static napi_value close_file(napi_env env, napi_callback_info info) {
 }
 #endif
 
+/* --- Linux and macOS: access control lists ------------------------------------------------------ */
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <errno.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define UNIX_CHECK(call)                                                  \
+  do {                                                                    \
+    if ((call) != napi_ok) {                                              \
+      napi_throw_error(env, NULL, "hkdfguard_securefile: " #call " failed"); \
+      return NULL;                                                        \
+    }                                                                     \
+  } while (0)
+
+static napi_value unix_number(napi_env env, double number) {
+  napi_value value;
+  if (napi_create_double(env, number, &value) != napi_ok) return NULL;
+  return value;
+}
+
+/* The one argument, a path, as a NUL-terminated UTF-8 string the caller frees; NULL (an exception
+ * pending) when it isn't a string or holds a NUL, which would cut it short. */
+static char* unix_path_arg(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  size_t length = 0;
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1
+      || napi_get_value_string_utf8(env, argv[0], NULL, 0, &length) != napi_ok) {
+    napi_throw_type_error(env, NULL, "hkdfguard_securefile: a path string is required");
+    return NULL;
+  }
+  char* path = malloc(length + 1);
+  if (path == NULL) {
+    napi_throw_error(env, NULL, "hkdfguard_securefile: out of memory");
+    return NULL;
+  }
+  size_t copied = 0;
+  if (napi_get_value_string_utf8(env, argv[0], path, length + 1, &copied) != napi_ok || copied != length || strlen(path) != length) {
+    free(path);
+    napi_throw_type_error(env, NULL, "hkdfguard_securefile: a path can't contain a NUL character");
+    return NULL;
+  }
+  return path;
+}
+#endif
+
+#if defined(__linux__)
+#include <sys/xattr.h>
+
+static napi_value unix_null(napi_env env) {
+  napi_value value;
+  if (napi_get_null(env, &value) != napi_ok) return NULL;
+  return value;
+}
+
+/* posixAcl(path): the system.posix_acl_access extended attribute of path itself (a symbolic link
+ * not followed), as a Buffer of its raw bytes; null when it has none (ENODATA) or its filesystem
+ * keeps none (ENOTSUP); otherwise the errno, as a number. Decoded in TypeScript (src/unix.ts). */
+static napi_value posix_acl(napi_env env, napi_callback_info info) {
+  char* path = unix_path_arg(env, info);
+  if (path == NULL) return NULL;
+  /* The attribute can grow between asking its size and reading it: ask again, a few times. */
+  for (int attempt = 0; attempt < 4; attempt++) {
+    ssize_t size = lgetxattr(path, "system.posix_acl_access", NULL, 0);
+    if (size < 0) {
+      int error = errno;
+      free(path);
+      return error == ENODATA || error == ENOTSUP ? unix_null(env) : unix_number(env, (double)error);
+    }
+    char* data = malloc(size == 0 ? 1 : (size_t)size);
+    if (data == NULL) {
+      free(path);
+      napi_throw_error(env, NULL, "hkdfguard_securefile: out of memory");
+      return NULL;
+    }
+    ssize_t got = lgetxattr(path, "system.posix_acl_access", data, (size_t)size);
+    if (got < 0) {
+      int error = errno;
+      free(data);
+      if (error == ERANGE) continue;
+      free(path);
+      return error == ENODATA || error == ENOTSUP ? unix_null(env) : unix_number(env, (double)error);
+    }
+    napi_value result;
+    void* unused;
+    napi_status status = napi_create_buffer_copy(env, (size_t)got, data, &unused, &result);
+    free(data);
+    free(path);
+    if (status != napi_ok) {
+      napi_throw_error(env, NULL, "hkdfguard_securefile: napi_create_buffer_copy failed");
+      return NULL;
+    }
+    return result;
+  }
+  free(path);
+  return unix_number(env, (double)ERANGE);
+}
+#endif
+
+#if defined(__APPLE__)
+#include <membership.h>
+#include <sys/acl.h>
+#include <sys/mount.h>
+#include <sys/param.h>
+#include <uuid/uuid.h>
+
+/* The rights an extended ACL entry can grant that let a principal change what a path holds, in the
+ * order of the bits extendedAcl reports them as. */
+static const acl_perm_t WRITE_RIGHTS[] = {
+  ACL_WRITE_DATA, ACL_APPEND_DATA, ACL_DELETE, ACL_DELETE_CHILD, ACL_WRITE_ATTRIBUTES, ACL_WRITE_EXTATTRIBUTES, ACL_WRITE_SECURITY,
+  ACL_CHANGE_OWNER,
+};
+
+/* extendedAcl(path): every entry of path's extended ACL (a symbolic link not followed), as
+ * { allow, inheritOnly, kind: 'user' | 'group' | 'unknown', id, rights } - rights the WRITE_RIGHTS it
+ * grants or denies, one bit each; [] when it has none; otherwise the errno, as a number. Decided in
+ * TypeScript (src/unix.ts). */
+static napi_value extended_acl(napi_env env, napi_callback_info info) {
+  char* path = unix_path_arg(env, info);
+  if (path == NULL) return NULL;
+  acl_t acl = acl_get_link_np(path, ACL_TYPE_EXTENDED);
+  int error = errno;
+  free(path);
+  napi_value entries;
+  UNIX_CHECK(napi_create_array(env, &entries));
+  if (acl == NULL) {
+    /* ENOENT is "no ACL" here; the path itself was found by lstat first. */
+    return error == ENOENT ? entries : unix_number(env, (double)error);
+  }
+
+  uint32_t count = 0;
+  acl_entry_t entry;
+  for (int which = ACL_FIRST_ENTRY; acl_get_entry(acl, which, &entry) == 0; which = ACL_NEXT_ENTRY) {
+    acl_tag_t tag;
+    acl_permset_t permset;
+    acl_flagset_t flagset;
+    if (acl_get_tag_type(entry, &tag) != 0 || acl_get_permset(entry, &permset) != 0 || acl_get_flagset_np(entry, &flagset) != 0) {
+      error = errno;
+      acl_free(acl);
+      return unix_number(env, (double)(error == 0 ? EIO : error));
+    }
+    uint32_t rights = 0;
+    for (size_t i = 0; i < sizeof WRITE_RIGHTS / sizeof WRITE_RIGHTS[0]; i++) {
+      if (acl_get_perm_np(permset, WRITE_RIGHTS[i]) == 1) rights |= 1u << i;
+    }
+    const char* kind = "unknown";
+    double id = -1;
+    void* qualifier = acl_get_qualifier(entry);
+    if (qualifier != NULL) {
+      uuid_t uuid;
+      id_t resolved = 0;
+      int type = 0;
+      memcpy(uuid, qualifier, sizeof uuid);
+      acl_free(qualifier);
+      if (mbr_uuid_to_id(uuid, &resolved, &type) == 0) {
+        if (type == ID_TYPE_UID) kind = "user";
+        else if (type == ID_TYPE_GID) kind = "group";
+        if (type == ID_TYPE_UID || type == ID_TYPE_GID) id = (double)resolved;
+      }
+    }
+
+    napi_value item;
+    napi_value value;
+    UNIX_CHECK(napi_create_object(env, &item));
+    UNIX_CHECK(napi_get_boolean(env, tag == ACL_EXTENDED_ALLOW, &value));
+    UNIX_CHECK(napi_set_named_property(env, item, "allow", value));
+    UNIX_CHECK(napi_get_boolean(env, acl_get_flag_np(flagset, ACL_ENTRY_ONLY_INHERIT) == 1, &value));
+    UNIX_CHECK(napi_set_named_property(env, item, "inheritOnly", value));
+    UNIX_CHECK(napi_create_string_utf8(env, kind, NAPI_AUTO_LENGTH, &value));
+    UNIX_CHECK(napi_set_named_property(env, item, "kind", value));
+    UNIX_CHECK(napi_create_double(env, id, &value));
+    UNIX_CHECK(napi_set_named_property(env, item, "id", value));
+    UNIX_CHECK(napi_create_uint32(env, rights, &value));
+    UNIX_CHECK(napi_set_named_property(env, item, "rights", value));
+    UNIX_CHECK(napi_set_element(env, entries, count++, item));
+  }
+  acl_free(acl);
+  return entries;
+}
+
+/* filesystem(path): the filesystem path is on (statfs), as { local, type } - local whether the
+ * kernel counts it a local one (MNT_LOCAL: not NFS, SMB, AFP or WebDAV), type its name ("apfs",
+ * "nfs", "smbfs"); otherwise the errno, as a number. Node's own statfs gives neither on macOS,
+ * where a filesystem's type number isn't fixed. Decided in TypeScript (src/unix.ts). */
+static napi_value filesystem(napi_env env, napi_callback_info info) {
+  char* path = unix_path_arg(env, info);
+  if (path == NULL) return NULL;
+  struct statfs mounted;
+  int failed = statfs(path, &mounted);
+  int error = errno;
+  free(path);
+  if (failed != 0) return unix_number(env, (double)(error == 0 ? EIO : error));
+
+  mounted.f_fstypename[sizeof mounted.f_fstypename - 1] = '\0';
+  napi_value result;
+  napi_value value;
+  UNIX_CHECK(napi_create_object(env, &result));
+  UNIX_CHECK(napi_get_boolean(env, (mounted.f_flags & MNT_LOCAL) != 0, &value));
+  UNIX_CHECK(napi_set_named_property(env, result, "local", value));
+  UNIX_CHECK(napi_create_string_utf8(env, mounted.f_fstypename, NAPI_AUTO_LENGTH, &value));
+  UNIX_CHECK(napi_set_named_property(env, result, "type", value));
+  return result;
+}
+#endif
+
 /* --- Module ------------------------------------------------------------------------------------- */
 
 NAPI_MODULE_INIT() {
@@ -480,6 +774,7 @@ NAPI_MODULE_INIT() {
     { "openFile", NULL, open_file_call, NULL, NULL, NULL, napi_enumerable, NULL },
     { "finalPath", NULL, final_path, NULL, NULL, NULL, napi_enumerable, NULL },
     { "fileSecurity", NULL, file_security, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "fileTime", NULL, file_time, NULL, NULL, NULL, napi_enumerable, NULL },
     { "readFile", NULL, read_file, NULL, NULL, NULL, napi_enumerable, NULL },
     { "closeFile", NULL, close_file, NULL, NULL, NULL, napi_enumerable, NULL },
     { "namedSecurity", NULL, named_security, NULL, NULL, NULL, napi_enumerable, NULL },
@@ -490,6 +785,17 @@ NAPI_MODULE_INIT() {
   if (napi_define_properties(env, exports, sizeof properties / sizeof properties[0], properties) != napi_ok) {
     return NULL;
   }
+#elif defined(__linux__)
+  napi_property_descriptor properties[] = {
+    { "posixAcl", NULL, posix_acl, NULL, NULL, NULL, napi_enumerable, NULL },
+  };
+  if (napi_define_properties(env, exports, 1, properties) != napi_ok) return NULL;
+#elif defined(__APPLE__)
+  napi_property_descriptor properties[] = {
+    { "extendedAcl", NULL, extended_acl, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "filesystem", NULL, filesystem, NULL, NULL, NULL, napi_enumerable, NULL },
+  };
+  if (napi_define_properties(env, exports, sizeof properties / sizeof properties[0], properties) != napi_ok) return NULL;
 #else
   (void)env;
 #endif

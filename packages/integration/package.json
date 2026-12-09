@@ -4,15 +4,15 @@
   "private": true,
   "description": "End-to-end tests across the HkdfGuard packages over the real native KEK. Never published.",
   "scripts": {
-    "test": "node --test \"dist/**/*.test.js\""
+    "test": "node --test --test-timeout=120000 \"dist/**/*.test.js\""
   },
   "devDependencies": {
-    "@runsecure/hkdfguard-abstractions": "0.9.0",
-    "@runsecure/hkdfguard-cache": "0.9.0",
-    "@runsecure/hkdfguard-cryptoprovider-aesgcm256": "0.9.0",
-    "@runsecure/hkdfguard-dek": "0.9.0",
-    "@runsecure/hkdfguard-encryptedconfig": "0.9.0",
-    "@runsecure/hkdfguard-keywrapping-native-v1": "0.9.0",
+    "@runsecure/hkdfguard-abstractions": "0.9.2",
+    "@runsecure/hkdfguard-cache": "0.9.2",
+    "@runsecure/hkdfguard-cryptoprovider-aesgcm256": "0.9.2",
+    "@runsecure/hkdfguard-dek": "0.9.2",
+    "@runsecure/hkdfguard-encryptedconfig": "0.9.2",
+    "@runsecure/hkdfguard-keywrapping-native-v1": "0.9.2",
     "@runsecure/hkdfguard-test-support": "0.0.0"
   },
   "engines": { "node": ">=22" }

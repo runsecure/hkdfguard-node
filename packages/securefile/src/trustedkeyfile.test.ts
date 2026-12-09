@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { basename, isAbsolute, join, parse, relative } from 'node:path';
 import { describe, it, type TestContext } from 'node:test';
 import { InvalidArgumentError, MAX_WRAPPED_KEY_BYTES } from '@runsecure/hkdfguard-abstractions';
@@ -10,6 +10,7 @@ import { KeyFileTrust } from './trust.js';
 import {
   expandShortNames, looksLikePlaintextKey, PLAINTEXT_TEXT_SCAN_LIMIT, readContents, readOnPlatform, readTrustedKeyFile,
 } from './trustedkeyfile.js';
+import { readTrustedKeyFileWithModified } from './trustedkeyfile.js';
 
 const isWindows = process.platform === 'win32';
 const isUnix = process.platform === 'linux' || (process.platform === 'darwin' && process.arch === 'arm64');
@@ -290,6 +291,20 @@ describe('readTrustedKeyFile on Windows, real files', { skip: !isWindows && 'Win
     assert.deepEqual(await readTrustedKeyFile(path.replace(/\\/g, '/'), trustCurrentUser()), key);
   });
 
+  it('reads when the file was last written through the handle it reads the key from', async (t) => {
+    const key = wrapped();
+    const path = join(windowsKeyDirectory(t), 'v1.key');
+    writeFileSync(path, key);
+    for (const written of [new Date('2021-03-04T05:06:07.000Z'), new Date('2024-12-31T23:59:58.000Z')]) {
+      utimesSync(path, new Date(), written);
+      const read = await readTrustedKeyFileWithModified(path, trustCurrentUser());
+      assert.deepEqual(read.wrapped, key);
+      assert.equal(read.modifiedMs, written.getTime());
+    }
+    await assert.rejects(readTrustedKeyFileWithModified(path), keyFileError('EACCES', 'not trusted'));
+    await assert.rejects(readTrustedKeyFileWithModified(path, trustCurrentUser(), AbortSignal.abort()), { name: 'AbortError' });
+  });
+
   it('reads a relative path from the working directory', async (t) => {
     const key = wrapped();
     const path = join(windowsKeyDirectory(t), 'v1.key');
@@ -354,7 +369,7 @@ describe('readTrustedKeyFile on Windows, real files', { skip: !isWindows && 'Win
     writeFileSync(path, wrapped());
     const writer = openSync(path, 'a');
     try {
-      await assert.rejects(readTrustedKeyFile(path, trustCurrentUser()), keyFileError('EBUSY', 'open for writing by another process'));
+      await assert.rejects(readTrustedKeyFile(path, trustCurrentUser()), keyFileError('EBUSY', 'held open by another process'));
     } finally {
       closeSync(writer);
     }
@@ -440,6 +455,15 @@ describe('readTrustedKeyFile on Linux and macOS, real files', { skip: !isUnix &&
     assert.deepEqual(await readTrustedKeyFile(path, trust), key);
     assert.deepEqual(await readTrustedKeyFile(link, trust), key);
     assert.deepEqual(await readTrustedKeyFile(`${directory}/../${basename(directory)}/./v1.key`, trust), key);
+
+    // When it was last written, through the descriptor the key is read from - a link's target's, not the link's.
+    const written = new Date('2021-03-04T05:06:07.000Z');
+    utimesSync(path, new Date(), written);
+    for (const name of [path, link]) {
+      const read = await readTrustedKeyFileWithModified(name, trust);
+      assert.deepEqual(read.wrapped, key);
+      assert.equal(read.modifiedMs, written.getTime());
+    }
     const workingDirectory = process.cwd();
     process.chdir(directory);
     try {

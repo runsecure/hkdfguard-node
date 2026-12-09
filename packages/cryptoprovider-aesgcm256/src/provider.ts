@@ -3,7 +3,8 @@ import {
   type CryptoProvider, type CryptoProviderFactory, type CryptoProviderOptions, type KeyWrapper,
 } from '@runsecure/hkdfguard-abstractions';
 import { AttributeNames, EventNames, HkdfGuardLog, HkdfGuardTelemetry, recordException, SpanNames, type Logger } from '@runsecure/hkdfguard-diagnostics';
-import { AesGcmSession, budgetFor, KEY_SIZE, OVERHEAD, type EncryptionBudget } from './session.js';
+import { quietly } from './quietly.js';
+import { AesGcmSession, budgetFor, EncryptionBudget, KEY_SIZE, OVERHEAD } from './session.js';
 
 /** The refresh interval range every provider accepts, in seconds. */
 export const MIN_EXPIRY_SECONDS = 1;
@@ -32,16 +33,9 @@ export interface ProviderInternals {
   refreshTimeoutMs?: number;
 }
 
+type RefreshSpan = ReturnType<typeof HkdfGuardTelemetry.cryptoProviderAesGcm256.tracer.startSpan>;
 type RevealOutcome = { kind: 'revealed'; session: AesGcmSession } | { kind: 'timedOut' } | { kind: 'shutdown' };
 
-/** Runs application code (its logger, its tracer) so that an exception from it can never decide whether the key stays in use. */
-function quietly(action: () => void): void {
-  try {
-    action();
-  } catch {
-    // Deliberately ignored: see above.
-  }
-}
 
 function validate(expirySeconds: number): void {
   if (!Number.isInteger(expirySeconds) || expirySeconds < MIN_EXPIRY_SECONDS || expirySeconds > MAX_EXPIRY_SECONDS) {
@@ -209,10 +203,14 @@ export class AesGcmCryptoProvider implements CryptoProvider {
    * revoked KEK would never suspend key access. A reveal that misses its deadline is abandoned, not
    * cancelled - a native call can't be - and until it settles no new one starts, so a stuck wrapper
    * never accumulates calls; each tick in the meantime is a failed refresh.
+   *
+   * The span is started quietly, like everything else here that runs the application's tracer or
+   * logger: a tracer that throws must leave the refresh untraced, not stop it, or the failures of a
+   * revoked KEK would never be counted and the key would stay in use.
    */
   async #refreshOnce(): Promise<void> {
-    const telemetry = HkdfGuardTelemetry.cryptoProviderAesGcm256;
-    const span = telemetry.tracer.startSpan(SpanNames.cryptoProviderAesGcm256.backgroundRefresh);
+    let span: RefreshSpan | undefined;
+    quietly(() => { span = HkdfGuardTelemetry.cryptoProviderAesGcm256.tracer.startSpan(SpanNames.cryptoProviderAesGcm256.backgroundRefresh); });
     try {
       if (this.#abandoned !== undefined) {
         this.#refreshFailed(span, new Error('The key wrapper has still not returned from a refresh that timed out; no new refresh starts until it does.'));
@@ -249,7 +247,7 @@ export class AesGcmCryptoProvider implements CryptoProvider {
         quietly(() => HkdfGuardLog.keyAccessResumed(this.logger, previousFailures));
       }
     } finally {
-      quietly(() => span.end());
+      quietly(() => span?.end());
     }
   }
 
@@ -285,7 +283,7 @@ export class AesGcmCryptoProvider implements CryptoProvider {
     });
   }
 
-  #refreshFailed(span: ReturnType<typeof HkdfGuardTelemetry.cryptoProviderAesGcm256.tracer.startSpan>, error: unknown): void {
+  #refreshFailed(span: RefreshSpan | undefined, error: unknown): void {
     this.#consecutiveFailures++;
     const failures = this.#consecutiveFailures;
 
@@ -303,7 +301,7 @@ export class AesGcmCryptoProvider implements CryptoProvider {
     // Logged on every failure, whatever the policy: under fail-open it is the only sign the KEK is gone.
     quietly(() => HkdfGuardLog.keyRefreshFailed(this.logger, failures, this.refreshFailurePolicy.toString(), error));
     if (suspendedNow) {
-      quietly(() => span.addEvent(EventNames.keyAccessSuspended, { [AttributeNames.consecutiveFailures]: failures }));
+      quietly(() => span?.addEvent(EventNames.keyAccessSuspended, { [AttributeNames.consecutiveFailures]: failures }));
       quietly(() => HkdfGuardLog.keyAccessSuspended(this.logger, failures));
     }
   }
@@ -344,7 +342,14 @@ export class AesGcmCryptoProviderFactory implements CryptoProviderFactory {
     return AesGcmCryptoProvider.create(wrapper, wrapped, { ...options, logger: this.options.logger });
   }
 
-  /** Has `wrapper` generate and wrap a fresh DEK, then builds a provider revealing it. Bad arguments fail before anything is generated. */
+  /**
+   * Has `wrapper` generate and wrap a fresh DEK, then builds a provider revealing it. Bad arguments
+   * fail before anything is generated. Its encryptions are counted against a budget of its own -
+   * kept across its refreshes, as every provider's is - rather than one in the process-wide
+   * registry: the key is new, and only this provider holds what reveals it, so no other provider
+   * can share its count, and a registry entry would only outlive it. An application that rotates
+   * ephemeral keys would otherwise grow the registry by one entry a rotation, forever.
+   */
   async createEphemeral(wrapper: KeyWrapper, options: CryptoProviderOptions): Promise<CryptoProvider> {
     validate(options.expirySeconds);
     options.signal?.throwIfAborted();
@@ -355,6 +360,6 @@ export class AesGcmCryptoProviderFactory implements CryptoProviderFactory {
     if (!Number.isInteger(length) || length <= 0 || length > buffer.length) {
       throw new InvalidArgumentError(`Key wrapper reported a ${length}-byte wrapped key in a ${buffer.length}-byte buffer.`, 'ERR_HKDFGUARD_INVALID_LENGTH');
     }
-    return this.create(wrapper, buffer.slice(0, length), options);
+    return createWithInternals(wrapper, buffer.slice(0, length), { ...options, logger: this.options.logger }, { budget: new EncryptionBudget() });
   }
 }
