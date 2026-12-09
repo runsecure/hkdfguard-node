@@ -15,6 +15,7 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 10
+    target-branch: develop
     # This repository's own packages move together, through scripts/set-version.mjs.
     ignore:
       - dependency-name: "@runsecure/*"
@@ -39,6 +40,7 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+    target-branch: develop
     groups:
       actions:
         patterns: ["*"]
