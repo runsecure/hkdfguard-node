@@ -190,6 +190,23 @@ describe('FilePerSecretCache: loading', () => {
     assert.equal(await get(cache, 'item'), 'value');
   });
 
+  it('caches only so many spellings of one name, however many are looked up', async (t) => {
+    const f = fixture(t);
+    if (f === undefined) return;
+    // Ten spellings differing only in case: one file where the filesystem ignores case, ten where it
+    // doesn't - each holding a value bound to the name whatever its case.
+    const spellings = Array.from({ length: 10 }, (_, i) => 'secretname'.slice(0, i) + 'secretname'[i]!.toUpperCase() + 'secretname'.slice(i + 1));
+    for (const spelling of spellings) f.write(spelling, 'value');
+    const cache = f.cache();
+    for (const spelling of spellings) assert.equal(await get(cache, spelling), 'value', spelling);
+
+    // With the files gone, what was cached still answers; a spelling past the limit never was.
+    for (const spelling of spellings) rmSync(join(f.folder, spelling), { force: true });
+    const cached = spellings.slice(0, FilePerSecretCache.MAX_CACHED_SPELLINGS);
+    for (const spelling of cached) assert.equal(await get(cache, spelling), 'value', spelling);
+    for (const spelling of spellings.slice(FilePerSecretCache.MAX_CACHED_SPELLINGS)) await assertMissing(cache, spelling);
+  });
+
   it('reports a missing or empty file as missing', async (t) => {
     const f = fixture(t);
     if (f === undefined) return;

@@ -74,8 +74,11 @@ export class DefaultFormatProvider implements EncryptedFormatProvider {
     if (second < 0 || encrypted.slice(0, first) !== 'enc') throw new InvalidFormatError(MALFORMED);
     const versionSegment = encrypted.slice(first + 2, second);
     const payload = encrypted.slice(second + 2);
-    // ASCII digits with an optional leading '-', within the 32-bit range every port shares.
-    if (!/^v-?[0-9]+$/.test(versionSegment)) throw new InvalidFormatError(MALFORMED);
+    // The one spelling format writes of a version in the 32-bit range every port shares: ASCII
+    // digits, '-' only before a non-zero number, no leading zeros. Otherwise one stored value would
+    // have many accepted spellings (v1, v01, v001...), and anything comparing or indexing stored
+    // strings could be shown the same ciphertext as a different value.
+    if (!/^v(?:0|-?[1-9][0-9]*)$/.test(versionSegment)) throw new InvalidFormatError(MALFORMED);
     const version = Number(versionSegment.slice(1));
     if (!Number.isSafeInteger(version) || version < INT32_MIN || version > INT32_MAX) throw new InvalidFormatError(MALFORMED);
     // Node's decoder skips whitespace and invalid characters; both are refused here instead.
@@ -84,9 +87,20 @@ export class DefaultFormatProvider implements EncryptedFormatProvider {
   }
 }
 
-/** Validates padded standard base64 by its characters alone and returns its decoded length, or undefined. */
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+/**
+ * Validates padded standard base64 by its characters alone and returns its decoded length, or
+ * undefined. Only the canonical encoding passes: the bits of the last character that encode no
+ * byte must be zero, as an encoder writes them, so no two strings decode to the same bytes.
+ */
 function decodedLength(s: string): number | undefined {
   if (s.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(s)) return undefined;
   const padding = s.endsWith('==') ? 2 : s.endsWith('=') ? 1 : 0;
+  if (padding > 0) {
+    // Before '==' the last character carries 2 bits of data and 4 unused; before '=', 4 and 2.
+    const unused = BASE64_ALPHABET.indexOf(s.charAt(s.length - padding - 1)) & (padding === 2 ? 0x0f : 0x03);
+    if (unused !== 0) return undefined;
+  }
   return (s.length / 4) * 3 - padding;
 }

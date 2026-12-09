@@ -95,7 +95,14 @@ exits, which suits caches and other in-process data; never persist it.
 If an application does encrypt values that must outlive the process under a key file, its
 encryptions under that file are not counted together across instances and restarts. Bound them by
 deploying a new key file at a higher version regularly. `keyFileMaxAgeDays` (365 days by default) enforces this: a
-current key file stops encrypting at that age, and decryption under it never stops.
+current key file stops encrypting at that age, and decryption under it never stops. The age is the
+file's modification time, not the key's: a deployment that rewrites the file without keeping its
+timestamp (a plain `cp`, an image build) starts the count again, so one that does so more often
+than the limit never reaches it. Copy key files with their timestamps kept (`cp -p`, `rsync -t`).
+The AWS KMS, Azure Key Vault, Google Cloud KMS and Vault transit key wrappers read that time through
+the same open file they check and read the key from, so it can't be the time of a file put at the
+path afterwards (a custom key wrapper does the same by implementing `readKeyFileWithModified`). The
+native key wrapper's library returns only the key, so for it the time is the path's own.
 
 ## The native add-on
 
@@ -110,7 +117,9 @@ securefile's and options-certificate's) are compiled and linked with Control Flo
 (`/guard:cf`) on Windows, as well as ASLR and DEP, and on Linux with full RELRO (`-z relro -z now`),
 a non-executable stack, `-fstack-clash-protection` and, on x64, `-fcf-protection=full`; each
 Windows add-on's tests check its DependentLoadFlags and Control Flow Guard bits. Each package's
-install script runs node-gyp with the running Node.js, never through a shell or a `PATH` lookup.
+install script runs node-gyp with the running Node.js, never through a shell or a `PATH` lookup: the
+node-gyp npm names (`npm_config_node_gyp`, when it is an absolute path), else one installed as a
+package above the package being built - never one found from the working directory.
 The add-on only
 loads and calls the library; every verification rule (path ownership, code signature on Windows and
 macOS, the dynamic linker's environment, what would be and what was actually loaded) is TypeScript,
@@ -119,7 +128,10 @@ in list mode (`ld.so --list`, what `ldd` uses) where it would find every library
 `libhkdfguard.so.1` pulls in; each must pass the same ownership checks, so a dependency found
 somewhere writable is refused before any of its code runs. The listing runs with the
 `LD_LIBRARY_PATH`, `LD_PRELOAD` and `GLIBC_TUNABLES` the process started with, so it searches
-where `dlopen` will; `LD_PROFILE` and `LD_DYNAMIC_WEAK`, which change how symbols are bound and
+where `dlopen` will. Those come from `/proc/self/environ`; if the process can't read it (`/proc`
+isn't mounted, or the process made itself non-dumpable before first using the library), the load is
+refused, because the current environment may no longer show what the linker read at startup.
+`LD_PROFILE` and `LD_DYNAMIC_WEAK`, which change how symbols are bound and
 have no production use, refuse the load. After loading, each object `LD_PRELOAD` named without a
 path must have been found in a trusted location. The Linux library is not
 content-pinned: the loader enforces where it and its dependencies come from, not what they contain,
@@ -138,18 +150,21 @@ closure - and what was actually loaded for it. A library the native library itse
 name (`LoadLibraryExW` on Windows, `dlopen` on Linux, such as a TPM transport module), is found by
 the operating system's own search, which these checks can't see in advance. So each native release
 must keep those loads to trusted locations: on Windows, `HkdfGuard.dll` linked with
-`/DEPENDENTLOADFLAG:0x800` (System32 only), as this package's add-on is (the 0.9.1 DLL isn't yet;
-its runtime loads are the C runtime's, of system DLLs); on Linux, its transport modules from root's
+`/DEPENDENTLOADFLAG:0x800` (System32 only), as this package's add-on is (the 0.9.2 DLL isn't yet,
+though it is built with Control Flow Guard; its runtime loads are the C runtime's, of system DLLs); on Linux, its transport modules from root's
 library directories.
 On macOS the per-user install, `~/.hkdfguard/v1`, is loaded only when there is no system-wide one
 and the application has called `allowMacUserInstall()` before first using the library: it is
 verified by its path and then loaded by it, in a folder the user can write, so another process of
 the same user could swap in a library of its own between the two. It is for developer machines;
 production installs system-wide. Its location is found from the account database (the add-on's
-`getpwuid_r`), never `$HOME`, and the library must be at least version 0.9.0 - its `LC_ID_DYLIB` current version,
+`getpwuid_r`), never `$HOME`, and the library must be at least version 0.9.2 - its `LC_ID_DYLIB` current version,
 covered by the signature - so an older signed release can't be planted in its place. On Windows
-the same 0.9.0 floor applies to `HkdfGuard.dll`'s signed version resource, and a DLL with none is
-refused.
+the same 0.9.2 floor applies to `HkdfGuard.dll`'s signed version resource, and a DLL with none is
+refused. On Linux the library carries no version that can be read before it is loaded, so the
+loader asks the package manager that owns the file (`dpkg-query`, else `rpm`, run from `/usr/bin`
+with an empty environment): the package must be 0.9.2 or later, and a library no installed package
+owns - one copied into place, or in an image whose package database was removed - is refused.
 
 Certificate revocation: on Windows, once the signature and its pins have passed, the loader asks
 WinVerifyTrust once more, now checking revocation across the signing chain and allowed to fetch
@@ -274,9 +289,25 @@ silicon macOS) - and must not look like a plaintext key. Anyone who can call `km
 key could otherwise replace a key file and choose your DEK. On Linux and macOS the checks are Node's
 own `fs` calls; on Windows they need Win32 calls (owner and DACL through the opened handle, final
 path, reparse points, 8.3 names, drive type), made through the package's small C add-on
-(`native/hkdfguard_securefile.c`), compiled by node-gyp at install on Windows only. It links only
+(`native/hkdfguard_securefile.c`), compiled by node-gyp at install; on Linux and macOS the same
+add-on reads a path's access control list. On Windows it links only
 `kernel32` and `advapi32`, with `/DEPENDENTLOADFLAG` restricting their resolution to System32, and
 returns facts only: every rule is TypeScript, tested on every platform.
+
+On Linux a file, or a folder above it, on a network filesystem - NFS, SMB/CIFS, NCP, AFS, Coda - is
+refused: its own access control (an NFSv4 ACL, a share's permissions on its server) isn't what the
+permission bits and POSIX ACL show, as Windows refuses every drive but a local fixed one. On macOS
+the same rule is applied by asking the kernel, through the add-on, whether each filesystem on the
+way is a local one: a file or folder on NFS, SMB, AFP or WebDAV is refused.
+
+A file that isn't there is reported missing (`ENOENT`) only where the folders that do exist on its
+path pass the same checks, on every platform: from anywhere else the answer is `EACCES`, since
+whoever could write there could have removed it. On Windows any account that may read a file can
+also hold it open: one open for writing, or without sharing it, is tried again a few times over
+about a third of a second (the asynchronous reads only) before `EBUSY`, and an open that an
+opportunistic lock keeps from returning is cancelled after five seconds, also `EBUSY` - five seconds
+in which the thread, and so the event loop, waits. Where that matters, give read access to key and
+secret files only to accounts you trust.
 
 [Wrap keys with AWS KMS](docs/how-to/use-aws-kms.md) covers the key, IAM permissions, credentials,
 key files, refresh intervals, limitations and troubleshooting.
@@ -819,18 +850,21 @@ git tag v0.2.0 && git push origin main v0.2.0
 
 The **Release** workflow (`release.yml`) then:
 
-1. **version**: checks the tag (`scripts/release-tag.sh`), refusing it unless every package and
-   every reference between them is already at that version.
+1. **version**: refuses a tag whose commit isn't on `main`, so a tag pushed on an unmerged commit
+   releases nothing; then checks the tag (`scripts/release-tag.sh`), refusing it unless every
+   package and every reference between them is already at that version.
 2. **build**: the same `build.yml` CI runs, on every OS.
 3. **pack**: packs every published package once, from the tagged commit, and attests the
    tarballs' build provenance (`gh attestation verify <file> --repo runsecure/hkdfguard-node`).
+   It runs in the `release` environment, so nothing is attested until its reviewers approve.
 4. **publish-npm**: publishes exactly those tarballs to npm with **provenance** - a
    Sigstore-signed statement of the repository, workflow and commit each was built from, which
    `npm audit signatures` verifies - through npm **trusted publishing**, so no long-lived npm token
    is stored. It runs in the `release` environment, and only once the repository variable
    `HKDFGUARD_PUBLISH_NPM` is `true`. A pre-release suffix (`v1.0.0-rc.1`) goes to the `next`
    dist-tag.
-5. **github-release**: creates the GitHub Release with the tarballs and their SHA-256s. Versions
+5. **github-release**: creates the GitHub Release with the tarballs and their SHA-256s, in the
+   `release` environment too. Versions
    `0.x`, and any with a pre-release suffix, are published as GitHub pre-releases.
 
 npm has no author signing like Authenticode; provenance, the registry's own signature and the

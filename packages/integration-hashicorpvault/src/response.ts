@@ -4,7 +4,7 @@ import { STATUS_CODES, type IncomingHttpHeaders, type IncomingMessage } from 'no
 import { Readable } from 'node:stream';
 import { wipe, type DataProtector } from '@runsecure/hkdfguard-abstractions';
 import { JsonReader, JsonToken, MalformedJsonError } from '@runsecure/hkdfguard-abstractions/internal';
-import { readVaultErrors } from './body.js';
+import { quotedErrors, readVaultErrors } from './body.js';
 import { VaultJsonError, VaultResponseError } from './client-errors.js';
 import { JsonValue } from './json.js';
 import { isValidToken, StaticVaultToken } from './token.js';
@@ -218,7 +218,7 @@ export const MAX_QUOTED_BODY_BYTES = 512;
 
 /**
  * The error a refusal is reported as: the errors `body` lists, as {"errors":[...]} or
- * {"error":"..."}. A JSON object listing none - a KV v2 read of a deleted version answers 404 with
+ * {"error":"..."} - in its message as {@link quotedErrors} gives them, whole in its `errors`. A JSON object listing none - a KV v2 read of a deleted version answers 404 with
  * the secret's metadata, custom metadata included - is reported by its status alone: the message is
  * what reaches logs, and the body isn't Vault saying what went wrong. Anything else - a proxy's error
  * page, say - is quoted, at most {@link MAX_QUOTED_BODY_BYTES} of it. Either way the whole body is
@@ -227,7 +227,7 @@ export const MAX_QUOTED_BODY_BYTES = 512;
 export function responseError(status: number, body: Uint8Array, method: string, url: string): VaultResponseError {
   const reason = reasonPhrase(status);
   const errors = readVaultErrors(body);
-  if (errors !== undefined && errors.length > 0) return new VaultResponseError(`${status}${reason}: ${errors.join(', ')}`, status, errors, undefined, method, url);
+  if (errors !== undefined && errors.length > 0) return new VaultResponseError(`${status}${reason}: ${quotedErrors(errors, ', ')}`, status, errors, undefined, method, url);
   const raw = body.length > 0 ? Uint8Array.from(body) : undefined;
   const message = raw === undefined || errors !== undefined ? `${status}${reason}` : `${status}${reason}: ${quoted(raw)}`;
   return new VaultResponseError(message, status, [], raw, method, url);

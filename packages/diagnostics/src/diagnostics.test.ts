@@ -5,7 +5,7 @@ import {
   AttributeNames, CacheMetrics, EventNames, HkdfGuardLog, HkdfGuardTelemetry, LogKeys, MetricNames, recordException, Results, SpanNames,
   type ComponentTelemetry, type Logger,
 } from './index.js';
-import { useMetricRecorder, useSpanRecorder } from '@runsecure/hkdfguard-test-support';
+import { useFailingTracer, useMetricRecorder, useSpanRecorder } from '@runsecure/hkdfguard-test-support';
 
 const allComponents: [string, ComponentTelemetry][] = Object.entries(HkdfGuardTelemetry);
 
@@ -73,6 +73,27 @@ describe('ComponentTelemetry', () => {
       assert.equal(on?.events[0]?.name, EventNames.sensitiveOperation);
       assert.equal(on?.events[0]?.attributes?.[AttributeNames.operationName], 'test-op');
       assert.equal(on?.events[0]?.attributes?.[AttributeNames.name], 'item');
+    });
+  }
+
+  for (const failAt of ['start', 'span', 'after'] as const) {
+    it(`a tracer that throws (${failAt}) changes neither what an operation returns nor what it throws, and it runs once`, async () => {
+      const component = HkdfGuardTelemetry.root;
+      const restore = withSensitiveLogging(component, true);
+      const failing = useFailingTracer(failAt);
+      try {
+        let runs = 0;
+        assert.equal(component.withSpan('ok', (span) => { runs++; component.logSensitiveOperation(span, 'test-op'); return 7; }), 7);
+        assert.equal(runs, 1);
+        assert.throws(() => component.withSpan('failed', () => { runs++; throw new Error('the operation failed'); }), /the operation failed/);
+        assert.equal(runs, 2);
+        assert.equal(await component.withSpan('async', async () => { runs++; return 42; }), 42);
+        await assert.rejects(component.withSpan('async failed', async () => { runs++; throw new Error('failed later'); }), /failed later/);
+        assert.equal(runs, 4);
+      } finally {
+        failing.dispose();
+        restore();
+      }
     });
   }
 

@@ -32,21 +32,26 @@ export function pemBlocks(data: Buffer, fail: (problem: string) => Error): PemBl
     const start = labelEnd + DASHES.length;
     const end = data.indexOf(endMarker, start, 'latin1');
     if (end < 0) throw fail(`A PEM ${label} block has no END line.`);
+    // Searched only as far as the block's end: a file of many small blocks isn't scanned whole for each.
+    const inner = data.subarray(start, end);
+    // No block holds another's BEGIN line. Every BEGIN in the data is then a block returned here, so
+    // none is hidden from a caller that decides by the labels - a private key inside a block of some
+    // other label, which a reader that takes blocks line by line (OpenSSL's) would still find.
+    if (inner.indexOf(BEGIN, 0, 'latin1') >= 0) throw fail(`A PEM ${label} block holds another BEGIN line.`);
     let bodyStart = start;
     const headers = new Set<string>();
     // RFC 1421 headers, as legacy OpenSSL-encrypted keys carry: "Name: value" lines, then a blank
     // line. Base64 has no ':', so a ':' in the block means headers.
-    const colon = data.indexOf(':', start, 'latin1');
-    if (colon >= 0 && colon < end) {
-      let blank = data.indexOf('\n\n', start, 'latin1');
-      const crlf = data.indexOf('\r\n\r\n', start, 'latin1');
+    if (inner.indexOf(':', 0, 'latin1') >= 0) {
+      let blank = inner.indexOf('\n\n', 0, 'latin1');
+      const crlf = inner.indexOf('\r\n\r\n', 0, 'latin1');
       if (crlf >= 0 && (blank < 0 || crlf < blank)) blank = crlf;
-      if (blank < 0 || blank > end) throw fail(`A PEM ${label} block has headers but no blank line after them.`);
-      for (const line of data.subarray(start, blank).toString('latin1').split(/\r?\n/)) {
+      if (blank < 0) throw fail(`A PEM ${label} block has headers but no blank line after them.`);
+      for (const line of inner.subarray(0, blank).toString('latin1').split(/\r?\n/)) {
         const separator = line.indexOf(':');
         if (separator > 0) headers.add(line.slice(0, separator).trim());
       }
-      bodyStart = blank;
+      bodyStart = start + blank;
     }
     blocks.push({ label, headers, body: data.subarray(bodyStart, end) });
     position = end + endMarker.length;

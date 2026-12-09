@@ -23,6 +23,8 @@ export interface WindowsAddon {
   finalPath(file: OpenFileHandle): string;
   /** The opened file's owner and DACL, through its handle (GetSecurityInfo), or the Windows error. */
   fileSecurity(file: OpenFileHandle): WinSecurity | number;
+  /** When the opened file was last written, read through its handle, in milliseconds since the Unix epoch. */
+  fileTime(file: OpenFileHandle): number;
   /** ReadFile straight into `view`: the count, 0 at the end of the file. @throws Error when it fails. */
   readFile(file: OpenFileHandle, view: Uint8Array): number;
   /** Closes the handle; safe to call more than once. */
@@ -56,6 +58,16 @@ export interface UnixAddon {
   posixAcl?(path: string): Uint8Array | null | number;
   /** macOS: the entries of the path's own extended ACL, [] for none, or the errno. */
   extendedAcl?(path: string): MacAclEntry[] | number;
+  /** macOS: the filesystem the path is on, or the errno. */
+  filesystem?(path: string): MountedFilesystem | number;
+}
+
+/** The filesystem a path is on, as native/hkdfguard_securefile.c reads it on macOS (statfs). */
+export interface MountedFilesystem {
+  /** Whether the kernel counts it a local filesystem (MNT_LOCAL): false for NFS, SMB, AFP and WebDAV. */
+  readonly local: boolean;
+  /** Its name: "apfs", "nfs", "smbfs". */
+  readonly type: string;
 }
 
 let addon: WindowsAddon | undefined;

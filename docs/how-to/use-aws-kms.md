@@ -424,6 +424,6 @@ errors:
 | `ERR_HKDFGUARD_INVALID_KEY_FILE` ... `unwrapped` | The file holds what looks like a plaintext key | Treat the key as exposed: replace it, and write the file with `AwsKmsKeyWrapper` |
 | `ERR_HKDFGUARD_INVALID_KEY_FILE` ... `empty` or `larger than` | It isn't a key file | Check the path |
 | `ENOENT` | The file, or a folder on its path, doesn't exist | Check the path |
-| `EBUSY` | Another process has the file open for writing (Windows) | Let the deployment finish writing it |
+| `EBUSY` | Another process holds the file open - for writing, without sharing it, or under an opportunistic lock (Windows) | Let the deployment finish writing it; if it persists, find the process holding it, and keep read access to key files to accounts you trust |
 | `InvalidArgumentError` naming `KeyFileTrust` | A listed SID isn't valid, or is a group everyone is in | List the deployer's own account or group |
 | `UnsupportedPlatformError` | Not Windows, Linux or an Apple silicon Mac - or, on Windows, the add-on wasn't built at install | Read key files on a supported platform; on Windows install the build tools and run `npm rebuild @runsecure/hkdfguard-securefile` |

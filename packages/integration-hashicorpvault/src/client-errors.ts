@@ -28,10 +28,10 @@ export class VaultResponseError extends VaultRequestError {
 }
 
 /**
- * Vault answered a {@link VaultClient} request with a redirect (301, 302 or 307) the client wouldn't
- * follow: redirects are off ({@link VaultClientOptions.followRedirects}), it was the request's
- * second, it would go from https to http, or its location couldn't be read - vault-client-go's
- * RedirectError.
+ * Vault answered a {@link VaultClient} request with a redirect the client wouldn't follow: redirects
+ * are off ({@link VaultClientOptions.followRedirects}), it was the request's second, it would go from
+ * https to http, its location couldn't be read, or it was a 3xx other than 301, 302 or 307 (never
+ * followed, and never read as Vault's answer) - vault-client-go's RedirectError.
  */
 export class VaultRedirectError extends VaultRequestError {
   /** Why the redirect wasn't followed. */

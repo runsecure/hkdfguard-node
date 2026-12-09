@@ -1,7 +1,7 @@
-import { lstatSync, readlinkSync } from 'node:fs';
+import { lstatSync, readlinkSync, statfsSync } from 'node:fs';
 import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
 import { KeyFileError } from './errors.js';
-import { unixAddon, type MacAclEntry, type UnixAddon } from './native.js';
+import { unixAddon, type MacAclEntry, type MountedFilesystem, type UnixAddon } from './native.js';
 import type { KeyFileTrust } from './trust.js';
 
 /*
@@ -265,4 +265,70 @@ export function readLink(path: string): string | undefined {
     if (code === 'EACCES') throw new KeyFileError('EACCES', path, `This account may not read the symbolic link '${path}' (EACCES).`, { cause: error });
     throw new KeyFileError(code ?? 'EIO', path, `readlink('${path}') failed (${code ?? 'unknown error'}).`, { cause: error });
   }
+}
+
+/**
+ * The Linux filesystems a trusted file is never read from, by statfs's f_type: network filesystems
+ * whose own access control - an NFSv4 ACL, a share's permissions on its server - isn't what lstat
+ * and the POSIX ACL show, so an account the checks never see could write there. (Windows refuses
+ * every drive but a local fixed one for the same reason.) A filesystem that keeps POSIX permissions
+ * and ACLs itself - CephFS, Lustre - and FUSE, which a rootless container's own root can be, aren't
+ * among them.
+ */
+export const NETWORK_FILESYSTEMS: ReadonlyMap<number, string> = new Map([
+  [0x6969, 'NFS'], [0xff534d42, 'CIFS (SMB)'], [0xfe534d42, 'SMB2'], [0x517b, 'SMB'], [0x564c, 'NCP'], [0x5346414f, 'AFS'], [0x73757245, 'Coda'],
+]);
+
+/**
+ * Refuses `resolved` - a file's path with every link resolved, as {@link resolveTrusted} returns it -
+ * if it or any folder above it, up to /, is on one of the {@link NETWORK_FILESYSTEMS}. A path whose
+ * filesystem can't be read is refused too. Linux only: on macOS, where a filesystem's type number
+ * isn't fixed, {@link verifyLocalMount} asks the kernel instead.
+ *
+ * @param path The path as given, for messages.
+ * @param typeOf statfs's f_type for a path; throws when it can't be read.
+ * @throws KeyFileError 'EACCES'
+ */
+export function verifyLocalFilesystem(path: string, resolved: string, typeOf: (path: string) => number = filesystemType): void {
+  for (let item = resolved; ; item = parentOf(item)) {
+    let type: number;
+    try {
+      type = typeOf(item);
+    } catch (error) {
+      throw untrusted(path, `the filesystem '${item}' is on couldn't be read (${(error as NodeJS.ErrnoException).code ?? 'EIO'})`);
+    }
+    // f_type is a signed word where long is 32 bits: compared as the unsigned value the kernel defines.
+    const network = NETWORK_FILESYSTEMS.get(type >>> 0);
+    if (network !== undefined) {
+      throw untrusted(path, `'${item}' is on ${network}, a network filesystem whose own access control the checks can't see; `
+        + 'trusted files are only read from a local filesystem');
+    }
+    if (item === '/') return;
+  }
+}
+
+/**
+ * macOS's {@link verifyLocalFilesystem}: refuses `resolved` if it or any folder above it, up to /,
+ * is on a filesystem the kernel doesn't count as local - NFS, SMB, AFP, WebDAV - for the same
+ * reason: who may write there is decided on a server, where these checks can't see. A path whose
+ * filesystem can't be read is refused too.
+ *
+ * @param path The path as given, for messages.
+ * @param filesystemOf The filesystem a path is on (the add-on's statfs), or the errno.
+ * @throws KeyFileError 'EACCES'
+ */
+export function verifyLocalMount(path: string, resolved: string, filesystemOf: (path: string) => MountedFilesystem | number): void {
+  for (let item = resolved; ; item = parentOf(item)) {
+    const mounted = filesystemOf(item);
+    if (typeof mounted === 'number') throw untrusted(path, `the filesystem '${item}' is on couldn't be read (errno ${mounted})`);
+    if (!mounted.local) {
+      throw untrusted(path, `'${item}' is on ${mounted.type === '' ? 'a filesystem that isn\'t local' : mounted.type}, a network filesystem whose `
+        + "own access control the checks can't see; trusted files are only read from a local filesystem");
+    }
+    if (item === '/') return;
+  }
+}
+
+function filesystemType(path: string): number {
+  return statfsSync(path).type;
 }

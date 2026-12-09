@@ -234,7 +234,9 @@ what each operation costs: RSA 3072 and EC keys are billed at a higher rate than
 
 Every Key Vault failure rejects with an `AzureKeyVaultError` (`code`
 `ERR_HKDFGUARD_AZURE_KEY_VAULT`); for a refusal the message names Key Vault's error code and the
-HTTP status, and the SDK's `RestError` is its `cause`. A failed unwrap zeroes the caller's buffer.
+HTTP status, and its `cause` is a summary of the SDK's `RestError`: its `name`, `message`, `code`,
+`statusCode` and stack. The `request` and `response` are left out, because a wrap request's body is
+the DEK and its headers hold the access token. A failed unwrap zeroes the caller's buffer.
 An aborted signal rejects with the SDK's (or Node's) `AbortError`, unchanged. Argument errors - a
 key identifier that isn't one, included - throw `InvalidArgumentError`. Reading a key file fails as
 described for [AWS KMS](use-aws-kms.md#if-something-goes-wrong).

@@ -1,7 +1,7 @@
 import { createHash, randomFillSync } from 'node:crypto';
 import { CryptographyClient, KeyClient, type CryptographyClientOptions, type KeyVaultKey } from '@azure/keyvault-keys';
 import { HkdfGuardError, InvalidArgumentError, MAX_WRAPPED_KEY_BYTES, wipe, type KeyWrapper } from '@runsecure/hkdfguard-abstractions';
-import { KeyFileTrust, readTrustedKeyFile } from '@runsecure/hkdfguard-securefile';
+import { KeyFileTrust, readTrustedKeyFile, readTrustedKeyFileWithModified } from '@runsecure/hkdfguard-securefile';
 import * as envelope from './envelope.js';
 import { AzureKeyVaultError } from './errors.js';
 import { KeyVaultKeyId } from './keyId.js';
@@ -299,6 +299,15 @@ export class AzureKeyVaultKeyWrapper implements KeyWrapper {
     return readTrustedKeyFile(path, this.keyFileTrust, signal);
   }
 
+  /**
+   * {@link readKeyFile}, with when the file was last written - read through the same open file that
+   * was checked and read, so it is that file's time. buildKeyRing takes the key file's age
+   * (keyFileMaxAgeDays) from it. Fails as readKeyFile does.
+   */
+  async readKeyFileWithModified(path: string, signal?: AbortSignal): ReturnType<typeof readTrustedKeyFileWithModified> {
+    return readTrustedKeyFileWithModified(path, this.keyFileTrust, signal);
+  }
+
   private async wrapOwned(key: Uint8Array, result: Uint8Array, signal: AbortSignal | undefined): Promise<number> {
     const wrappingKey = await this.resolve(this.wrappingKey, 'wrap', signal);
     const unsigned = await this.call(wrappingKey, 'wrap', async (client) => {
@@ -338,7 +347,7 @@ export class AzureKeyVaultKeyWrapper implements KeyWrapper {
       const translated = this.translate(error, operation, key);
       if (isRestError(error) && error.statusCode === 403) {
         throw new AzureKeyVaultError(operation, key.toString(), `Azure Key Vault ${operation} for key '${key.name}' couldn't read its current version: `
-          + `${restErrorCode(error)} (HTTP 403). Give the identity get on the key, or name a version in its key identifier.`, { cause: error });
+          + `${restErrorCode(error)} (HTTP 403). Give the identity get on the key, or name a version in its key identifier.`, { cause: withoutMessages(error) });
       }
       throw translated;
     }
@@ -392,19 +401,20 @@ export class AzureKeyVaultKeyWrapper implements KeyWrapper {
   // Turns Azure failures into the AzureKeyVaultError every operation fails with: a service refusal (a
   // RestError with an HTTP status, naming Key Vault's error code), or a failure on the way (a credential
   // that can't get a token, a refused connection, a key the SDK refuses to use: its message). An abort,
-  // and this package's own errors, are left as they are.
+  // and this package's own errors, are left as they are. The cause is never the SDK's RestError
+  // itself, which holds the request it failed on - for a wrap, the DEK (see withoutMessages).
   private translate(error: unknown, operation: Operation, key: KeyVaultKeyId): unknown {
     if (error instanceof HkdfGuardError || typeof error !== 'object' || error === null) return error;
     const failure = error as { name?: unknown; message?: unknown; code?: unknown };
     if (failure.name === 'AbortError') return error;
     if (isRestError(error) && typeof error.statusCode === 'number') {
       return new AzureKeyVaultError(operation, key.toString(),
-        `Azure Key Vault ${operation} failed for key '${key.name}': ${restErrorCode(error)} (HTTP ${error.statusCode}).`, { cause: error });
+        `Azure Key Vault ${operation} failed for key '${key.name}': ${restErrorCode(error)} (HTTP ${error.statusCode}).`, { cause: withoutMessages(error) });
     }
     // A request that never got an answer has the socket's error code (ECONNREFUSED, say), and may have
     // no message: a connection refused on every address a name resolves to is reported without one.
     const message = [failure.message, failure.code, failure.name].find((part) => typeof part === 'string' && part !== '') ?? error.constructor.name;
-    return new AzureKeyVaultError(operation, key.toString(), `Azure Key Vault ${operation} failed for key '${key.name}': ${message}`, { cause: error });
+    return new AzureKeyVaultError(operation, key.toString(), `Azure Key Vault ${operation} failed for key '${key.name}': ${message}`, { cause: withoutMessages(error) });
   }
 
   private fail(operation: Operation, key: KeyVaultKeyId): envelope.Fail {
@@ -436,6 +446,24 @@ interface RestErrorLike {
 // does, so any copy of the SDK the application installed is recognized.
 function isRestError(error: unknown): error is RestErrorLike {
   return typeof error === 'object' && error !== null && (error as { name?: unknown }).name === 'RestError';
+}
+
+/**
+ * What an AzureKeyVaultError keeps of a failure as its cause. A RestError carries the request it
+ * failed on and the response it got: a wrapKey request's body is the plaintext DEK, and the request's
+ * headers hold the bearer token. An error is logged, serialized and passed around long after the
+ * call, and nothing would ever zero that copy - so a RestError is replaced by an error with its name,
+ * message, code, status and stack, and nothing else. Any other failure is kept as it is.
+ */
+function withoutMessages(error: unknown): unknown {
+  if (!isRestError(error)) return error;
+  const source = error as RestErrorLike & { message?: unknown; stack?: unknown };
+  const summary = new Error(typeof source.message === 'string' ? source.message : '') as Error & { code?: string; statusCode?: number };
+  summary.name = 'RestError';
+  if (typeof source.code === 'string') summary.code = source.code;
+  if (typeof source.statusCode === 'number') summary.statusCode = source.statusCode;
+  if (typeof source.stack === 'string') summary.stack = source.stack;
+  return summary;
 }
 
 function restErrorCode(error: RestErrorLike): string {

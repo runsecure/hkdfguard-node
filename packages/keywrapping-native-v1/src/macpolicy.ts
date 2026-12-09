@@ -24,7 +24,9 @@ import { ENOENT, ENOTDIR, FileType, PERM_GROUP_WRITE, PERM_OTHER_WRITE, type Fil
  *     of a user install, by root or the current user.
  *  3. Code signature. The file's signature must be valid and satisfy MAC_CODE_REQUIREMENT.
  *     Its version - LC_ID_DYLIB's current_version, which the signature covers - must be at least
- *     MAC_MINIMUM_LIBRARY_VERSION, so an older genuine release can't be planted in its place.
+ *     MAC_MINIMUM_LIBRARY_VERSION, so an older genuine release can't be planted in its place. In a
+ *     universal file every arm64 slice must meet it, since which of them dyld maps isn't decided
+ *     here.
  *  4. What dyld loaded. dyld looks for the leaf name of the library - and of every library it
  *     loads - in each DYLD_LIBRARY_PATH directory first, and in the DYLD_FALLBACK_* ones when a
  *     path fails, so the loader refuses before dlopen if any of them is set, and after dlopen asks
@@ -57,10 +59,10 @@ export const PROBE_EXPORT = 'hkdfguard_wrap_dek';
 
 /**
  * The oldest native library release this package loads, in Mach-O's packed form
- * (major << 16 | minor << 8 | patch): 0.9.0. A release that fixes a security problem in the library
+ * (major << 16 | minor << 8 | patch): 0.9.2. A release that fixes a security problem in the library
  * raises it, so an older, genuinely signed copy can't be put back in its place.
  */
-export const MAC_MINIMUM_LIBRARY_VERSION = macPackVersion(0, 9, 0);
+export const MAC_MINIMUM_LIBRARY_VERSION = macPackVersion(0, 9, 2);
 /** How much of the file is read to find its version. */
 export const MAC_VERSION_READ_LIMIT = 64 * 1024;
 
@@ -233,8 +235,8 @@ export function macFormatVersion(version: number): string {
 
 /**
  * LC_ID_DYLIB's current_version, read from the start of a Mach-O file: a thin arm64 image, or the
- * arm64 slice of a fat one. `data` is at most the first MAC_VERSION_READ_LIMIT bytes. Throws an
- * Error describing what is wrong for anything malformed, truncated or not arm64.
+ * lowest among the arm64 slices of a fat one. `data` is at most the first MAC_VERSION_READ_LIMIT
+ * bytes. Throws an Error describing what is wrong for anything malformed, truncated or not arm64.
  */
 export function macDylibCurrentVersion(data: Uint8Array): number {
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -249,14 +251,20 @@ function fatArm64Version(data: Uint8Array, view: DataView, wide: boolean): numbe
   const count = view.getUint32(4, false);
   const entrySize = wide ? 32 : 20;
   if (count * entrySize + 8 > data.length) throw new Error(`fat header lists ${count} architectures, more than were read`);
+  // A fat file may list several arm64 slices (arm64 and arm64e, or the same one twice), each signed
+  // on its own, and dyld - not this - picks the one it maps. So every one of them must be readable,
+  // and the lowest version is the file's: a current slice can't vouch for an old one beside it.
+  let lowest: number | undefined;
   for (let i = 0; i < count; i++) {
     const entry = 8 + i * entrySize;
     if (view.getUint32(entry, false) !== CPU_TYPE_ARM64) continue;
     const offset = wide ? Number(view.getBigUint64(entry + 8, false)) : view.getUint32(entry + 8, false);
-    if (offset >= data.length) throw new Error(`the arm64 slice starts at ${offset}, beyond the ${data.length} bytes read`);
-    return thinArm64Version(data.subarray(offset));
+    if (offset >= data.length) throw new Error(`an arm64 slice starts at ${offset}, beyond the ${data.length} bytes read`);
+    const version = thinArm64Version(data.subarray(offset));
+    if (lowest === undefined || version < lowest) lowest = version;
   }
-  throw new Error('no arm64 slice');
+  if (lowest === undefined) throw new Error('no arm64 slice');
+  return lowest;
 }
 
 function thinArm64Version(data: Uint8Array): number {

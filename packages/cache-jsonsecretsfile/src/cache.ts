@@ -204,8 +204,10 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
     try {
       return await this.#loadOnce();
     } catch (error) {
-      // A file that can't even be examined is looked at again next time.
-      if (signature !== undefined) this.#failure = { error, signature, until: Date.now() + FAILURE_RETRY_MS };
+      // A file that can't even be examined is looked at again next time; so is one another process
+      // held open, or the system couldn't read - neither is the file's doing, nor changes its signature.
+      const passing = error instanceof KeyFileError && (error.code === 'EBUSY' || error.code === 'EIO');
+      if (signature !== undefined && !passing) this.#failure = { error, signature, until: Date.now() + FAILURE_RETRY_MS };
       throw error;
     }
   }

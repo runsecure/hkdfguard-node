@@ -8,7 +8,7 @@ import {
   apiBase, checkConnectionOptions, chunksOf, copyTokenWithin, isTransient, isValidSegment, MAX_TOKEN_LENGTH, putToken, readBody, readVaultErrors,
   sendAttempt, vaultHeaders, VaultConnector, vaultRefusal, VaultRequestError, withRetries, type VaultTokenSource,
 } from '@runsecure/hkdfguard-integration-hashicorpvault';
-import { KeyFileTrust, readTrustedKeyFile } from '@runsecure/hkdfguard-securefile';
+import { KeyFileTrust, readTrustedKeyFile, readTrustedKeyFileWithModified } from '@runsecure/hkdfguard-securefile';
 import { decodeInto, encodedLength, encodeInto } from './base64.js';
 import { HashiCorpVaultTransitError } from './errors.js';
 import { MAX_CONTEXT_LENGTH, type HashiCorpVaultTransitKeyWrapperOptions } from './options.js';
@@ -289,6 +289,15 @@ export class HashiCorpVaultTransitKeyWrapper implements KeyWrapper {
    */
   async readKeyFile(path: string, signal?: AbortSignal): Promise<Uint8Array> {
     return readTrustedKeyFile(path, this.#keyFileTrust, signal);
+  }
+
+  /**
+   * {@link readKeyFile}, with when the file was last written - read through the same open file that
+   * was checked and read, so it is that file's time. buildKeyRing takes the key file's age
+   * (keyFileMaxAgeDays) from it. Fails as readKeyFile does.
+   */
+  async readKeyFileWithModified(path: string, signal?: AbortSignal): ReturnType<typeof readTrustedKeyFileWithModified> {
+    return readTrustedKeyFileWithModified(path, this.#keyFileTrust, signal);
   }
 
   /**

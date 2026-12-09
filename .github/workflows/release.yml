@@ -10,15 +10,22 @@
 # pre-release; a pre-release suffix is also published to npm under the "next" dist-tag rather than
 # "latest", so `npm install` never picks it up by default. Five jobs:
 #
-#   version         turns the tag into the version it releases (scripts/release-tag.sh); fails on a
-#                   malformed tag, or unless every package and every reference between them is
-#                   already at that version.
+#   version         requires the tagged commit to be on main, then turns the tag into the version it
+#                   releases (scripts/release-tag.sh); fails on a malformed tag, or unless every
+#                   package and every reference between them is already at that version.
 #   build           build.yml, the same reusable workflow ci.yml runs, on every supported OS.
 #   pack            packs every published package from the tagged commit, once, and attests the
-#                   provenance of those exact tarballs. They are what both publish jobs ship.
+#                   provenance of those exact tarballs. They are what both publish jobs ship. In
+#                   the "release" environment: nothing is attested as this repository's release
+#                   until the environment's reviewers approve.
 #   publish-npm     publishes those tarballs to npm with provenance, in the "release" environment.
 #                   Off until the repository variable HKDFGUARD_PUBLISH_NPM is "true".
-#   github-release  creates the GitHub Release with the tarballs and their SHA-256s.
+#   github-release  creates the GitHub Release with the tarballs and their SHA-256s, in the
+#                   "release" environment too.
+#
+# pack, publish-npm and github-release each wait for the "release" environment, so with required
+# reviewers a release is approved once per job; version and build, which sign and publish nothing,
+# run without it.
 #
 # How the packages are signed. npm has no Authenticode-style signing of a package by its author;
 # what proves a package's origin is:
@@ -48,12 +55,16 @@
 #     publishing names GitHub Actions, the repository runsecure/hkdfguard-node, the workflow file
 #     release.yml and the environment "release". npm then accepts only this workflow's OIDC token
 #     for that package, and provenance is attached automatically. Needs npm 11.5.1 or later, which
-#     the publish job installs.
+#     the publish job installs. scripts/configure-trusted-publishing.sh configures every package at
+#     once with `npm trust github` (npm 11.15.0 or later, logged in, 2FA on the account).
+#   - Every published package.json's repository.url must be this repository
+#     (git+https://github.com/runsecure/hkdfguard-node.git): npm refuses a provenance statement
+#     for any other. scripts/check.sh fails a package without it.
 #   - Trusted publishing can only be configured on a package that already exists. For the very
 #     first release, store a granular npm access token (publish rights on the @runsecure scope, a
-#     short expiry) as the "release" environment's NPM_TOKEN secret; once every package exists and
-#     has its trusted publisher, delete the secret and the token. While it is unset, the token is
-#     empty and only trusted publishing can succeed.
+#     short expiry) as the "release" environment's NPM_TOKEN secret; once every package exists, run
+#     scripts/configure-trusted-publishing.sh, then delete the secret and revoke the token. While
+#     it is unset, the token is empty and only trusted publishing can succeed.
 #   - The "release" environment (Settings > Environments), restricted to tags matching v*, ideally
 #     with required reviewers: a publish to npm can be deprecated but never truly undone.
 #   - The repository variable HKDFGUARD_PUBLISH_NPM set to "true". Until then, releases go to
@@ -97,6 +108,23 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+          fetch-depth: 0 # every branch's history, for the check below
+
+      # A tag can be pushed on any commit by anyone who may push tags, including one that was never
+      # reviewed or merged. Only a commit that main contains is released; every later job needs
+      # this one, so nothing is built, attested or published for any other.
+      - name: Require the tagged commit to be on main
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse --verify "HEAD^{commit}")"
+          if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+            echo "::error::$TAG is on $commit, which is not on main; merge it to main and tag that commit."
+            exit 1
+          fi
+          echo "$TAG ($commit) is on main."
 
       - name: Set up Node.js
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
@@ -123,6 +151,9 @@ jobs:
   pack:
     needs: [version, build]
     runs-on: ubuntu-24.04
+    # The attestation below is a signed statement that these tarballs are this repository's
+    # release: it waits for the environment's approval, as publishing does.
+    environment: release
     permissions:
       contents: read
       id-token: write     # build provenance attestation (signing)
@@ -251,6 +282,7 @@ jobs:
     # publishing is switched off.
     if: ${{ !cancelled() && needs.pack.result == 'success' && (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped') }}
     runs-on: ubuntu-24.04 # only needs the gh CLI (preinstalled)
+    environment: release
     permissions:
       contents: write # create the GitHub Release
     steps:

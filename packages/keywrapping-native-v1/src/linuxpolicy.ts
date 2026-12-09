@@ -16,7 +16,9 @@ import { ENOENT, ENOTDIR, FileType, PERM_GROUP_WRITE, PERM_OTHER_WRITE, type Fil
  *  3. Environment. Every location LD_LIBRARY_PATH, LD_PRELOAD or LD_AUDIT names must pass the same
  *     path checks, in both the environment the process started with and the current one; and
  *     LD_PROFILE and LD_DYNAMIC_WEAK, which change how the linker binds the library's symbols and
- *     have no use in production, must be unset.
+ *     have no use in production, must be unset. The environment the process started with is
+ *     /proc/self/environ; if that can't be read, the load is refused, since the current environment
+ *     may no longer show what the linker read at startup.
  *  4. What would be loaded. Before dlopen, the process's own dynamic linker is asked, in list mode
  *     (ld.so --list, the mechanism ldd uses), where it would find every object the library pulls
  *     in, under the LD_LIBRARY_PATH, LD_PRELOAD and GLIBC_TUNABLES the process started with (the
@@ -28,6 +30,13 @@ import { ENOENT, ENOTDIR, FileType, PERM_GROUP_WRITE, PERM_OTHER_WRITE, type Fil
  *     object in its dependency closure must be bound to a file that passes the path checks. This
  *     catches what list mode can't see: a dependency name the process had already bound to some
  *     other object before the library was loaded.
+ *
+ *  6. Version. The package that installed the library must be at least
+ *     LINUX_MINIMUM_LIBRARY_VERSION, so an older genuine release - one with a problem since fixed -
+ *     isn't loaded. The library carries no version of its own that could be read before loading
+ *     it, so the package manager that owns the file is asked (dpkg-query, else rpm, each run from
+ *     a path that passes the path checks, with an empty environment); a file no package owns, or
+ *     whose version can't be read, is refused.
  *
  * The library is not content-pinned: path integrity is what the loader enforces. A release's
  * authenticity is the installer's to verify - its build-provenance attestation before installing,
@@ -45,8 +54,99 @@ export const ENV_PRELOAD = 'LD_PRELOAD';
 export const ENV_AUDIT = 'LD_AUDIT';
 /** Settings the linker reads at startup that decide which subdirectories it searches; passed to its list mode as they are. */
 export const ENV_TUNABLES = 'GLIBC_TUNABLES';
+/** Where the kernel shows the environment the process started with. */
+export const LINUX_STARTUP_ENVIRONMENT = '/proc/self/environ';
 /** Variables that change how the linker binds symbols, refused whatever their value: nothing in production sets them. */
 export const LINUX_REFUSED_VARIABLES: readonly string[] = ['LD_PROFILE', 'LD_DYNAMIC_WEAK'];
+
+/**
+ * The oldest Linux native library package this loader accepts ([major, minor, patch]): 0.9.2, as on
+ * Windows and macOS. Raise it when a release fixes a security issue.
+ */
+export const LINUX_MINIMUM_LIBRARY_VERSION: readonly [number, number, number] = [0, 9, 2];
+/** The package managers asked which package owns the library, at the only paths they are run from. */
+export const LINUX_DPKG_QUERY = '/usr/bin/dpkg-query';
+export const LINUX_RPM = '/usr/bin/rpm';
+
+/** Runs a package manager, resolving to what it printed, or undefined if it isn't installed or failed. */
+export type PackageQuery = (program: string, args: readonly string[]) => string | undefined;
+
+/** A Debian package name, with an optional architecture qualifier - all dpkg-query may be given back. */
+const DEB_PACKAGE = /^[a-z0-9][a-z0-9+.-]{1,127}(?::[a-z0-9-]{1,32})?$/;
+
+/**
+ * The upstream version of a package version, as [major, minor, patch]: [0, 9, 2] for "0.9.2",
+ * "0.9.2-1", "1:0.9.2-1ubuntu1" (a Debian epoch and revision) and "0.9.2~rc1"; undefined when it
+ * doesn't start with three numbers.
+ */
+export function linuxParsePackageVersion(text: string): [number, number, number] | undefined {
+  const match = /^(?:[0-9]{1,9}:)?([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(?![0-9.])/.exec(text.trim());
+  return match === null ? undefined : [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+/**
+ * The paths a package manager may have recorded the library under, in the order asked: its resolved
+ * path; the path it was found at, when that is a link; and, where /usr is merged, the same file
+ * under /lib or /lib64 - dpkg records a file by the path its package shipped it at, which for an
+ * older package is /lib/... though the file is in /usr/lib. That alias is added only when
+ * `resolveDirectory` (a folder's resolved, trusted path, or undefined) shows its folder to be the
+ * very folder the library is in, so it can never name a different file.
+ */
+export function linuxPackagePaths(resolved: string, found: string, resolveDirectory: (path: string) => string | undefined): string[] {
+  const paths = resolved === found ? [resolved] : [resolved, found];
+  const folder = linuxParentOf(resolved);
+  if (folder.startsWith('/usr/lib')) {
+    const alias = folder.slice('/usr'.length);
+    if (resolveDirectory(alias) === folder) paths.push(`${alias}${resolved.slice(folder.length)}`);
+  }
+  return paths;
+}
+
+/**
+ * The version of the installed package that owns one of `paths` - the library's resolved path, and
+ * the path it was found at when that is a link - as the package manager prints it; undefined when
+ * no package manager owns any of them. dpkg-query is asked first, then rpm; `query` runs one.
+ */
+export function linuxPackageVersion(paths: readonly string[], query: PackageQuery): string | undefined {
+  for (const path of paths) {
+    // "libhkdfguard1:amd64: /usr/lib/x86_64-linux-gnu/libhkdfguard.so.1"; a diversion's line doesn't end that way.
+    const owners = query(LINUX_DPKG_QUERY, ['--search', path]);
+    const line = owners?.split('\n').find((l) => l.endsWith(`: ${path}`));
+    const owner = line?.slice(0, -`: ${path}`.length);
+    if (owner !== undefined && DEB_PACKAGE.test(owner)) {
+      // "ii  0.9.2-1": wanted and fully installed, then its version.
+      const shown = query(LINUX_DPKG_QUERY, ['--show', '--showformat=${db:Status-Abbrev} ${Version}', owner])?.trim();
+      if (shown?.startsWith('ii ')) return shown.slice(3).trim();
+    }
+  }
+  for (const path of paths) {
+    const shown = query(LINUX_RPM, ['--query', '--file', '--queryformat', '%{VERSION}\\n', path])?.trim();
+    if (shown !== undefined && shown !== '' && !shown.includes('\n')) return shown;
+  }
+  return undefined;
+}
+
+/**
+ * Refuses a library whose package version - as {@link linuxPackageVersion} found it, or undefined - is
+ * unknown, unreadable or below LINUX_MINIMUM_LIBRARY_VERSION.
+ */
+export function linuxRequireMinimumVersion(path: string, packageVersion: string | undefined): void {
+  const minimum = LINUX_MINIMUM_LIBRARY_VERSION.join('.');
+  if (packageVersion === undefined) {
+    throw new UntrustedError(`Could not tell which version of the HkdfGuard native library '${path}' is: no installed package (dpkg or rpm) owns `
+      + `it. This package loads version ${minimum} or later only; install the libhkdfguard1 package (hkdfguard-libs on RPM distributions).`);
+  }
+  const version = linuxParsePackageVersion(packageVersion);
+  if (version === undefined) {
+    throw new UntrustedError(`The package that installed the HkdfGuard native library '${path}' has version '${packageVersion.slice(0, 64)}', which `
+      + `this loader can't read; it loads version ${minimum} or later only.`);
+  }
+  const order = version.findIndex((part, i) => part !== LINUX_MINIMUM_LIBRARY_VERSION[i]);
+  if (order !== -1 && version[order]! < LINUX_MINIMUM_LIBRARY_VERSION[order]!) {
+    throw new UntrustedError(`'${path}' is HkdfGuard native library version ${version.join('.')}, older than the minimum this package accepts `
+      + `(${minimum}); install a current release.`);
+  }
+}
 
 /** Where the package may have installed the library for a process of `arch`, in the order tried. */
 export function linuxCandidatePaths(arch: string): string[] {
@@ -156,18 +256,33 @@ export function linuxResolveTrusted(path: string, expected: FileType, getStatus:
 }
 
 /**
- * Every value each dynamic-linker variable has had: in the environment the process started with
- * (`initialEnvironment`, /proc/self/environ's NUL-separated block, or undefined if unreadable) and
- * in the current one.
+ * The environment the process started with: /proc/self/environ's NUL-separated block (`read`
+ * reads it), which is where the dynamic linker took its variables from. If it can't be read the
+ * load is refused. The current environment can't stand in for it: anything that has run in this
+ * process may have changed or removed an LD_LIBRARY_PATH or LD_PRELOAD the linker is still acting
+ * on, and those locations would then go unchecked.
  */
-export function linuxReadEnvironment(current: Readonly<Record<string, string | undefined>>, initialEnvironment: Uint8Array | undefined): Map<string, string[]> {
+export function linuxStartupEnvironment(read: () => Uint8Array): Uint8Array {
+  try {
+    return read();
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new UntrustedError(`Could not read the environment this process started with (${LINUX_STARTUP_ENVIRONMENT}: ${reason}), so where its `
+      + "dynamic linker loads from can't be checked; refusing to load the HkdfGuard native library. /proc must be mounted and this process "
+      + 'able to read its own entries there, which a process that has made itself non-dumpable may not be.', { cause: error });
+  }
+}
+
+/**
+ * Every value each dynamic-linker variable has had: in the environment the process started with
+ * (`initialEnvironment`, /proc/self/environ's NUL-separated block) and in the current one.
+ */
+export function linuxReadEnvironment(current: Readonly<Record<string, string | undefined>>, initialEnvironment: Uint8Array): Map<string, string[]> {
   const names = [ENV_LIBRARY_PATH, ENV_PRELOAD, ENV_AUDIT, ...LINUX_REFUSED_VARIABLES];
   const values = new Map(names.map((n) => [n, [] as string[]]));
-  if (initialEnvironment !== undefined) {
-    for (const entry of new TextDecoder().decode(initialEnvironment).split('\0')) {
-      const equals = entry.indexOf('=');
-      if (equals > 0) values.get(entry.slice(0, equals))?.push(entry.slice(equals + 1));
-    }
+  for (const entry of new TextDecoder().decode(initialEnvironment).split('\0')) {
+    const equals = entry.indexOf('=');
+    if (equals > 0) values.get(entry.slice(0, equals))?.push(entry.slice(equals + 1));
   }
   for (const name of names) {
     const value = current[name];
@@ -230,19 +345,14 @@ export function linuxVerifyEnvironment(environment: ReadonlyMap<string, readonly
 /**
  * The whole environment the dynamic linker's list mode runs with: the LD_LIBRARY_PATH, LD_PRELOAD
  * and GLIBC_TUNABLES the process started with (`initialEnvironment`, /proc/self/environ's block) -
- * what dlopen itself uses, since the linker reads them once at startup - and nothing else. When
- * that block can't be read, the current environment's values stand in for it, rather than none.
- * LD_AUDIT is left out: an audit module is code the list run would execute, and its locations were
- * already checked before this runs.
+ * what dlopen itself uses, since the linker reads them once at startup - and nothing else: never
+ * the current environment's values, which the linker isn't using. LD_AUDIT is left out: an audit
+ * module is code the list run would execute, and its locations were already checked before this
+ * runs.
  */
-export function linuxListingEnvironment(initialEnvironment: Uint8Array | undefined,
-  current: Readonly<Record<string, string | undefined>> = {}): Record<string, string> {
+export function linuxListingEnvironment(initialEnvironment: Uint8Array): Record<string, string> {
   const environment: Record<string, string> = {};
   const names = [ENV_LIBRARY_PATH, ENV_PRELOAD, ENV_TUNABLES];
-  if (initialEnvironment === undefined) {
-    for (const name of names) if (current[name] !== undefined) environment[name] = current[name];
-    return environment;
-  }
   for (const entry of new TextDecoder().decode(initialEnvironment).split('\0')) {
     const equals = entry.indexOf('=');
     const name = equals < 0 ? '' : entry.slice(0, equals);

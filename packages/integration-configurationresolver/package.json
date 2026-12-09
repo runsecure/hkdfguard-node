@@ -1,8 +1,13 @@
 {
   "name": "@runsecure/hkdfguard-integration-configurationresolver",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "Resolves configuration templates - \"Password=${db-password}\" - from HkdfGuard's protected caches: a value provider over any protected cache, and a cache collection that resolves the templates its sources hold. Includes the parts of ConfigurationResolver it needs.",
   "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/runsecure/hkdfguard-node.git",
+    "directory": "packages/integration-configurationresolver"
+  },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
@@ -20,12 +25,12 @@
     "test": "node --test --test-timeout=120000 \"dist/**/*.test.js\""
   },
   "dependencies": {
-    "@runsecure/hkdfguard-abstractions": "0.9.1",
-    "@runsecure/hkdfguard-diagnostics": "0.9.1"
+    "@runsecure/hkdfguard-abstractions": "0.9.2",
+    "@runsecure/hkdfguard-diagnostics": "0.9.2"
   },
   "devDependencies": {
-    "@runsecure/hkdfguard-cache": "0.9.1",
-    "@runsecure/hkdfguard-dek": "0.9.1",
+    "@runsecure/hkdfguard-cache": "0.9.2",
+    "@runsecure/hkdfguard-dek": "0.9.2",
     "@runsecure/hkdfguard-test-support": "0.0.0"
   },
   "engines": {

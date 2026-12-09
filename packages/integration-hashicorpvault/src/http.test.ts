@@ -6,9 +6,9 @@ import { afterEach, describe, it } from 'node:test';
 import { HkdfGuardError, InvalidArgumentError, type DataProtector } from '@runsecure/hkdfguard-abstractions';
 import { KeyRing } from '@runsecure/hkdfguard-dek';
 import { RecordingKey } from '@runsecure/hkdfguard-test-support';
-import { describeAnswer, readBody, readVaultErrors, vaultRefusal } from './body.js';
+import { describeAnswer, MAX_QUOTED_ERRORS_LENGTH, quotedErrors, readBody, readVaultErrors, vaultRefusal } from './body.js';
 import {
-  apiBase, checkConnectionOptions, checkConnectionSettings, DEFAULT_RETRY_DELAY_MS, DEFAULT_TIMEOUT_MS, isLoopback, isValidPath, isValidSegment,
+  apiBase, checkConnectionOptions, checkConnectionSettings, connectTo, DEFAULT_RETRY_DELAY_MS, DEFAULT_TIMEOUT_MS, isLoopback, isValidPath, isValidSegment,
   MAX_RETRY_COUNT, MAX_RETRY_DELAY_MS, MAX_TIMEOUT_MS, MIN_RETRY_COUNT, NAMESPACE_HEADER, REQUEST_HEADER, retryDelay, TOKEN_HEADER,
   type VaultConnectionOptions,
 } from './connection.js';
@@ -72,6 +72,21 @@ describe('connection', () => {
   it('knows loopback, with or without brackets, and resolves no name', () => {
     for (const host of ['localhost', '127.0.0.1', '127.8.9.10', '::1', '[::1]']) assert.ok(isLoopback(host), host);
     for (const host of ['vault.example.com', '128.0.0.1', '::2', 'localhost.example.com']) assert.ok(!isLoopback(host), host);
+  });
+
+  it('connects to 127.0.0.1 for localhost over http, never asking the resolver, and keeps the Host header', () => {
+    assert.deepEqual(connectTo(false, 'localhost', 8200), { hostname: '127.0.0.1', host: 'localhost:8200' });
+    assert.deepEqual(connectTo(false, 'localhost', undefined), { hostname: '127.0.0.1', host: 'localhost' });
+    assert.deepEqual(connectTo(true, 'localhost', 8200), { hostname: 'localhost', host: undefined });
+    for (const host of ['127.0.0.1', '::1', 'vault.example.com']) assert.deepEqual(connectTo(false, host, 8200), { hostname: host, host: undefined });
+  });
+
+  it("never repeats an address's credentials, query or fragment in its refusal", () => {
+    for (const address of ['https://svc:Pa55w0rd@vault.example.com:8200', 'https://vault.example.com/?token=Pa55w0rd', 'https://vault.example.com/#Pa55w0rd',
+      'http://svc:Pa55w0rd@vault.example.com', 'svc:Pa55w0rd@vault.example.com', 'https://svc:Pa55/w0rd@vault.example.com']) {
+      assert.throws(() => apiBase(address, 'a token'), (e: unknown) => e instanceof InvalidArgumentError
+        && !/Pa55|w0rd/.test(e.message) && e.message.includes('vault.example.com'), address);
+    }
   });
 
   it('applies the shared defaults, and checks the options every integration shares', () => {
@@ -346,6 +361,11 @@ describe('reading answers', () => {
     assert.equal(describeAnswer(403, ['a', 'b']), '403 Forbidden: a; b');
     assert.equal(describeAnswer(404, []), '404 NotFound');
     assert.equal(describeAnswer(299, undefined), '299');
+    // What Vault's errors say reaches logs: no control characters, and only so much of them.
+    assert.equal(quotedErrors(['a\r\nforged line', 'b\u001b[31m', 'c\u2028d'], '; '), 'a  forged line; b [31m; c d');
+    assert.equal(describeAnswer(500, ['x\ny']), '500 InternalServerError: x y');
+    const long = quotedErrors(['e'.repeat(MAX_QUOTED_ERRORS_LENGTH + 100)], ', ');
+    assert.equal(long, `${'e'.repeat(MAX_QUOTED_ERRORS_LENGTH)}... (${MAX_QUOTED_ERRORS_LENGTH + 100} characters)`);
   });
 
   it('reports a refusal as a VaultRequestError, transient as its status says', () => {

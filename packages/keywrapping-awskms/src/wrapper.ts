@@ -1,6 +1,6 @@
 import { DecryptCommand, EncryptCommand, GenerateDataKeyWithoutPlaintextCommand } from '@aws-sdk/client-kms';
 import { InvalidArgumentError, MAX_WRAPPED_KEY_BYTES, wipe, type KeyWrapper } from '@runsecure/hkdfguard-abstractions';
-import { KeyFileTrust, readTrustedKeyFile } from '@runsecure/hkdfguard-securefile';
+import { KeyFileTrust, readTrustedKeyFile, readTrustedKeyFileWithModified } from '@runsecure/hkdfguard-securefile';
 import { AwsKmsError } from './errors.js';
 
 /** The length of the DEK {@link AwsKmsKeyWrapper.generateAndWrap} generates: 32 bytes (AES-256). */
@@ -212,6 +212,15 @@ export class AwsKmsKeyWrapper implements KeyWrapper {
    */
   async readKeyFile(path: string, signal?: AbortSignal): Promise<Uint8Array> {
     return readTrustedKeyFile(path, this.keyFileTrust, signal);
+  }
+
+  /**
+   * {@link readKeyFile}, with when the file was last written - read through the same open file that
+   * was checked and read, so it is that file's time. buildKeyRing takes the key file's age
+   * (keyFileMaxAgeDays) from it. Fails as readKeyFile does.
+   */
+  async readKeyFileWithModified(path: string, signal?: AbortSignal): ReturnType<typeof readTrustedKeyFileWithModified> {
+    return readTrustedKeyFileWithModified(path, this.keyFileTrust, signal);
   }
 
   // A fresh context per request, so nothing the SDK (or a middleware the application added to the

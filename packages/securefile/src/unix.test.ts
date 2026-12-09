@@ -5,7 +5,9 @@ import { KeyFileError } from './errors.js';
 import { KeyFileTrust } from './trust.js';
 import type { MacAclEntry, UnixAddon } from './native.js';
 import {
-  aclWriters, MAC_WRITE_RIGHTS, macAclWriters, MAX_SYMBOLIC_LINKS, parentOf, posixAclWriters, resolveTrusted, type AclWriter, type UnixFileStatus,
+  aclWriters, MAC_WRITE_RIGHTS, macAclWriters, MAX_SYMBOLIC_LINKS, NETWORK_FILESYSTEMS, parentOf, posixAclWriters, resolveTrusted, verifyLocalFilesystem,
+  verifyLocalMount,
+  type AclWriter, type UnixFileStatus,
 } from './unix.js';
 
 /*
@@ -260,5 +262,56 @@ describe('access control lists', () => {
     const mac: UnixAddon = { extendedAcl: (path) => (path === '/broken' ? 13 : [{ allow: true, inheritOnly: false, kind: 'group', id: 12, rights: 1 }]) };
     assert.deepEqual(aclWriters('/x', mac, 'darwin'), [{ kind: 'group', id: 12, rights: MAC_WRITE_RIGHTS[0] }]);
     refused(() => aclWriters('/broken', mac, 'darwin'), 'EACCES', 'errno 13');
+  });
+});
+
+describe('verifyLocalFilesystem', () => {
+  const EXT4 = 0xef53;
+  const NFS = 0x6969;
+  const typesOf = (types: Record<string, number>) => (path: string) => types[path] ?? EXT4;
+
+  it('accepts a path on local filesystems all the way up', () => {
+    const seen: string[] = [];
+    verifyLocalFilesystem(KEY_FILE, KEY_FILE, (path) => { seen.push(path); return EXT4; });
+    assert.deepEqual(seen, [KEY_FILE, '/etc/hkdfguard/keys', '/etc/hkdfguard', '/etc', '/']);
+    // tmpfs, overlayfs and FUSE - a container's own filesystems - aren't refused.
+    for (const type of [0x01021994, 0x794c7630, 0x65735546]) verifyLocalFilesystem(KEY_FILE, KEY_FILE, () => type);
+  });
+
+  it('refuses a file, or a folder above it, on a network filesystem', () => {
+    refused(() => verifyLocalFilesystem(KEY_FILE, KEY_FILE, typesOf({ [KEY_FILE]: NFS })), 'EACCES', 'is not trusted', `'${KEY_FILE}' is on NFS`);
+    refused(() => verifyLocalFilesystem(KEY_FILE, KEY_FILE, typesOf({ '/etc/hkdfguard': NFS })), 'EACCES', "'/etc/hkdfguard' is on NFS");
+    for (const [type, name] of NETWORK_FILESYSTEMS) refused(() => verifyLocalFilesystem(KEY_FILE, KEY_FILE, () => type), 'EACCES', `is on ${name},`);
+    // As a 32-bit long gives CIFS's magic number: negative.
+    refused(() => verifyLocalFilesystem(KEY_FILE, KEY_FILE, () => 0xff534d42 | 0), 'EACCES', 'is on CIFS (SMB)');
+  });
+
+  it("refuses a path whose filesystem can't be read", () => {
+    const failing = () => { throw Object.assign(new Error('statfs failed'), { code: 'ENOSYS' }); };
+    refused(() => verifyLocalFilesystem(KEY_FILE, KEY_FILE, failing), 'EACCES', "couldn't be read (ENOSYS)");
+  });
+});
+
+describe('verifyLocalMount (macOS)', () => {
+  const APFS = { local: true, type: 'apfs' };
+  const mountedAt = (mounts: Record<string, { local: boolean; type: string } | number>) => (path: string) => mounts[path] ?? APFS;
+
+  it('accepts a path on local filesystems all the way up', () => {
+    const seen: string[] = [];
+    verifyLocalMount(KEY_FILE, KEY_FILE, (path) => { seen.push(path); return APFS; });
+    assert.deepEqual(seen, [KEY_FILE, '/etc/hkdfguard/keys', '/etc/hkdfguard', '/etc', '/']);
+    for (const type of ['hfs', 'devfs', 'exfat', 'msdos']) verifyLocalMount(KEY_FILE, KEY_FILE, () => ({ local: true, type }));
+  });
+
+  it("refuses a file, or a folder above it, on a filesystem the kernel doesn't count as local", () => {
+    for (const type of ['nfs', 'smbfs', 'afpfs', 'webdav']) {
+      refused(() => verifyLocalMount(KEY_FILE, KEY_FILE, mountedAt({ [KEY_FILE]: { local: false, type } })), 'EACCES', 'is not trusted', `'${KEY_FILE}' is on ${type},`);
+      refused(() => verifyLocalMount(KEY_FILE, KEY_FILE, mountedAt({ '/etc/hkdfguard': { local: false, type } })), 'EACCES', `'/etc/hkdfguard' is on ${type},`);
+    }
+    refused(() => verifyLocalMount(KEY_FILE, KEY_FILE, () => ({ local: false, type: '' })), 'EACCES', "a filesystem that isn't local");
+  });
+
+  it("refuses a path whose filesystem can't be read", () => {
+    refused(() => verifyLocalMount(KEY_FILE, KEY_FILE, mountedAt({ '/etc': 13 })), 'EACCES', "the filesystem '/etc' is on couldn't be read (errno 13)");
   });
 });

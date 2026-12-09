@@ -1,8 +1,13 @@
 {
   "name": "@runsecure/hkdfguard-keywrapping-googlekms",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "HkdfGuard KeyWrapper over one symmetric Google Cloud KMS key (Google Cloud client library for Node.js), reading key files only from where no untrusted account could have replaced them.",
   "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/runsecure/hkdfguard-node.git",
+    "directory": "packages/keywrapping-googlekms"
+  },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
@@ -21,12 +26,12 @@
   },
   "dependencies": {
     "@google-cloud/kms": "^6.3.0",
-    "@runsecure/hkdfguard-abstractions": "0.9.1",
-    "@runsecure/hkdfguard-securefile": "0.9.1"
+    "@runsecure/hkdfguard-abstractions": "0.9.2",
+    "@runsecure/hkdfguard-securefile": "0.9.2"
   },
   "devDependencies": {
     "@grpc/grpc-js": "1.14.7",
-    "@runsecure/hkdfguard-cryptoprovider-aesgcm256": "0.9.1",
+    "@runsecure/hkdfguard-cryptoprovider-aesgcm256": "0.9.2",
     "@runsecure/hkdfguard-test-support": "0.0.0"
   },
   "engines": {

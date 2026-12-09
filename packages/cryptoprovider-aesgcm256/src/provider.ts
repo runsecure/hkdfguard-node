@@ -33,6 +33,7 @@ export interface ProviderInternals {
   refreshTimeoutMs?: number;
 }
 
+type RefreshSpan = ReturnType<typeof HkdfGuardTelemetry.cryptoProviderAesGcm256.tracer.startSpan>;
 type RevealOutcome = { kind: 'revealed'; session: AesGcmSession } | { kind: 'timedOut' } | { kind: 'shutdown' };
 
 
@@ -202,10 +203,14 @@ export class AesGcmCryptoProvider implements CryptoProvider {
    * revoked KEK would never suspend key access. A reveal that misses its deadline is abandoned, not
    * cancelled - a native call can't be - and until it settles no new one starts, so a stuck wrapper
    * never accumulates calls; each tick in the meantime is a failed refresh.
+   *
+   * The span is started quietly, like everything else here that runs the application's tracer or
+   * logger: a tracer that throws must leave the refresh untraced, not stop it, or the failures of a
+   * revoked KEK would never be counted and the key would stay in use.
    */
   async #refreshOnce(): Promise<void> {
-    const telemetry = HkdfGuardTelemetry.cryptoProviderAesGcm256;
-    const span = telemetry.tracer.startSpan(SpanNames.cryptoProviderAesGcm256.backgroundRefresh);
+    let span: RefreshSpan | undefined;
+    quietly(() => { span = HkdfGuardTelemetry.cryptoProviderAesGcm256.tracer.startSpan(SpanNames.cryptoProviderAesGcm256.backgroundRefresh); });
     try {
       if (this.#abandoned !== undefined) {
         this.#refreshFailed(span, new Error('The key wrapper has still not returned from a refresh that timed out; no new refresh starts until it does.'));
@@ -242,7 +247,7 @@ export class AesGcmCryptoProvider implements CryptoProvider {
         quietly(() => HkdfGuardLog.keyAccessResumed(this.logger, previousFailures));
       }
     } finally {
-      quietly(() => span.end());
+      quietly(() => span?.end());
     }
   }
 
@@ -278,7 +283,7 @@ export class AesGcmCryptoProvider implements CryptoProvider {
     });
   }
 
-  #refreshFailed(span: ReturnType<typeof HkdfGuardTelemetry.cryptoProviderAesGcm256.tracer.startSpan>, error: unknown): void {
+  #refreshFailed(span: RefreshSpan | undefined, error: unknown): void {
     this.#consecutiveFailures++;
     const failures = this.#consecutiveFailures;
 
@@ -296,7 +301,7 @@ export class AesGcmCryptoProvider implements CryptoProvider {
     // Logged on every failure, whatever the policy: under fail-open it is the only sign the KEK is gone.
     quietly(() => HkdfGuardLog.keyRefreshFailed(this.logger, failures, this.refreshFailurePolicy.toString(), error));
     if (suspendedNow) {
-      quietly(() => span.addEvent(EventNames.keyAccessSuspended, { [AttributeNames.consecutiveFailures]: failures }));
+      quietly(() => span?.addEvent(EventNames.keyAccessSuspended, { [AttributeNames.consecutiveFailures]: failures }));
       quietly(() => HkdfGuardLog.keyAccessSuspended(this.logger, failures));
     }
   }

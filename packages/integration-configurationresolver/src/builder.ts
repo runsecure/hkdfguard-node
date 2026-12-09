@@ -82,6 +82,8 @@ export class ConfigurationResolverBuilder {
 
   /**
    * Sets the number of levels of configuration items that are resolved; 1 inserts values as they are.
+   * At 2 or more every value is itself a template, and can name any allowed key: raise it only when
+   * everyone able to write a value is trusted with every allowed key's value.
    * @throws InvalidArgumentError maxResolutionDepth isn't an integer of at least 1
    */
   withMaxResolutionDepth(maxResolutionDepth: number): this {

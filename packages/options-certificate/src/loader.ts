@@ -263,7 +263,7 @@ async function fromProvider(linux: LinuxOpenSslProviderOptions, requirePrivateKe
 
 async function fromFile(file: CertificateFileOptions, requirePrivateKey: boolean, password: Buffer | undefined, read: ReadFile): Promise<LoadedCertificate> {
   const format = file.format ?? DEFAULTS.format;
-  if (format === CertificateFileFormat.pkcs12) return fromPkcs12(file.path!, password, read);
+  if (format === CertificateFileFormat.pkcs12) return fromPkcs12(file.path!, password, requirePrivateKey, read);
   const certificates = await readCertificates(file.path!, read);
   if (!requirePrivateKey) return new LoadedCertificate(certificates, undefined);
   const data = await read(file.keyPath!);
@@ -287,13 +287,17 @@ function withKey(certificates: ParsedCertificate[], privateKeyInfo: Buffer, desc
   return new LoadedCertificate(ordered, new FileKeySource(privateKeyInfo, description));
 }
 
-async function fromPkcs12(path: string, password: Buffer | undefined, read: ReadFile): Promise<LoadedCertificate> {
+// Without requirePrivateKey the file's keys are never decrypted, whatever it holds: the certificate is
+// one to trust, as a PEM certificate read without its key is, and a key found with it would make
+// createSecureContext() an identity with the system's roots in place of trusting this certificate alone.
+async function fromPkcs12(path: string, password: Buffer | undefined, requirePrivateKey: boolean, read: ReadFile): Promise<LoadedCertificate> {
   const data = await read(path);
   try {
-    const contents = decodePkcs12(data, password);
+    const contents = decodePkcs12(data, password, requirePrivateKey);
     try {
       if (contents.certificates.length === 0) throw new InvalidCertificateFileError(`The PKCS#12 file '${path}' holds no certificate.`);
       const certificates = contents.certificates.map((der) => parseCertificate(der, `A certificate in '${path}'`));
+      if (!requirePrivateKey) return new LoadedCertificate(certificates, undefined);
       // The certificate is the first that has its key, as .NET chooses it, or else the first; the rest
       // are its chain. Any other key is wiped.
       for (const key of contents.keys) {

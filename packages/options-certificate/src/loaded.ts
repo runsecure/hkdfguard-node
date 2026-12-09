@@ -198,6 +198,25 @@ function decryptOptions(decryption: Decryption): { padding: number; oaepHash?: s
 // Options a caller can't give createSecureContext: the certificate's own, which it sets.
 const RESERVED_TLS_OPTIONS = ['key', 'cert', 'pfx', 'passphrase', 'privateKeyEngine', 'privateKeyIdentifier'] as const;
 
+// What a tls.Server keeps of the context it was created or last configured with, under the option's
+// own name, and its setSecureContext(options) replaces whole - an option left out is cleared, not kept.
+const KEPT_SERVER_OPTIONS = ['ca', 'crl', 'ciphers', 'sigalgs', 'ecdhCurve', 'dhparam', 'minVersion', 'maxVersion', 'secureProtocol',
+  'honorCipherOrder', 'secureOptions'] as const;
+
+// `options` with each of the server's own settings they don't name: configureServer changes the
+// certificate, so the client CAs (ca), the protocol floor and the ciphers the server was created with
+// stay as they were unless the caller gives others. Left to setSecureContext alone, a call after a
+// renewal that repeated none of them would trust the system's roots for client certificates and
+// allow Node's default protocols.
+function kept(server: Server, options: SecureContextOptions): SecureContextOptions {
+  const current = server as unknown as Readonly<Record<string, unknown>>;
+  const merged: Record<string, unknown> = { ...options };
+  for (const name of KEPT_SERVER_OPTIONS) {
+    if (!Object.hasOwn(options, name) && current[name] !== undefined) merged[name] = current[name];
+  }
+  return merged as SecureContextOptions;
+}
+
 /**
  * An opened certificate: {@link certificate}, the chain its source gave with it, and - when it came
  * with its private key - the way to that key, which stays where its source keeps it:
@@ -337,7 +356,11 @@ export class LoadedCertificate {
    * Makes `server` - a tls.Server, or an https or http2 secure server, which are ones - present this
    * certificate and its chain, through its setSecureContext(options): the context every connection
    * gets unless an SNICallback gives another. `options` are the rest of the context's options
-   * (minVersion, ciphers, ca and requestCert's trust...), as for {@link createSecureContext}.
+   * (minVersion, ciphers, ca and requestCert's trust...), as for {@link createSecureContext}. One of
+   * ca, crl, ciphers, sigalgs, ecdhCurve, dhparam, minVersion, maxVersion, secureProtocol,
+   * honorCipherOrder and secureOptions that `options` doesn't name stays as the server has it - from
+   * createServer, or an earlier call - so a renewal changes the certificate alone; name one, as
+   * undefined even, to replace it.
    *
    * The key reaches node:tls as a PEM in a buffer of this certificate's own, wiped once the context
    * is made; the server keeps that (wiped) buffer as its `key` property, and the context its own copy
@@ -355,7 +378,7 @@ export class LoadedCertificate {
       this.#tlsOptions(options);
       throw new NoPrivateKeyError('The certificate came without its private key: a server needs it to present the certificate.');
     }
-    this.#withTlsKey(options, (full) => server.setSecureContext(full));
+    this.#withTlsKey(kept(server, options), (full) => server.setSecureContext(full));
   }
 
   // The certificate and chain as PEM, once `options` are checked to leave them to this certificate.

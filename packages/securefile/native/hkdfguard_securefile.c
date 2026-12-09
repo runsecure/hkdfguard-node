@@ -12,6 +12,7 @@
  *     sharing only (CreateFileW), the path its handle actually refers to
  *     (GetFinalPathNameByHandleW), its owner and DACL read through that same handle
  *     (GetSecurityInfo), and its contents read through it (ReadFile).
+ *   - fileTime: when that file was last written, through the same handle (GetFileTime).
  *   - namedSecurity: a folder's owner and DACL, by path (GetNamedSecurityInfoW).
  *   - sddlSecurity: a descriptor written in SDDL, parsed exactly as the others are - for the tests.
  *   - canonicalSid / accountName: a SID string's canonical form; the account a SID names.
@@ -25,7 +26,8 @@
  *   - posixAcl (Linux): the raw system.posix_acl_access extended attribute (lgetxattr, in libc).
  *   - extendedAcl (macOS): the extended ACL's entries (acl_get_link_np), each principal resolved
  *     to a user or group id (mbr_uuid_to_id), both in libSystem.
- * Neither follows a symbolic link: the walk in src/unix.ts reads each component itself.
+ *   - filesystem (macOS): whether the filesystem a path is on is a local one, and its name (statfs).
+ * Neither ACL read follows a symbolic link: the walk in src/unix.ts reads each component itself.
  */
 #define NAPI_VERSION 8
 #include <node_api.h>
@@ -341,15 +343,71 @@ static open_file* file_arg(napi_env env, napi_value value) {
   return file;
 }
 
+/* How long openFile waits for CreateFileW before cancelling it, in milliseconds. An open returns at
+ * once unless another process holds an opportunistic lock on the file - which any account that may
+ * read it can take - and doesn't acknowledge the break: the open then waits for as long as that
+ * process likes, on the thread that runs JavaScript. */
+#define OPEN_TIMEOUT_MS 5000
+
+typedef struct {
+  HANDLE thread; /* the thread calling CreateFileW, with THREAD_TERMINATE: what CancelSynchronousIo needs */
+  HANDLE opened; /* signalled once CreateFileW has returned */
+} open_watch;
+
+/* Cancels the watched thread's CreateFileW if it hasn't returned within OPEN_TIMEOUT_MS, and again
+ * each interval until it has. A cancel finds nothing to cancel once the open has returned: the
+ * watched thread does no other I/O before this one exits (see open_for_reading). */
+static DWORD WINAPI cancel_slow_open(LPVOID parameter) {
+  const open_watch* watch = parameter;
+  while (WaitForSingleObject(watch->opened, OPEN_TIMEOUT_MS) == WAIT_TIMEOUT) CancelSynchronousIo(watch->thread);
+  return 0;
+}
+
+/* CreateFileW for reading, with read sharing only, given OPEN_TIMEOUT_MS: the handle, or
+ * INVALID_HANDLE_VALUE with the Windows error in *error - ERROR_OPERATION_ABORTED for an open that
+ * was cancelled. An open that can't be watched isn't made. */
+static HANDLE open_for_reading(const wchar_t* path, DWORD* error) {
+  open_watch watch;
+  HANDLE watchdog = NULL;
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  watch.thread = NULL;
+  watch.opened = NULL;
+  *error = ERROR_SUCCESS;
+  if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &watch.thread, THREAD_TERMINATE, FALSE, 0)) {
+    *error = GetLastError();
+    watch.thread = NULL;
+  }
+  if (*error == ERROR_SUCCESS) {
+    watch.opened = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (watch.opened == NULL) *error = GetLastError();
+  }
+  if (*error == ERROR_SUCCESS) {
+    watchdog = CreateThread(NULL, 0, cancel_slow_open, &watch, 0, NULL);
+    if (watchdog == NULL) *error = GetLastError();
+  }
+  if (*error == ERROR_SUCCESS) {
+    handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    *error = GetLastError();
+    /* The watchdog exits before this thread does anything else, so a late cancel can't reach a later call. */
+    SetEvent(watch.opened);
+    WaitForSingleObject(watchdog, INFINITE);
+  }
+  if (watchdog != NULL) CloseHandle(watchdog);
+  if (watch.opened != NULL) CloseHandle(watch.opened);
+  if (watch.thread != NULL) CloseHandle(watch.thread);
+  return handle;
+}
+
 /* openFile(path): the file opened for reading with read sharing only - refused if another process
- * has it open for writing, and no one can open it for writing while it is held - as an opaque
- * handle, or the Windows error number. Closed by closeFile, or when the handle is collected. */
+ * has it open for writing or without sharing it for reading, and no one can open it for writing
+ * while it is held - as an opaque handle, or the Windows error number (ERROR_OPERATION_ABORTED if
+ * the open didn't return within OPEN_TIMEOUT_MS). Closed by closeFile, or when the handle is collected. */
 static napi_value open_file_call(napi_env env, napi_callback_info info) {
   wchar_t* path = single_wide_arg(env, info);
   if (path == NULL) return NULL;
-  HANDLE handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-  DWORD error = GetLastError();
+  DWORD error = ERROR_SUCCESS;
+  HANDLE handle = open_for_reading(path, &error);
   free(path);
   if (handle == INVALID_HANDLE_VALUE) return js_uint(env, error);
 
@@ -406,6 +464,29 @@ static napi_value final_path(napi_env env, napi_callback_info info) {
     }
     capacity = length; /* too small: length is the size needed, terminator included */
   }
+}
+
+/* fileTime(file): when the opened file was last written, read through its handle (GetFileTime) - so
+ * it is the time of the very file whose owner and DACL were checked and whose contents are read,
+ * never of whatever a path names a moment later - in milliseconds since the Unix epoch. */
+static napi_value file_time(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+  open_file* file = file_arg(env, argv[0]);
+  if (file == NULL) return NULL;
+
+  FILETIME written;
+  if (!GetFileTime(file->handle, NULL, NULL, &written)) {
+    throw_win32(env, "GetFileTime", GetLastError());
+    return NULL;
+  }
+  ULARGE_INTEGER ticks; /* 100 ns intervals since 1601-01-01 */
+  ticks.LowPart = written.dwLowDateTime;
+  ticks.HighPart = written.dwHighDateTime;
+  napi_value result;
+  CHECK(napi_create_double(env, (double)ticks.QuadPart / 10000.0 - 11644473600000.0, &result));
+  return result;
 }
 
 /* fileSecurity(file): the opened file's owner and DACL, read through its handle - or the Windows
@@ -578,6 +659,8 @@ static napi_value posix_acl(napi_env env, napi_callback_info info) {
 #if defined(__APPLE__)
 #include <membership.h>
 #include <sys/acl.h>
+#include <sys/mount.h>
+#include <sys/param.h>
 #include <uuid/uuid.h>
 
 /* The rights an extended ACL entry can grant that let a principal change what a path holds, in the
@@ -653,6 +736,30 @@ static napi_value extended_acl(napi_env env, napi_callback_info info) {
   acl_free(acl);
   return entries;
 }
+
+/* filesystem(path): the filesystem path is on (statfs), as { local, type } - local whether the
+ * kernel counts it a local one (MNT_LOCAL: not NFS, SMB, AFP or WebDAV), type its name ("apfs",
+ * "nfs", "smbfs"); otherwise the errno, as a number. Node's own statfs gives neither on macOS,
+ * where a filesystem's type number isn't fixed. Decided in TypeScript (src/unix.ts). */
+static napi_value filesystem(napi_env env, napi_callback_info info) {
+  char* path = unix_path_arg(env, info);
+  if (path == NULL) return NULL;
+  struct statfs mounted;
+  int failed = statfs(path, &mounted);
+  int error = errno;
+  free(path);
+  if (failed != 0) return unix_number(env, (double)(error == 0 ? EIO : error));
+
+  mounted.f_fstypename[sizeof mounted.f_fstypename - 1] = '\0';
+  napi_value result;
+  napi_value value;
+  UNIX_CHECK(napi_create_object(env, &result));
+  UNIX_CHECK(napi_get_boolean(env, (mounted.f_flags & MNT_LOCAL) != 0, &value));
+  UNIX_CHECK(napi_set_named_property(env, result, "local", value));
+  UNIX_CHECK(napi_create_string_utf8(env, mounted.f_fstypename, NAPI_AUTO_LENGTH, &value));
+  UNIX_CHECK(napi_set_named_property(env, result, "type", value));
+  return result;
+}
 #endif
 
 /* --- Module ------------------------------------------------------------------------------------- */
@@ -667,6 +774,7 @@ NAPI_MODULE_INIT() {
     { "openFile", NULL, open_file_call, NULL, NULL, NULL, napi_enumerable, NULL },
     { "finalPath", NULL, final_path, NULL, NULL, NULL, napi_enumerable, NULL },
     { "fileSecurity", NULL, file_security, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "fileTime", NULL, file_time, NULL, NULL, NULL, napi_enumerable, NULL },
     { "readFile", NULL, read_file, NULL, NULL, NULL, napi_enumerable, NULL },
     { "closeFile", NULL, close_file, NULL, NULL, NULL, napi_enumerable, NULL },
     { "namedSecurity", NULL, named_security, NULL, NULL, NULL, napi_enumerable, NULL },
@@ -685,8 +793,9 @@ NAPI_MODULE_INIT() {
 #elif defined(__APPLE__)
   napi_property_descriptor properties[] = {
     { "extendedAcl", NULL, extended_acl, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "filesystem", NULL, filesystem, NULL, NULL, NULL, napi_enumerable, NULL },
   };
-  if (napi_define_properties(env, exports, 1, properties) != napi_ok) return NULL;
+  if (napi_define_properties(env, exports, sizeof properties / sizeof properties[0], properties) != napi_ok) return NULL;
 #else
   (void)env;
 #endif

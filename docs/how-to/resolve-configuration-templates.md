@@ -63,6 +63,17 @@ argument to cancel; it reaches every cache lookup.
 > zeroes the whole destination. The template itself, when you pass a string, is immutable and can't
 > be zeroed; pass a `Uint8Array` for a template that holds secrets.
 
+### Items inside values
+
+By default a value is inserted exactly as it is, even if it holds `${...}`. `maxResolutionDepth`
+(`withMaxResolutionDepth` on the builder) changes that: at 2 the items inside each value are resolved
+too, and each further level resolves one more level of values.
+
+> **Security:** At `maxResolutionDepth` 2 or more, every value is itself a template. Whoever can
+> write one value can put items in it that name any key the reader allows, and have those keys'
+> values inserted wherever their own value ends up. Leave it at 1 unless everyone who can write any
+> value is trusted with every allowed key's value.
+
 ### Prefetching
 
 Every lookup is asynchronous, so a remote cache fetching a secret it hasn't cached yet never blocks

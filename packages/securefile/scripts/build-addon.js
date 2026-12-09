@@ -13,15 +13,21 @@
 'use strict';
 
 const { spawnSync } = require('node:child_process');
+const path = require('node:path');
 
 if (!['win32', 'linux', 'darwin'].includes(process.platform)) {
   process.exit(0);
 }
 
+// Never resolved from the working directory: whoever starts this script from another folder (a
+// package manager, or a build run from a checkout of something else) would otherwise have that
+// folder's node_modules choose the node-gyp, and so the code, that builds the add-on. npm's own
+// setting is used only as an absolute path, which nothing resolves against the working directory.
 function findNodeGyp() {
-  if (process.env.npm_config_node_gyp) return process.env.npm_config_node_gyp;
+  const fromNpm = process.env.npm_config_node_gyp;
+  if (fromNpm && path.isAbsolute(fromNpm)) return fromNpm;
   try {
-    return require.resolve('node-gyp/bin/node-gyp.js', { paths: [process.cwd(), __dirname] });
+    return require.resolve('node-gyp/bin/node-gyp.js', { paths: [__dirname] });
   } catch {
     return undefined;
   }
@@ -34,7 +40,8 @@ if (nodeGyp === undefined) {
   process.exit(1);
 }
 
-const result = spawnSync(process.execPath, [nodeGyp, 'rebuild'], { stdio: 'inherit' });
+// In this package's folder whatever the working directory, so node-gyp builds this binding.gyp and no other.
+const result = spawnSync(process.execPath, [nodeGyp, 'rebuild'], { stdio: 'inherit', cwd: path.dirname(__dirname) });
 if (result.error) {
   console.error(`Could not run node-gyp: ${result.error.message}`);
   process.exit(1);

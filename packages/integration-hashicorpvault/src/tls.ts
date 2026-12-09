@@ -162,8 +162,10 @@ export function createSecureContextOptions(tls: VaultTlsOptions): VaultTlsAgentO
   check(tls);
   const result: VaultTlsAgentOptions = {};
   if (tls.serverName !== undefined) result.servername = tls.serverName;
+  // Said either way, not left to Node's default: NODE_TLS_REJECT_UNAUTHORIZED=0 would turn verification
+  // off for the whole process, with none of the warning below.
+  result.rejectUnauthorized = tls.insecureSkipVerify !== true;
   if (tls.insecureSkipVerify === true) {
-    result.rejectUnauthorized = false;
     // Through Node's own channel, so it is seen whether or not the application gave a logger.
     process.emitWarning("Vault's TLS certificate is not verified (VaultTlsOptions.insecureSkipVerify, or VAULT_SKIP_VERIFY): anyone on the "
       + 'network path to Vault can read every token and secret. Use it only in development.', { code: UNVERIFIED_WARNING_CODE });
