@@ -103,7 +103,8 @@ export interface KeyRingConfig {
   /**
    * Days (1-3650) after a key file was last written that it stops encrypting; 365 when omitted. Its
    * age is its modification time, so copy key files with their timestamps preserved (cp -p, rsync
-   * -t). A warning is logged at 90% of the age; past it, encrypt throws EncryptionLimitReachedError
+   * -t): a copy that doesn't keep it starts the count again, and a key file rewritten more often than
+   * this never stops encrypting, however old its key. A warning is logged at 90% of the age; past it, encrypt throws EncryptionLimitReachedError
    * and decryption still works. Only the current version ever encrypts, so only it is reported.
    */
   keyFileMaxAgeDays?: number;

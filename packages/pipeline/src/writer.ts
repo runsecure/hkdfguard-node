@@ -177,7 +177,9 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
    * and a symbolic link planted at a secret's path is replaced, not written through. Files are
    * created mode 0644 and the folder 0755, as the tar archive's entries are, and never wider
    * whatever the umask (Windows ignores the modes: the files inherit the folder's access list). A
-   * folder that is itself a symbolic link is refused: the files go only where the path says.
+   * folder that is itself a symbolic link is refused, and on Linux and macOS so is one another
+   * account owns (root aside) or every account can write (unless it is sticky, as /tmp is). Only the folder itself is checked: keep
+   * the folders above it from accounts that shouldn't choose where the files go.
    *
    * Only encrypted values are written, but FilePerSecretCache refuses a folder or file anyone but
    * administrators and the principals it trusts can modify: write them where the deployment can set
@@ -456,11 +458,27 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
 
 // Creates `folder` if it doesn't exist, and refuses one that is a symbolic link or isn't a folder:
 // the files go only where the path itself says, never where a link someone planted points.
+//
+// On Linux and macOS it also refuses a folder another account owns (root aside) or that everyone
+// can write (unless sticky) - one made in advance under a shared temporary folder, say - since whoever holds it
+// could remove or replace each file as it lands. Only the folder itself is checked, and by its path:
+// the folders above it are the caller's to keep from accounts it doesn't trust.
 async function prepareFolder(folder: string): Promise<void> {
   await mkdir(folder, { recursive: true, mode: SECRET_FOLDER_MODE });
   const status = await lstat(folder);
   if (status.isSymbolicLink()) throw new InvalidArgumentError(`'${folder}' is a symbolic link: secrets are written only to a folder itself.`);
   if (!status.isDirectory()) throw new InvalidArgumentError(`'${folder}' isn't a folder.`);
+  const account = process.platform === 'win32' ? undefined : process.geteuid?.();
+  if (account === undefined) return;
+  if (status.uid !== account && status.uid !== 0) {
+    throw new InvalidArgumentError(`'${folder}' belongs to another account (user id ${status.uid}), which could replace what is written there: `
+      + 'secrets are written only to a folder this account or root owns.');
+  }
+  // A sticky folder (/tmp) lets an account remove or rename only its own files, so isn't refused.
+  if ((status.mode & 0o002) !== 0 && (status.mode & 0o1000) === 0) {
+    throw new InvalidArgumentError(`'${folder}' can be written by every account, any of which could replace what is written there: `
+      + 'secrets are written only to a folder that is not (chmod o-w).');
+  }
 }
 
 // Writes `contents` as `fileName` in `folder`, whole or not at all: to a temporary name first - one

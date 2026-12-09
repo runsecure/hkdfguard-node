@@ -95,7 +95,10 @@ exits, which suits caches and other in-process data; never persist it.
 If an application does encrypt values that must outlive the process under a key file, its
 encryptions under that file are not counted together across instances and restarts. Bound them by
 deploying a new key file at a higher version regularly. `keyFileMaxAgeDays` (365 days by default) enforces this: a
-current key file stops encrypting at that age, and decryption under it never stops.
+current key file stops encrypting at that age, and decryption under it never stops. The age is the
+file's modification time, not the key's: a deployment that rewrites the file without keeping its
+timestamp (a plain `cp`, an image build) starts the count again, so one that does so more often
+than the limit never reaches it. Copy key files with their timestamps kept (`cp -p`, `rsync -t`).
 
 ## The native add-on
 
@@ -277,6 +280,12 @@ path, reparse points, 8.3 names, drive type), made through the package's small C
 (`native/hkdfguard_securefile.c`), compiled by node-gyp at install on Windows only. It links only
 `kernel32` and `advapi32`, with `/DEPENDENTLOADFLAG` restricting their resolution to System32, and
 returns facts only: every rule is TypeScript, tested on every platform.
+
+On Linux a file, or a folder above it, on a network filesystem - NFS, SMB/CIFS, NCP, AFS, Coda - is
+refused: its own access control (an NFSv4 ACL, a share's permissions on its server) isn't what the
+permission bits and POSIX ACL show, as Windows refuses every drive but a local fixed one. macOS
+doesn't tell Node a filesystem's kind, so there the same rule is yours to keep: key and secret
+files on local volumes only.
 
 A file that isn't there is reported missing (`ENOENT`) only where the folders that do exist on its
 path pass the same checks, on every platform: from anywhere else the answer is `EACCES`, since

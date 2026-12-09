@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -309,6 +309,20 @@ describe('SecretPipelineWriter writing files', () => {
     await assert.rejects(writer.writeJsonSecrets(join(link, 'secrets.json')), InvalidArgumentError);
 
     assert.deepEqual(await readdir(real), []);
+  });
+
+  it('refuses a folder every account can write, unless it is sticky', { skip: process.platform === 'win32' && 'Windows has no modes.' }, async (t) => {
+    const { parent, writer } = await setUp(t);
+    const open = join(parent, 'open');
+    await mkdir(open);
+    await chmod(open, 0o777);
+    await assert.rejects(writer.writeProtectedSecretFiles(open), (e: unknown) => e instanceof InvalidArgumentError && /every account/.test(e.message));
+    await assert.rejects(writer.writeJsonSecrets(join(open, 'secrets.json')), InvalidArgumentError);
+    assert.deepEqual(await readdir(open), []);
+
+    await chmod(open, 0o1777);
+    await writer.writeProtectedSecretFiles(open);
+    assert.deepEqual(await readdir(open), ['item']);
   });
 
   it('writes the JSON file into place by rename, replacing a link, leaving no temporary file', async (t) => {

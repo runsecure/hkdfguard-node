@@ -6,7 +6,7 @@ import { InvalidArgumentError, wipe } from '@runsecure/hkdfguard-abstractions';
 import { FILE_TOO_LARGE, KeyFileError, UnsupportedPlatformError } from './errors.js';
 import { unixAddon, windowsAddon, type OpenFileHandle, type WindowsAddon } from './native.js';
 import { KeyFileTrust } from './trust.js';
-import { aclWriters, readLink, resolveTrusted, statusOrUndefined, untrusted as unixUntrusted } from './unix.js';
+import { aclWriters, readLink, resolveTrusted, statusOrUndefined, untrusted as unixUntrusted, verifyLocalFilesystem } from './unix.js';
 import {
   DriveType, GUARDED_RIGHTS, GUARDED_ROOT_RIGHTS, trustedPrincipals, verifyFinalPath, verifyNotReparsePoint, verifyPathForm, verifyTrustedOnly,
   type WinSecurity,
@@ -150,7 +150,7 @@ export function withTrustedFile<T>(platform: string, arch: string, path: string,
     case 'win32':
       return withWindowsFile(windowsAddon(), path, trust, use);
     case 'linux':
-      return withUnixFile(path, trust, use);
+      return withUnixFile(path, trust, use, true);
     case 'darwin':
       // .NET and Java read struct stat at arm64 offsets; Node's lstat has no such limit, but the
       // supported platforms are kept the same in every port.
@@ -336,7 +336,7 @@ function native<T>(path: string, call: () => T): T {
 }
 
 // Wires the unix.ts rules to real files; exercised by the Unix-only real-file tests.
-function withUnixFile<T>(path: string, trust: KeyFileTrust, use: (file: TrustedFile) => T): T {
+function withUnixFile<T>(path: string, trust: KeyFileTrust, use: (file: TrustedFile) => T, localOnly = false): T {
   // The working directory is already a resolved path; resolveTrusted handles ".." itself.
   let absolute = path;
   if (!path.startsWith('/')) {
@@ -345,6 +345,8 @@ function withUnixFile<T>(path: string, trust: KeyFileTrust, use: (file: TrustedF
   }
   const addon = unixAddon(); // loaded first: no file is trusted unless its ACL can be read
   const resolved = resolveTrusted(absolute, trust, statusOrUndefined, readLink, (p) => aclWriters(p, addon));
+  // Linux: nothing on the way is on a network filesystem, whose own permissions the checks above can't see.
+  if (localOnly) verifyLocalFilesystem(path, resolved);
 
   // resolved holds no symbolic link, so O_NOFOLLOW changes nothing for a file that passed; it only
   // makes certain the last component is still not one when it is opened. (libuv adds O_CLOEXEC.)
