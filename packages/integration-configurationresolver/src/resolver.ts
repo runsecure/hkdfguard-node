@@ -40,6 +40,11 @@ export interface ConfigurationItemResolverOptions {
    * included. A key whose value leads back to itself throws with 'Cycle'. An error in a value reports
    * the position of the item in the source that led to it. A value that is resolved is held in a
    * buffer that is zeroed afterwards, and is never read as a string.
+   *
+   * Security: at 2 or more, every value is itself a template. Whoever can write one value can put
+   * items in it that name any key the reader allows, and so have those keys' values inserted wherever
+   * their own value goes. Raise this only when everyone able to write any value a provider returns
+   * is trusted with every allowed key's value.
    */
   maxResolutionDepth?: number;
 }

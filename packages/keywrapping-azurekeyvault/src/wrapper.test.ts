@@ -800,6 +800,10 @@ describe('failures', () => {
         vaultError(`Azure Key Vault ${operation} failed for key '${keyName}': ${code} (HTTP ${status}).`, operation)(e);
         const cause = (e as AzureKeyVaultError).cause as { name: string; statusCode: number; code: string };
         assert.deepEqual([cause.name, cause.statusCode, cause.code], ['RestError', status, code]);
+        // Only a summary of the SDK's RestError: never the request (a wrap's body is the DEK) or the response.
+        assert.ok(cause instanceof Error);
+        assert.deepEqual(Object.keys(cause).filter((k) => !['name', 'code', 'statusCode'].includes(k)), [], `${refused} ${status}`);
+        assert.ok(!('request' in cause) && !('response' in cause));
         assert.match((e as AzureKeyVaultError).keyId, new RegExp(`^https://${escape(HOST)}/keys/${keyName}`));
         return true;
       }, `${refused} ${status}`);
