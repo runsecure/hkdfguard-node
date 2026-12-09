@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { before, describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import * as ts from 'typescript';
+// TypeScript 7 has no JavaScript compiler API; its 6.x line, published for this, parses the code.
+import * as ts from '@typescript/typescript6';
 
 const PACKAGE = resolve(__dirname, '..');
 const WORKSPACE = resolve(PACKAGE, '..', '..');
