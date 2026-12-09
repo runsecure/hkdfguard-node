@@ -112,7 +112,7 @@ describe('VaultClient redirects', () => {
     assert.equal(h.vault.requests[1]!.header('Host'), `localhost:${h.vault.port}`);
   });
 
-  for (const status of [300, 303, 304, 308]) {
+  for (const status of [300, 303, 308]) {
     it(`refuses a ${status}, which is neither followed nor Vault's answer`, async () => {
       h.vault.answer(status, '', { Location: '/v1/elsewhere' });
       await assert.rejects(h.client({ followRedirects: true }).write('a', { x: 1 }), (error: VaultRedirectError) => {

@@ -944,7 +944,9 @@ describe('failures and retries', () => {
 
     await assert.rejects(wrap(wrapper, new Uint8Array(32)), (e: unknown) => {
       assert.ok(e instanceof HashiCorpVaultTransitError);
-      assert.equal(e.message, `Vault transit wrap failed for key '${FakeTransit.KEY_NAME}': Vault answered 403 Forbidden: 1 error occurred:\n\t* permission denied\n\n`);
+      assert.equal(e.message, `Vault transit wrap failed for key '${FakeTransit.KEY_NAME}': Vault answered 403 Forbidden: 1 error occurred:  * permission denied  `);
+      // Vault's own text is "1 error occurred:\n\t* permission denied\n\n": its control characters
+      // become spaces, so an error message never starts a new line in a log.
       assert.equal(e.statusCode, 403);
       assert.equal(e.operation, 'wrap');
       assert.ok(!e.message.includes('hvs.revoked'));

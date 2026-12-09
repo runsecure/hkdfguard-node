@@ -664,9 +664,10 @@ export class VaultClient extends VaultApis {
     const status = sent.response.statusCode ?? 0;
     const request = sent.request;
     if (status !== 301 && status !== 302 && status !== 307) {
-      // Any other 3xx - a proxy's 303 or 308, say - is neither followed nor Vault's answer: read as one,
-      // a write it never made would look like a 204.
-      if (status >= 300 && status <= 399) {
+      // Any other redirect - a proxy's 303 or 308, say - is neither followed nor Vault's answer: read as
+      // one, a write it never made would look like a 204. A 304 Not Modified isn't a redirect, and
+      // still reads as an answer with no body.
+      if (status >= 300 && status <= 399 && status !== 304) {
         throw new VaultRedirectError(status, 'only a 301, 302 or 307 redirect can be followed', undefined, request.method, request.url);
       }
       return undefined;

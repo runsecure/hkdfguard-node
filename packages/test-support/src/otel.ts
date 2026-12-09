@@ -1,6 +1,6 @@
 // Test support (not part of the package API): in-memory OpenTelemetry providers registered as the
 // global ones, so tests can inspect the spans and metrics a component records.
-import { INVALID_SPAN_CONTEXT, metrics, trace, type Span, type Tracer, type TracerProvider } from '@opentelemetry/api';
+import { INVALID_SPAN_CONTEXT, metrics, trace, type Span, type Tracer, type TracerProvider as ApiTracerProvider } from '@opentelemetry/api';
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider, type ReadableSpan } from '@opentelemetry/sdk-trace';
 import { AggregationTemporality, InMemoryMetricExporter, MeterProvider, PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
 
@@ -42,7 +42,7 @@ export function useFailingTracer(failAt: 'start' | 'span' | 'after' = 'span'): {
     },
   } as unknown as Tracer;
   trace.disable();
-  trace.setGlobalTracerProvider({ getTracer: () => tracer } as TracerProvider);
+  trace.setGlobalTracerProvider({ getTracer: () => tracer } as ApiTracerProvider);
   return { dispose: () => { trace.disable(); } };
 }
 
