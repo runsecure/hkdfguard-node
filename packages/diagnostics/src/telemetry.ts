@@ -1,5 +1,14 @@
-import { metrics, SpanStatusCode, trace, type Attributes, type Meter, type Span, type Tracer } from '@opentelemetry/api';
+import { INVALID_SPAN_CONTEXT, metrics, SpanStatusCode, trace, type Attributes, type Meter, type Span, type Tracer } from '@opentelemetry/api';
 import { AttributeNames, EventNames } from './names.js';
+
+/** Runs a call into the application's tracer so that an exception from it can't change what the operation being traced does. */
+function quietly(action: () => void): void {
+  try {
+    action();
+  } catch {
+    // Deliberately ignored: see above.
+  }
+}
 
 /** Holds a sensitive-logging flag, possibly shared by several components. */
 class Flag {
@@ -56,47 +65,73 @@ export class ComponentTelemetry {
    * Runs `operation` inside an active span named `spanName`. An error it throws - or a promise it
    * returns that rejects - is recorded on the span (see {@link recordException}) and rethrown; the
    * span ends when `operation` finishes either way.
+   *
+   * The tracer is the application's code, and nothing it throws changes the outcome: `operation`
+   * runs exactly once, and what it returned or threw is what the caller gets, whether the tracer
+   * failed to start the span, to record on it or to end it. Otherwise a tracing fault could fail an
+   * operation that had already taken effect - a key added to a ring, say - or hide its real error.
    */
   withSpan<T>(spanName: string, operation: (span: Span) => T): T {
-    return this.tracer.startActiveSpan(spanName, (span) => {
+    // Held in an object: the compiler can't see a closure's assignment to a local variable.
+    const ran: { outcome?: { value: T } | { error: unknown } } = {};
+    const traced = (span: Span): T => {
       let result: T;
       try {
         result = operation(span);
       } catch (error) {
-        recordException(span, error);
-        span.end();
+        ran.outcome = { error };
+        quietly(() => recordException(span, error));
+        quietly(() => span.end());
         throw error;
       }
 
       if (result instanceof Promise) {
-        return result.then(
-          (value) => {
-            span.end();
+        const settled = result.then(
+          (value: unknown) => {
+            quietly(() => span.end());
             return value;
           },
           (error: unknown) => {
-            recordException(span, error);
-            span.end();
+            quietly(() => recordException(span, error));
+            quietly(() => span.end());
             throw error;
           },
         ) as T;
+        ran.outcome = { value: settled };
+        return settled;
       }
-      span.end();
+      ran.outcome = { value: result };
+      quietly(() => span.end());
       return result;
-    });
+    };
+
+    try {
+      return this.tracer.startActiveSpan(spanName, traced);
+    } catch {
+      const { outcome } = ran;
+      // The tracer threw before running the operation: run it untraced.
+      if (outcome === undefined) return operation(trace.wrapSpanContext(INVALID_SPAN_CONTEXT));
+      // The operation ran: its own error, or its result, stands - not whatever the tracer threw after it.
+      if ('error' in outcome) throw outcome.error;
+      return outcome.value;
+    }
   }
 
   /**
    * Adds a fixed-name ({@link EventNames.sensitiveOperation}) event to `span` when sensitive
    * logging is enabled, carrying `operationName` as {@link AttributeNames.operationName} plus every
    * detail. Pass only non-sensitive metadata (lengths, identifiers, timings) - never raw key,
-   * plaintext, or ciphertext bytes.
+   * plaintext, or ciphertext bytes. Never throws: a span that does can't fail the operation.
    */
   logSensitiveOperation(span: Span | undefined, operationName: string, details: Attributes = {}): void {
-    if (!this.enableSensitiveLogging || span === undefined || !span.isRecording()) {
+    if (!this.enableSensitiveLogging || span === undefined) {
       return;
     }
-    span.addEvent(EventNames.sensitiveOperation, { [AttributeNames.operationName]: operationName, ...details });
+    quietly(() => {
+      if (span.isRecording()) {
+        span.addEvent(EventNames.sensitiveOperation, { [AttributeNames.operationName]: operationName, ...details });
+      }
+    });
   }
 }
 

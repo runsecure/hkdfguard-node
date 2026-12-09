@@ -6,7 +6,7 @@ import {
   type CryptoProvider, type CryptoProviderFactory,
 } from '@runsecure/hkdfguard-abstractions';
 import { EventNames, SpanNames } from '@runsecure/hkdfguard-diagnostics';
-import { capturingLogger, FakeKeyWrapper, useSpanRecorder } from '@runsecure/hkdfguard-test-support';
+import { capturingLogger, FakeKeyWrapper, useFailingTracer, useSpanRecorder } from '@runsecure/hkdfguard-test-support';
 import { AesGcmCryptoProvider, AesGcmCryptoProviderFactory, createProviderForTests, type AesGcmProviderOptions } from './provider.js';
 import { budgetRegistrySizeForTests, EncryptionBudget, OVERHEAD } from './session.js';
 
@@ -305,6 +305,27 @@ describe('refresh failures the key wrapper or the logger cause', () => {
     await provider.refresh();
     assert.ok(!provider.keyAccessSuspended);
   });
+
+  for (const failAt of ['start', 'span'] as const) {
+    it(`still counts failures, suspends and resumes when the tracer throws (${failAt})`, async () => {
+      const wrapper = new FakeKeyWrapper(new Uint8Array(randomBytes(32)));
+      const provider = await manual(wrapper, { refreshFailurePolicy: RefreshFailurePolicy.failClosedAfter(2) });
+      const failing = useFailingTracer(failAt);
+      try {
+        wrapper.unwrapError = kekDown;
+        await provider.refresh();
+        assert.ok(!provider.keyAccessSuspended);
+        await provider.refresh();
+        assert.ok(provider.keyAccessSuspended);
+
+        wrapper.unwrapError = undefined;
+        await provider.refresh();
+        assert.ok(!provider.keyAccessSuspended);
+      } finally {
+        failing.dispose();
+      }
+    });
+  }
 
   it('counts each timed-out refresh while the key wrapper hangs, without piling up calls', async () => {
     const { logger, withEventId } = capturingLogger();

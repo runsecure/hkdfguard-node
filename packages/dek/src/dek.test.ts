@@ -8,7 +8,7 @@ import {
   InvalidServiceNameError, isZero, KeyNotFoundError, MAX_WRAPPED_KEY_BYTES, NoCurrentKeyError, RefreshFailurePolicy,
   type DataEncryptionKey as DataEncryptionKeyContract, type DataProtector, type KeyWrapper,
 } from '@runsecure/hkdfguard-abstractions';
-import { capturingLogger, FakeKeyWrapper, RecordingFactory, TestProvider } from '@runsecure/hkdfguard-test-support';
+import { capturingLogger, FakeKeyWrapper, RecordingFactory, TestProvider, useFailingTracer } from '@runsecure/hkdfguard-test-support';
 import { buildKeyRing, buildKeyRingForTests, InvalidKeyFileError, MAX_EPHEMERAL_KEY_ROTATION_HOURS, type KeyRingConfig } from './build.js';
 import { DefaultFormatProvider, InvalidFormatError } from './format.js';
 import { DataEncryptionKey } from './key.js';
@@ -149,6 +149,19 @@ describe('DefaultFormatProvider', () => {
     }
   });
 
+  it('accepts one spelling of a version and of a payload', () => {
+    // Leading zeros and a negative zero; then base64 whose unused final bits are set ('AQ==' and 'AQI=' are the canonical ones).
+    for (const input of ['enc::v01::AQID', 'enc::v00::AQID', 'enc::v-0::AQID', 'enc::v-01::AQID', 'enc::v0001::AQID',
+      'enc::v1::AR==', 'enc::v1::AQJ=', 'enc::v1::AQIDAR==', 'enc::v1::A===', 'enc::v1::=AQI', 'enc::v1::AQ=I']) {
+      assert.throws(() => f.parse(input), InvalidFormatError, input);
+      assert.throws(() => f.maxDecryptedLength(input), InvalidFormatError, input);
+    }
+    assert.deepEqual(f.parse('enc::v0::AQ=='), { keyVersion: 0, value: new Uint8Array([1]) });
+    assert.deepEqual(f.parse('enc::v-1::AQI='), { keyVersion: -1, value: new Uint8Array([1, 2]) });
+    assert.deepEqual(f.parse('enc::v10::AQID'), { keyVersion: 10, value: new Uint8Array([1, 2, 3]) });
+    assert.equal(f.maxDecryptedLength('enc::v-2147483648::AQIDAQ=='), 4);
+  });
+
   it('applies its length limit to format and parse', () => {
     assert.equal(f.maxEncryptedLength, 4096);
     assert.ok(f.format({ keyVersion: 1, value: new Uint8Array(3063) }).length <= 4096);
@@ -169,6 +182,25 @@ describe('KeyRing', () => {
     assert.throws(() => ring.currentVersion, NoCurrentKeyError);
     assert.throws(() => ring.getCurrent(), NoCurrentKeyError);
   });
+
+  for (const failAt of ['start', 'span', 'after'] as const) {
+    it(`adds, encrypts and decrypts whatever a throwing tracer does (${failAt})`, () => {
+      const failing = useFailingTracer(failAt);
+      try {
+        const ring = new KeyRing();
+        const { key } = newKey();
+        ring.add(1, key); // a throw here would have the caller close a key the ring now holds
+        assert.equal(ring.currentVersion, 1);
+        assert.equal(ring.tryGet(1), key);
+        const protector = ring.createProtector('telemetry');
+        assert.equal(unprotect(protector, protector.encrypt('value')), 'value');
+        assert.throws(() => ring.add(1, newKey().key), DuplicateVersionError);
+        assert.throws(() => ring.get(2), KeyNotFoundError);
+      } finally {
+        failing.dispose();
+      }
+    });
+  }
 
   it('makes the highest version current, whatever the order', () => {
     const { ring } = ringWith(1, 3, 2);
@@ -650,6 +682,25 @@ describe('ephemeral key rotation', () => {
     assert.equal(failing.ring.tryGet(1), undefined);
     assert.equal(failing.log.withEventId(9).length, 1);
     await failing.ring.close();
+  });
+
+  it('rotates and retires when the logger and the tracer throw', async () => {
+    let down = false;
+    const log = (): void => { if (down) throw new Error('logging sink is down'); };
+    const { ring, rotation } = await rotating({ logger: { debug: log, info: log, warn: log, error: log }, ephemeralKeyRetentionMinutes: 1 });
+    down = true;
+    const failing = useFailingTracer('span');
+    try {
+      assert.ok(await rotation.rotate());
+      assert.equal(ring.currentVersion, 2);
+      await rotation.retire(performance.now() + 3600_000);
+      assert.equal(ring.tryGet(1), undefined);
+      assert.ok(ring.createProtector('rotation').encrypt('now').startsWith('enc::v2::'));
+    } finally {
+      failing.dispose();
+      down = false;
+      await ring.close();
+    }
   });
 
   it('stops when the ring closes', async () => {
