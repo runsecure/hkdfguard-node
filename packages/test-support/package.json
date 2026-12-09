@@ -7,8 +7,8 @@
   "types": "dist/index.d.ts",
   "dependencies": {
     "@opentelemetry/api": "1.10.0",
-    "@opentelemetry/sdk-metrics": "3.0.0",
-    "@opentelemetry/sdk-trace": "3.0.0",
+    "@opentelemetry/sdk-metrics": "3.1.2",
+    "@opentelemetry/sdk-trace": "3.1.2",
     "@runsecure/hkdfguard-abstractions": "0.9.2"
   }
 }
