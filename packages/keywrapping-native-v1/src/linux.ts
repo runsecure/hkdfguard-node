@@ -7,6 +7,7 @@ import { NativeKmsLibrary } from './library.js';
 import {
   linuxCandidatePaths, linuxChoosePath, linuxListingEnvironment, linuxParseListing, linuxReadEnvironment, linuxResolveTrusted,
   linuxVerifyDependencies, linuxVerifyPreloaded, linuxVerifyEnvironment, linuxVerifyListing, linuxVerifyLoadedImage,
+  linuxStartupEnvironment, LINUX_STARTUP_ENVIRONMENT,
 } from './linuxpolicy.js';
 import { PROBE_EXPORT } from './macpolicy.js';
 import { nativeAddon } from './native.js';
@@ -74,7 +75,7 @@ export function linuxListDependencies(interpreter: string, library: string, envi
  * that would fail them ever runs here (see linuxpolicy.ts, check 4). `initialEnvironment` is
  * /proc/self/environ's block.
  */
-export function linuxVerifyBeforeLoading(library: string, initialEnvironment: Uint8Array | undefined): void {
+export function linuxVerifyBeforeLoading(library: string, initialEnvironment: Uint8Array): void {
   let interpreter: string | undefined;
   try {
     interpreter = elfReadInterpreterFile('/proc/self/exe');
@@ -93,7 +94,7 @@ export function linuxVerifyBeforeLoading(library: string, initialEnvironment: Ui
     throw new UntrustedError(`This process's dynamic linker '${interpreter}' is not trusted, so it can't be asked what '${library}' would load: ${reason}`, { cause: error });
   }
 
-  const output = linuxListDependencies(trustedInterpreter, library, linuxListingEnvironment(initialEnvironment, process.env));
+  const output = linuxListDependencies(trustedInterpreter, library, linuxListingEnvironment(initialEnvironment));
   linuxVerifyListing(library, linuxParseListing(library, output), linuxTrustedFile);
 }
 
@@ -102,12 +103,7 @@ export function loadLinuxLibrary(): NativeKmsLibrary {
   const native = nativeAddon();
   const path = linuxTrustedFile(linuxChoosePath(linuxCandidatePaths(process.arch), unixProbe));
 
-  let initial: Uint8Array | undefined;
-  try {
-    initial = readFileSync('/proc/self/environ');
-  } catch {
-    initial = undefined;
-  }
+  const initial = linuxStartupEnvironment(() => readFileSync(LINUX_STARTUP_ENVIRONMENT));
   const environment = linuxReadEnvironment(process.env, initial);
   linuxVerifyEnvironment(environment, (p, expected) => {
     linuxResolveTrusted(p, expected, linuxStatus, linuxReadLink, true);

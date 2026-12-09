@@ -114,6 +114,19 @@ describe('macOS library version', () => {
     assert.equal(macFormatVersion(version(0, 10, 0)), '0.10.0');
   });
 
+  it('takes the lowest version among several arm64 slices, wherever the old one is listed', () => {
+    const current = thinImage(ARM64, idDylib(version(1, 2, 0)));
+    const old = thinImage(ARM64, idDylib(version(0, 8, 0)));
+    for (const slices of [[current, old], [old, current]]) {
+      const data = fatImage(slices.map((image): [number, Uint8Array] => [ARM64, image]));
+      assert.equal(macDylibCurrentVersion(data), version(0, 8, 0));
+      untrusted(() => macRequireMinimumVersion('/lib.dylib', data), '0.8.0', '/lib.dylib');
+    }
+    // One that can't be read refuses the file, even beside one that can.
+    assert.throws(() => macDylibCurrentVersion(fatImage([[ARM64, current], [ARM64, thinImage(ARM64, otherCommand())]])), /LC_ID_DYLIB/);
+    assert.throws(() => macDylibCurrentVersion(fatImage([[ARM64, current], [ARM64, old]]).subarray(0, 2 * 4096)), /beyond/);
+  });
+
   it('accepts the release installed on this machine, when there is one', (t) => {
     let fd: number;
     try {

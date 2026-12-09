@@ -16,7 +16,9 @@ import { ENOENT, ENOTDIR, FileType, PERM_GROUP_WRITE, PERM_OTHER_WRITE, type Fil
  *  3. Environment. Every location LD_LIBRARY_PATH, LD_PRELOAD or LD_AUDIT names must pass the same
  *     path checks, in both the environment the process started with and the current one; and
  *     LD_PROFILE and LD_DYNAMIC_WEAK, which change how the linker binds the library's symbols and
- *     have no use in production, must be unset.
+ *     have no use in production, must be unset. The environment the process started with is
+ *     /proc/self/environ; if that can't be read, the load is refused, since the current environment
+ *     may no longer show what the linker read at startup.
  *  4. What would be loaded. Before dlopen, the process's own dynamic linker is asked, in list mode
  *     (ld.so --list, the mechanism ldd uses), where it would find every object the library pulls
  *     in, under the LD_LIBRARY_PATH, LD_PRELOAD and GLIBC_TUNABLES the process started with (the
@@ -45,6 +47,8 @@ export const ENV_PRELOAD = 'LD_PRELOAD';
 export const ENV_AUDIT = 'LD_AUDIT';
 /** Settings the linker reads at startup that decide which subdirectories it searches; passed to its list mode as they are. */
 export const ENV_TUNABLES = 'GLIBC_TUNABLES';
+/** Where the kernel shows the environment the process started with. */
+export const LINUX_STARTUP_ENVIRONMENT = '/proc/self/environ';
 /** Variables that change how the linker binds symbols, refused whatever their value: nothing in production sets them. */
 export const LINUX_REFUSED_VARIABLES: readonly string[] = ['LD_PROFILE', 'LD_DYNAMIC_WEAK'];
 
@@ -156,18 +160,33 @@ export function linuxResolveTrusted(path: string, expected: FileType, getStatus:
 }
 
 /**
- * Every value each dynamic-linker variable has had: in the environment the process started with
- * (`initialEnvironment`, /proc/self/environ's NUL-separated block, or undefined if unreadable) and
- * in the current one.
+ * The environment the process started with: /proc/self/environ's NUL-separated block (`read`
+ * reads it), which is where the dynamic linker took its variables from. If it can't be read the
+ * load is refused. The current environment can't stand in for it: anything that has run in this
+ * process may have changed or removed an LD_LIBRARY_PATH or LD_PRELOAD the linker is still acting
+ * on, and those locations would then go unchecked.
  */
-export function linuxReadEnvironment(current: Readonly<Record<string, string | undefined>>, initialEnvironment: Uint8Array | undefined): Map<string, string[]> {
+export function linuxStartupEnvironment(read: () => Uint8Array): Uint8Array {
+  try {
+    return read();
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new UntrustedError(`Could not read the environment this process started with (${LINUX_STARTUP_ENVIRONMENT}: ${reason}), so where its `
+      + "dynamic linker loads from can't be checked; refusing to load the HkdfGuard native library. /proc must be mounted and this process "
+      + 'able to read its own entries there, which a process that has made itself non-dumpable may not be.', { cause: error });
+  }
+}
+
+/**
+ * Every value each dynamic-linker variable has had: in the environment the process started with
+ * (`initialEnvironment`, /proc/self/environ's NUL-separated block) and in the current one.
+ */
+export function linuxReadEnvironment(current: Readonly<Record<string, string | undefined>>, initialEnvironment: Uint8Array): Map<string, string[]> {
   const names = [ENV_LIBRARY_PATH, ENV_PRELOAD, ENV_AUDIT, ...LINUX_REFUSED_VARIABLES];
   const values = new Map(names.map((n) => [n, [] as string[]]));
-  if (initialEnvironment !== undefined) {
-    for (const entry of new TextDecoder().decode(initialEnvironment).split('\0')) {
-      const equals = entry.indexOf('=');
-      if (equals > 0) values.get(entry.slice(0, equals))?.push(entry.slice(equals + 1));
-    }
+  for (const entry of new TextDecoder().decode(initialEnvironment).split('\0')) {
+    const equals = entry.indexOf('=');
+    if (equals > 0) values.get(entry.slice(0, equals))?.push(entry.slice(equals + 1));
   }
   for (const name of names) {
     const value = current[name];
@@ -230,19 +249,14 @@ export function linuxVerifyEnvironment(environment: ReadonlyMap<string, readonly
 /**
  * The whole environment the dynamic linker's list mode runs with: the LD_LIBRARY_PATH, LD_PRELOAD
  * and GLIBC_TUNABLES the process started with (`initialEnvironment`, /proc/self/environ's block) -
- * what dlopen itself uses, since the linker reads them once at startup - and nothing else. When
- * that block can't be read, the current environment's values stand in for it, rather than none.
- * LD_AUDIT is left out: an audit module is code the list run would execute, and its locations were
- * already checked before this runs.
+ * what dlopen itself uses, since the linker reads them once at startup - and nothing else: never
+ * the current environment's values, which the linker isn't using. LD_AUDIT is left out: an audit
+ * module is code the list run would execute, and its locations were already checked before this
+ * runs.
  */
-export function linuxListingEnvironment(initialEnvironment: Uint8Array | undefined,
-  current: Readonly<Record<string, string | undefined>> = {}): Record<string, string> {
+export function linuxListingEnvironment(initialEnvironment: Uint8Array): Record<string, string> {
   const environment: Record<string, string> = {};
   const names = [ENV_LIBRARY_PATH, ENV_PRELOAD, ENV_TUNABLES];
-  if (initialEnvironment === undefined) {
-    for (const name of names) if (current[name] !== undefined) environment[name] = current[name];
-    return environment;
-  }
   for (const entry of new TextDecoder().decode(initialEnvironment).split('\0')) {
     const equals = entry.indexOf('=');
     const name = equals < 0 ? '' : entry.slice(0, equals);

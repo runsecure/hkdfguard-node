@@ -122,7 +122,10 @@ in list mode (`ld.so --list`, what `ldd` uses) where it would find every library
 `libhkdfguard.so.1` pulls in; each must pass the same ownership checks, so a dependency found
 somewhere writable is refused before any of its code runs. The listing runs with the
 `LD_LIBRARY_PATH`, `LD_PRELOAD` and `GLIBC_TUNABLES` the process started with, so it searches
-where `dlopen` will; `LD_PROFILE` and `LD_DYNAMIC_WEAK`, which change how symbols are bound and
+where `dlopen` will. Those come from `/proc/self/environ`; if the process can't read it (`/proc`
+isn't mounted, or the process made itself non-dumpable before first using the library), the load is
+refused, because the current environment may no longer show what the linker read at startup.
+`LD_PROFILE` and `LD_DYNAMIC_WEAK`, which change how symbols are bound and
 have no production use, refuse the load. After loading, each object `LD_PRELOAD` named without a
 path must have been found in a trusted location. The Linux library is not
 content-pinned: the loader enforces where it and its dependencies come from, not what they contain,

@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import { NotInstalledError, UnsupportedPlatformError, UntrustedError } from './errors.js';
 import {
   LINUX_MAX_SYMBOLIC_LINKS, linuxCandidatePaths, linuxChoosePath, linuxListingEnvironment, linuxParentOf, linuxParseListing,
-  linuxReadEnvironment, linuxResolveTrusted, linuxVerifyDependencies, linuxVerifyEnvironment, linuxVerifyListing, linuxVerifyPreloaded,
+  linuxReadEnvironment, linuxResolveTrusted, linuxStartupEnvironment, linuxVerifyDependencies, linuxVerifyEnvironment, linuxVerifyListing, linuxVerifyPreloaded,
   linuxVerifyLoadedImage,
 } from './linuxpolicy.js';
 import { PROBE_EXPORT } from './macpolicy.js';
@@ -133,7 +133,15 @@ describe('Linux environment', () => {
       block('PATH=/usr/bin', 'LD_LIBRARY_PATH=/at/exec', 'LD_PRELOAD=/same.so', 'LD_AUDIT=/a.so=b', '=junk', 'NOEQUALS'));
     assert.deepEqual(Object.fromEntries(values),
       { LD_LIBRARY_PATH: ['/at/exec', '/now'], LD_PRELOAD: ['/same.so'], LD_AUDIT: ['/a.so=b'], LD_PROFILE: [], LD_DYNAMIC_WEAK: [] });
-    assert.deepEqual(linuxReadEnvironment({ LD_PRELOAD: 'x.so' }, undefined).get('LD_PRELOAD'), ['x.so']);
+    assert.deepEqual(linuxReadEnvironment({ LD_PRELOAD: 'x.so' }, new Uint8Array(0)).get('LD_PRELOAD'), ['x.so']);
+  });
+
+  it("refuses the load when the startup environment can't be read, rather than using the current one", () => {
+    const startup = block('LD_PRELOAD=/opt/pre.so');
+    assert.equal(linuxStartupEnvironment(() => startup), startup);
+    const failure = new Error("EACCES: permission denied, open '/proc/self/environ'");
+    assert.throws(() => linuxStartupEnvironment(() => { throw failure; }), (e: unknown) =>
+      e instanceof UntrustedError && e.cause === failure && e.message.includes('/proc/self/environ') && e.message.includes('EACCES'));
   });
 
   it('passes root-controlled library paths', () => {
@@ -166,7 +174,7 @@ describe('Linux environment', () => {
     for (const variable of ['LD_PROFILE', 'LD_DYNAMIC_WEAK']) {
       untrusted(() => verifyEnv(standardHost(), variable, 'libhkdfguard.so.1'), variable, 'Unset');
       untrusted(() => linuxVerifyEnvironment(linuxReadEnvironment({}, block(`${variable}=1`)), () => undefined), variable);
-      untrusted(() => linuxVerifyEnvironment(linuxReadEnvironment({ [variable]: '1' }, undefined), () => undefined), variable);
+      untrusted(() => linuxVerifyEnvironment(linuxReadEnvironment({ [variable]: '1' }, new Uint8Array(0)), () => undefined), variable);
       verifyEnv(standardHost(), variable, ''); // set but empty is unset, as the linker treats it
     }
   });
@@ -261,15 +269,9 @@ describe("Linux dynamic linker's list mode", () => {
   it('runs with only the startup LD_LIBRARY_PATH, LD_PRELOAD and GLIBC_TUNABLES', () => {
     const initial = new TextEncoder().encode('HOME=/root\0LD_LIBRARY_PATH=/opt/lib\0LD_AUDIT=/opt/audit.so\0PATH=/usr/bin\0LD_PRELOAD=/opt/pre.so\0'
       + 'GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX2\0');
-    assert.deepEqual(linuxListingEnvironment(initial, { LD_LIBRARY_PATH: '/changed/since' }),
+    assert.deepEqual(linuxListingEnvironment(initial),
       { LD_LIBRARY_PATH: '/opt/lib', LD_PRELOAD: '/opt/pre.so', GLIBC_TUNABLES: 'glibc.cpu.hwcaps=-AVX2' });
-    assert.deepEqual(linuxListingEnvironment(undefined), {});
     assert.deepEqual(linuxListingEnvironment(new Uint8Array(0)), {});
-  });
-
-  it("runs with the current values when the startup environment can't be read, never with none", () => {
-    assert.deepEqual(linuxListingEnvironment(undefined, { LD_LIBRARY_PATH: '/opt/lib', LD_AUDIT: '/opt/a.so', GLIBC_TUNABLES: 't=1', HOME: '/root' }),
-      { LD_LIBRARY_PATH: '/opt/lib', GLIBC_TUNABLES: 't=1' });
   });
 
   it('refuses the first untrusted path', () => {
