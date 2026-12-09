@@ -6,6 +6,7 @@ import { KeyFileTrust } from './trust.js';
 import type { MacAclEntry, UnixAddon } from './native.js';
 import {
   aclWriters, MAC_WRITE_RIGHTS, macAclWriters, MAX_SYMBOLIC_LINKS, NETWORK_FILESYSTEMS, parentOf, posixAclWriters, resolveTrusted, verifyLocalFilesystem,
+  verifyLocalMount,
   type AclWriter, type UnixFileStatus,
 } from './unix.js';
 
@@ -288,5 +289,29 @@ describe('verifyLocalFilesystem', () => {
   it("refuses a path whose filesystem can't be read", () => {
     const failing = () => { throw Object.assign(new Error('statfs failed'), { code: 'ENOSYS' }); };
     refused(() => verifyLocalFilesystem(KEY_FILE, KEY_FILE, failing), 'EACCES', "couldn't be read (ENOSYS)");
+  });
+});
+
+describe('verifyLocalMount (macOS)', () => {
+  const APFS = { local: true, type: 'apfs' };
+  const mountedAt = (mounts: Record<string, { local: boolean; type: string } | number>) => (path: string) => mounts[path] ?? APFS;
+
+  it('accepts a path on local filesystems all the way up', () => {
+    const seen: string[] = [];
+    verifyLocalMount(KEY_FILE, KEY_FILE, (path) => { seen.push(path); return APFS; });
+    assert.deepEqual(seen, [KEY_FILE, '/etc/hkdfguard/keys', '/etc/hkdfguard', '/etc', '/']);
+    for (const type of ['hfs', 'devfs', 'exfat', 'msdos']) verifyLocalMount(KEY_FILE, KEY_FILE, () => ({ local: true, type }));
+  });
+
+  it("refuses a file, or a folder above it, on a filesystem the kernel doesn't count as local", () => {
+    for (const type of ['nfs', 'smbfs', 'afpfs', 'webdav']) {
+      refused(() => verifyLocalMount(KEY_FILE, KEY_FILE, mountedAt({ [KEY_FILE]: { local: false, type } })), 'EACCES', 'is not trusted', `'${KEY_FILE}' is on ${type},`);
+      refused(() => verifyLocalMount(KEY_FILE, KEY_FILE, mountedAt({ '/etc/hkdfguard': { local: false, type } })), 'EACCES', `'/etc/hkdfguard' is on ${type},`);
+    }
+    refused(() => verifyLocalMount(KEY_FILE, KEY_FILE, () => ({ local: false, type: '' })), 'EACCES', "a filesystem that isn't local");
+  });
+
+  it("refuses a path whose filesystem can't be read", () => {
+    refused(() => verifyLocalMount(KEY_FILE, KEY_FILE, mountedAt({ '/etc': 13 })), 'EACCES', "the filesystem '/etc' is on couldn't be read (errno 13)");
   });
 });

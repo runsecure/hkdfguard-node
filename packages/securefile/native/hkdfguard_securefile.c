@@ -12,6 +12,7 @@
  *     sharing only (CreateFileW), the path its handle actually refers to
  *     (GetFinalPathNameByHandleW), its owner and DACL read through that same handle
  *     (GetSecurityInfo), and its contents read through it (ReadFile).
+ *   - fileTime: when that file was last written, through the same handle (GetFileTime).
  *   - namedSecurity: a folder's owner and DACL, by path (GetNamedSecurityInfoW).
  *   - sddlSecurity: a descriptor written in SDDL, parsed exactly as the others are - for the tests.
  *   - canonicalSid / accountName: a SID string's canonical form; the account a SID names.
@@ -25,7 +26,8 @@
  *   - posixAcl (Linux): the raw system.posix_acl_access extended attribute (lgetxattr, in libc).
  *   - extendedAcl (macOS): the extended ACL's entries (acl_get_link_np), each principal resolved
  *     to a user or group id (mbr_uuid_to_id), both in libSystem.
- * Neither follows a symbolic link: the walk in src/unix.ts reads each component itself.
+ *   - filesystem (macOS): whether the filesystem a path is on is a local one, and its name (statfs).
+ * Neither ACL read follows a symbolic link: the walk in src/unix.ts reads each component itself.
  */
 #define NAPI_VERSION 8
 #include <node_api.h>
@@ -464,6 +466,29 @@ static napi_value final_path(napi_env env, napi_callback_info info) {
   }
 }
 
+/* fileTime(file): when the opened file was last written, read through its handle (GetFileTime) - so
+ * it is the time of the very file whose owner and DACL were checked and whose contents are read,
+ * never of whatever a path names a moment later - in milliseconds since the Unix epoch. */
+static napi_value file_time(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+  open_file* file = file_arg(env, argv[0]);
+  if (file == NULL) return NULL;
+
+  FILETIME written;
+  if (!GetFileTime(file->handle, NULL, NULL, &written)) {
+    throw_win32(env, "GetFileTime", GetLastError());
+    return NULL;
+  }
+  ULARGE_INTEGER ticks; /* 100 ns intervals since 1601-01-01 */
+  ticks.LowPart = written.dwLowDateTime;
+  ticks.HighPart = written.dwHighDateTime;
+  napi_value result;
+  CHECK(napi_create_double(env, (double)ticks.QuadPart / 10000.0 - 11644473600000.0, &result));
+  return result;
+}
+
 /* fileSecurity(file): the opened file's owner and DACL, read through its handle - or the Windows
  * error number. */
 static napi_value file_security(napi_env env, napi_callback_info info) {
@@ -634,6 +659,8 @@ static napi_value posix_acl(napi_env env, napi_callback_info info) {
 #if defined(__APPLE__)
 #include <membership.h>
 #include <sys/acl.h>
+#include <sys/mount.h>
+#include <sys/param.h>
 #include <uuid/uuid.h>
 
 /* The rights an extended ACL entry can grant that let a principal change what a path holds, in the
@@ -709,6 +736,30 @@ static napi_value extended_acl(napi_env env, napi_callback_info info) {
   acl_free(acl);
   return entries;
 }
+
+/* filesystem(path): the filesystem path is on (statfs), as { local, type } - local whether the
+ * kernel counts it a local one (MNT_LOCAL: not NFS, SMB, AFP or WebDAV), type its name ("apfs",
+ * "nfs", "smbfs"); otherwise the errno, as a number. Node's own statfs gives neither on macOS,
+ * where a filesystem's type number isn't fixed. Decided in TypeScript (src/unix.ts). */
+static napi_value filesystem(napi_env env, napi_callback_info info) {
+  char* path = unix_path_arg(env, info);
+  if (path == NULL) return NULL;
+  struct statfs mounted;
+  int failed = statfs(path, &mounted);
+  int error = errno;
+  free(path);
+  if (failed != 0) return unix_number(env, (double)(error == 0 ? EIO : error));
+
+  mounted.f_fstypename[sizeof mounted.f_fstypename - 1] = '\0';
+  napi_value result;
+  napi_value value;
+  UNIX_CHECK(napi_create_object(env, &result));
+  UNIX_CHECK(napi_get_boolean(env, (mounted.f_flags & MNT_LOCAL) != 0, &value));
+  UNIX_CHECK(napi_set_named_property(env, result, "local", value));
+  UNIX_CHECK(napi_create_string_utf8(env, mounted.f_fstypename, NAPI_AUTO_LENGTH, &value));
+  UNIX_CHECK(napi_set_named_property(env, result, "type", value));
+  return result;
+}
 #endif
 
 /* --- Module ------------------------------------------------------------------------------------- */
@@ -723,6 +774,7 @@ NAPI_MODULE_INIT() {
     { "openFile", NULL, open_file_call, NULL, NULL, NULL, napi_enumerable, NULL },
     { "finalPath", NULL, final_path, NULL, NULL, NULL, napi_enumerable, NULL },
     { "fileSecurity", NULL, file_security, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "fileTime", NULL, file_time, NULL, NULL, NULL, napi_enumerable, NULL },
     { "readFile", NULL, read_file, NULL, NULL, NULL, napi_enumerable, NULL },
     { "closeFile", NULL, close_file, NULL, NULL, NULL, napi_enumerable, NULL },
     { "namedSecurity", NULL, named_security, NULL, NULL, NULL, napi_enumerable, NULL },
@@ -741,6 +793,7 @@ NAPI_MODULE_INIT() {
 #elif defined(__APPLE__)
   napi_property_descriptor properties[] = {
     { "extendedAcl", NULL, extended_acl, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "filesystem", NULL, filesystem, NULL, NULL, NULL, napi_enumerable, NULL },
   };
   if (napi_define_properties(env, exports, 1, properties) != napi_ok) return NULL;
 #else

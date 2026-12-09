@@ -99,6 +99,10 @@ current key file stops encrypting at that age, and decryption under it never sto
 file's modification time, not the key's: a deployment that rewrites the file without keeping its
 timestamp (a plain `cp`, an image build) starts the count again, so one that does so more often
 than the limit never reaches it. Copy key files with their timestamps kept (`cp -p`, `rsync -t`).
+The AWS KMS, Azure Key Vault, Google Cloud KMS and Vault transit key wrappers read that time through
+the same open file they check and read the key from, so it can't be the time of a file put at the
+path afterwards (a custom key wrapper does the same by implementing `readKeyFileWithModified`). The
+native key wrapper's library returns only the key, so for it the time is the path's own.
 
 ## The native add-on
 
@@ -146,8 +150,8 @@ closure - and what was actually loaded for it. A library the native library itse
 name (`LoadLibraryExW` on Windows, `dlopen` on Linux, such as a TPM transport module), is found by
 the operating system's own search, which these checks can't see in advance. So each native release
 must keep those loads to trusted locations: on Windows, `HkdfGuard.dll` linked with
-`/DEPENDENTLOADFLAG:0x800` (System32 only), as this package's add-on is (the 0.9.1 DLL isn't yet;
-its runtime loads are the C runtime's, of system DLLs); on Linux, its transport modules from root's
+`/DEPENDENTLOADFLAG:0x800` (System32 only), as this package's add-on is (the 0.9.2 DLL isn't yet,
+though it is built with Control Flow Guard; its runtime loads are the C runtime's, of system DLLs); on Linux, its transport modules from root's
 library directories.
 On macOS the per-user install, `~/.hkdfguard/v1`, is loaded only when there is no system-wide one
 and the application has called `allowMacUserInstall()` before first using the library: it is
@@ -157,7 +161,10 @@ production installs system-wide. Its location is found from the account database
 `getpwuid_r`), never `$HOME`, and the library must be at least version 0.9.2 - its `LC_ID_DYLIB` current version,
 covered by the signature - so an older signed release can't be planted in its place. On Windows
 the same 0.9.2 floor applies to `HkdfGuard.dll`'s signed version resource, and a DLL with none is
-refused.
+refused. On Linux the library carries no version that can be read before it is loaded, so the
+loader asks the package manager that owns the file (`dpkg-query`, else `rpm`, run from `/usr/bin`
+with an empty environment): the package must be 0.9.2 or later, and a library no installed package
+owns - one copied into place, or in an image whose package database was removed - is refused.
 
 Certificate revocation: on Windows, once the signature and its pins have passed, the loader asks
 WinVerifyTrust once more, now checking revocation across the signing chain and allowed to fetch
@@ -289,9 +296,9 @@ returns facts only: every rule is TypeScript, tested on every platform.
 
 On Linux a file, or a folder above it, on a network filesystem - NFS, SMB/CIFS, NCP, AFS, Coda - is
 refused: its own access control (an NFSv4 ACL, a share's permissions on its server) isn't what the
-permission bits and POSIX ACL show, as Windows refuses every drive but a local fixed one. macOS
-doesn't tell Node a filesystem's kind, so there the same rule is yours to keep: key and secret
-files on local volumes only.
+permission bits and POSIX ACL show, as Windows refuses every drive but a local fixed one. On macOS
+the same rule is applied by asking the kernel, through the add-on, whether each filesystem on the
+way is a local one: a file or folder on NFS, SMB, AFP or WebDAV is refused.
 
 A file that isn't there is reported missing (`ENOENT`) only where the folders that do exist on its
 path pass the same checks, on every platform: from anywhere else the answer is `EACCES`, since
@@ -849,13 +856,15 @@ The **Release** workflow (`release.yml`) then:
 2. **build**: the same `build.yml` CI runs, on every OS.
 3. **pack**: packs every published package once, from the tagged commit, and attests the
    tarballs' build provenance (`gh attestation verify <file> --repo runsecure/hkdfguard-node`).
+   It runs in the `release` environment, so nothing is attested until its reviewers approve.
 4. **publish-npm**: publishes exactly those tarballs to npm with **provenance** - a
    Sigstore-signed statement of the repository, workflow and commit each was built from, which
    `npm audit signatures` verifies - through npm **trusted publishing**, so no long-lived npm token
    is stored. It runs in the `release` environment, and only once the repository variable
    `HKDFGUARD_PUBLISH_NPM` is `true`. A pre-release suffix (`v1.0.0-rc.1`) goes to the `next`
    dist-tag.
-5. **github-release**: creates the GitHub Release with the tarballs and their SHA-256s. Versions
+5. **github-release**: creates the GitHub Release with the tarballs and their SHA-256s, in the
+   `release` environment too. Versions
    `0.x`, and any with a pre-release suffix, are published as GitHub pre-releases.
 
 npm has no author signing like Authenticode; provenance, the registry's own signature and the

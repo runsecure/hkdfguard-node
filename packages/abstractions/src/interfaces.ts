@@ -38,6 +38,23 @@ export interface KeyWrapper {
    * ERR_HKDFGUARD_INVALID_KEY_FILE for a file that isn't a wrapped key.
    */
   readKeyFile(path: string, signal?: AbortSignal): Promise<Uint8Array>;
+
+  /**
+   * {@link readKeyFile}, with when the file was last written. Optional: a key wrapper that can read
+   * that time through the same open file it checked and read the key from implements it, so the
+   * time belongs to that very file and not to whatever its path names a moment later. buildKeyRing
+   * takes a key file's age from it, and from the path's own modification time only when a key
+   * wrapper doesn't have it. Fails as readKeyFile does.
+   */
+  readKeyFileWithModified?(path: string, signal?: AbortSignal): Promise<KeyFileContents>;
+}
+
+/** A key file as {@link KeyWrapper.readKeyFileWithModified} reads it. */
+export interface KeyFileContents {
+  /** The file's bytes, still wrapped - ready for unwrap. */
+  readonly wrapped: Uint8Array;
+  /** When the file was last written, in milliseconds since the Unix epoch. */
+  readonly modifiedMs: number;
 }
 
 /**

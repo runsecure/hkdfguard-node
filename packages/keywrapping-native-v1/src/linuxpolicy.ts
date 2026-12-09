@@ -31,6 +31,13 @@ import { ENOENT, ENOTDIR, FileType, PERM_GROUP_WRITE, PERM_OTHER_WRITE, type Fil
  *     catches what list mode can't see: a dependency name the process had already bound to some
  *     other object before the library was loaded.
  *
+ *  6. Version. The package that installed the library must be at least
+ *     LINUX_MINIMUM_LIBRARY_VERSION, so an older genuine release - one with a problem since fixed -
+ *     isn't loaded. The library carries no version of its own that could be read before loading
+ *     it, so the package manager that owns the file is asked (dpkg-query, else rpm, each run from
+ *     a path that passes the path checks, with an empty environment); a file no package owns, or
+ *     whose version can't be read, is refused.
+ *
  * The library is not content-pinned: path integrity is what the loader enforces. A release's
  * authenticity is the installer's to verify - its build-provenance attestation before installing,
  * dpkg --verify or rpm -V after - which the README and getting-started guide make a required
@@ -51,6 +58,95 @@ export const ENV_TUNABLES = 'GLIBC_TUNABLES';
 export const LINUX_STARTUP_ENVIRONMENT = '/proc/self/environ';
 /** Variables that change how the linker binds symbols, refused whatever their value: nothing in production sets them. */
 export const LINUX_REFUSED_VARIABLES: readonly string[] = ['LD_PROFILE', 'LD_DYNAMIC_WEAK'];
+
+/**
+ * The oldest Linux native library package this loader accepts ([major, minor, patch]): 0.9.2, as on
+ * Windows and macOS. Raise it when a release fixes a security issue.
+ */
+export const LINUX_MINIMUM_LIBRARY_VERSION: readonly [number, number, number] = [0, 9, 2];
+/** The package managers asked which package owns the library, at the only paths they are run from. */
+export const LINUX_DPKG_QUERY = '/usr/bin/dpkg-query';
+export const LINUX_RPM = '/usr/bin/rpm';
+
+/** Runs a package manager, resolving to what it printed, or undefined if it isn't installed or failed. */
+export type PackageQuery = (program: string, args: readonly string[]) => string | undefined;
+
+/** A Debian package name, with an optional architecture qualifier - all dpkg-query may be given back. */
+const DEB_PACKAGE = /^[a-z0-9][a-z0-9+.-]{1,127}(?::[a-z0-9-]{1,32})?$/;
+
+/**
+ * The upstream version of a package version, as [major, minor, patch]: [0, 9, 2] for "0.9.2",
+ * "0.9.2-1", "1:0.9.2-1ubuntu1" (a Debian epoch and revision) and "0.9.2~rc1"; undefined when it
+ * doesn't start with three numbers.
+ */
+export function linuxParsePackageVersion(text: string): [number, number, number] | undefined {
+  const match = /^(?:[0-9]{1,9}:)?([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(?![0-9.])/.exec(text.trim());
+  return match === null ? undefined : [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+/**
+ * The paths a package manager may have recorded the library under, in the order asked: its resolved
+ * path; the path it was found at, when that is a link; and, where /usr is merged, the same file
+ * under /lib or /lib64 - dpkg records a file by the path its package shipped it at, which for an
+ * older package is /lib/... though the file is in /usr/lib. That alias is added only when
+ * `resolveDirectory` (a folder's resolved, trusted path, or undefined) shows its folder to be the
+ * very folder the library is in, so it can never name a different file.
+ */
+export function linuxPackagePaths(resolved: string, found: string, resolveDirectory: (path: string) => string | undefined): string[] {
+  const paths = resolved === found ? [resolved] : [resolved, found];
+  const folder = linuxParentOf(resolved);
+  if (folder.startsWith('/usr/lib')) {
+    const alias = folder.slice('/usr'.length);
+    if (resolveDirectory(alias) === folder) paths.push(`${alias}${resolved.slice(folder.length)}`);
+  }
+  return paths;
+}
+
+/**
+ * The version of the installed package that owns one of `paths` - the library's resolved path, and
+ * the path it was found at when that is a link - as the package manager prints it; undefined when
+ * no package manager owns any of them. dpkg-query is asked first, then rpm; `query` runs one.
+ */
+export function linuxPackageVersion(paths: readonly string[], query: PackageQuery): string | undefined {
+  for (const path of paths) {
+    // "libhkdfguard1:amd64: /usr/lib/x86_64-linux-gnu/libhkdfguard.so.1"; a diversion's line doesn't end that way.
+    const owners = query(LINUX_DPKG_QUERY, ['--search', path]);
+    const line = owners?.split('\n').find((l) => l.endsWith(`: ${path}`));
+    const owner = line?.slice(0, -`: ${path}`.length);
+    if (owner !== undefined && DEB_PACKAGE.test(owner)) {
+      // "ii  0.9.2-1": wanted and fully installed, then its version.
+      const shown = query(LINUX_DPKG_QUERY, ['--show', '--showformat=${db:Status-Abbrev} ${Version}', owner])?.trim();
+      if (shown?.startsWith('ii ')) return shown.slice(3).trim();
+    }
+  }
+  for (const path of paths) {
+    const shown = query(LINUX_RPM, ['--query', '--file', '--queryformat', '%{VERSION}\\n', path])?.trim();
+    if (shown !== undefined && shown !== '' && !shown.includes('\n')) return shown;
+  }
+  return undefined;
+}
+
+/**
+ * Refuses a library whose package version - as {@link linuxPackageVersion} found it, or undefined - is
+ * unknown, unreadable or below LINUX_MINIMUM_LIBRARY_VERSION.
+ */
+export function linuxRequireMinimumVersion(path: string, packageVersion: string | undefined): void {
+  const minimum = LINUX_MINIMUM_LIBRARY_VERSION.join('.');
+  if (packageVersion === undefined) {
+    throw new UntrustedError(`Could not tell which version of the HkdfGuard native library '${path}' is: no installed package (dpkg or rpm) owns `
+      + `it. This package loads version ${minimum} or later only; install the libhkdfguard1 package (hkdfguard-libs on RPM distributions).`);
+  }
+  const version = linuxParsePackageVersion(packageVersion);
+  if (version === undefined) {
+    throw new UntrustedError(`The package that installed the HkdfGuard native library '${path}' has version '${packageVersion.slice(0, 64)}', which `
+      + `this loader can't read; it loads version ${minimum} or later only.`);
+  }
+  const order = version.findIndex((part, i) => part !== LINUX_MINIMUM_LIBRARY_VERSION[i]);
+  if (order !== -1 && version[order]! < LINUX_MINIMUM_LIBRARY_VERSION[order]!) {
+    throw new UntrustedError(`'${path}' is HkdfGuard native library version ${version.join('.')}, older than the minimum this package accepts `
+      + `(${minimum}); install a current release.`);
+  }
+}
 
 /** Where the package may have installed the library for a process of `arch`, in the order tried. */
 export function linuxCandidatePaths(arch: string): string[] {

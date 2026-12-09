@@ -396,6 +396,34 @@ describe('buildKeyRing', () => {
     assert.equal(factory.created.length, 0);
   });
 
+  it("takes a key file's age from the key wrapper when it reads the time with the key, not from the path", async () => {
+    const path = keyFile('wrapped'); // written now, as the path's own modification time says
+    const written = Date.now() - 40 * DAY_MS;
+    class StampingWrapper extends FakeKeyWrapper {
+      calls = 0;
+      async readKeyFileWithModified(file: string): Promise<{ wrapped: Uint8Array; modifiedMs: number }> {
+        this.calls++;
+        return { wrapped: await this.readKeyFile(file), modifiedMs: written };
+      }
+    }
+    const keyWrapper = new StampingWrapper();
+    const ring = await buildKeyRing({ ...base(new RecordingFactory()), keyWrapper, keyFiles: { 1: path }, keyFileMaxAgeDays: 30 });
+    try {
+      assert.equal(keyWrapper.calls, 1);
+      assert.equal((ring.get(1) as DataEncryptionKey).deadline!.refuseAt, written + 30 * DAY_MS);
+      assert.throws(() => ring.createProtector('p').encrypt('new'), EncryptionLimitReachedError);
+    } finally {
+      await ring.close();
+    }
+
+    for (const modifiedMs of [Number.NaN, Number.POSITIVE_INFINITY, '5' as unknown as number]) {
+      const broken = Object.assign(new FakeKeyWrapper(), {
+        readKeyFileWithModified: async (file: string) => ({ wrapped: new Uint8Array(readFileSync(file)), modifiedMs }),
+      });
+      await assert.rejects(buildKeyRing({ ...base(new RecordingFactory()), keyWrapper: broken, keyFiles: { 1: path } }), InvalidKeyFileError, String(modifiedMs));
+    }
+  });
+
   it('limits each key file to its age from the time it was last written, 365 days by default', async () => {
     const path = keyFile('wrapped');
     const written = statSync(path).mtimeMs;

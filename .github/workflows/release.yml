@@ -15,10 +15,17 @@
 #                   package and every reference between them is already at that version.
 #   build           build.yml, the same reusable workflow ci.yml runs, on every supported OS.
 #   pack            packs every published package from the tagged commit, once, and attests the
-#                   provenance of those exact tarballs. They are what both publish jobs ship.
+#                   provenance of those exact tarballs. They are what both publish jobs ship. In
+#                   the "release" environment: nothing is attested as this repository's release
+#                   until the environment's reviewers approve.
 #   publish-npm     publishes those tarballs to npm with provenance, in the "release" environment.
 #                   Off until the repository variable HKDFGUARD_PUBLISH_NPM is "true".
-#   github-release  creates the GitHub Release with the tarballs and their SHA-256s.
+#   github-release  creates the GitHub Release with the tarballs and their SHA-256s, in the
+#                   "release" environment too.
+#
+# pack, publish-npm and github-release each wait for the "release" environment, so with required
+# reviewers a release is approved once per job; version and build, which sign and publish nothing,
+# run without it.
 #
 # How the packages are signed. npm has no Authenticode-style signing of a package by its author;
 # what proves a package's origin is:
@@ -140,6 +147,9 @@ jobs:
   pack:
     needs: [version, build]
     runs-on: ubuntu-24.04
+    # The attestation below is a signed statement that these tarballs are this repository's
+    # release: it waits for the environment's approval, as publishing does.
+    environment: release
     permissions:
       contents: read
       id-token: write     # build provenance attestation (signing)
@@ -268,6 +278,7 @@ jobs:
     # publishing is switched off.
     if: ${{ !cancelled() && needs.pack.result == 'success' && (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped') }}
     runs-on: ubuntu-24.04 # only needs the gh CLI (preinstalled)
+    environment: release
     permissions:
       contents: write # create the GitHub Release
     steps:

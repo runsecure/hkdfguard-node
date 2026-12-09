@@ -1,4 +1,4 @@
-import { InvalidArgumentError, MAX_WRAPPED_KEY_BYTES, wipe } from '@runsecure/hkdfguard-abstractions';
+import { InvalidArgumentError, MAX_WRAPPED_KEY_BYTES, wipe, type KeyFileContents } from '@runsecure/hkdfguard-abstractions';
 import { INVALID_KEY_FILE, KeyFileError } from './errors.js';
 import { KeyFileTrust } from './trust.js';
 import { fillBounded, whileNotShared, withTrustedFile } from './trustedfile.js';
@@ -55,15 +55,38 @@ export async function readTrustedKeyFile(path: string, trust: KeyFileTrust = Key
 }
 
 /**
+ * {@link readTrustedKeyFile}, with when the file was last written - read through the same open file
+ * the checks were made on and the key was read from (the handle on Windows, the descriptor on Linux
+ * and macOS), so it is that file's time, never that of a file put at its path afterwards. For a
+ * KeyWrapper.readKeyFileWithModified, from which buildKeyRing takes a key file's age.
+ *
+ * @returns The file's contents, still wrapped, in a buffer the caller owns, and its modification time.
+ * @throws What {@link readTrustedKeyFile} throws.
+ */
+export async function readTrustedKeyFileWithModified(path: string, trust: KeyFileTrust = KeyFileTrust.administratorsOnly,
+  signal?: AbortSignal): Promise<KeyFileContents> {
+  signal?.throwIfAborted();
+  return whileNotShared(() => readWithModifiedOnPlatform(process.platform, process.arch, path, trust), signal);
+}
+
+/**
  * {@link readTrustedKeyFile} for a given platform and architecture - exported from this module for
  * the tests, which check the platform dispatch, never from the package index.
  */
 export function readOnPlatform(platform: string, arch: string, path: string, trust: KeyFileTrust): Uint8Array {
+  return readWithModifiedOnPlatform(platform, arch, path, trust).wrapped;
+}
+
+/** {@link readTrustedKeyFileWithModified} for a given platform and architecture - exported from this module for the tests. */
+export function readWithModifiedOnPlatform(platform: string, arch: string, path: string, trust: KeyFileTrust): KeyFileContents {
   if (typeof path !== 'string' || path === '') throw new InvalidArgumentError('A key file path is required.');
   if (path.includes('\0')) throw new InvalidArgumentError("A key file path can't contain a NUL character.");
   if (!(trust instanceof KeyFileTrust)) throw new InvalidArgumentError('trust must be a KeyFileTrust.');
 
-  return withTrustedFile(platform, arch, path, trust, (file) => readContents(file.read, file.path));
+  return withTrustedFile(platform, arch, path, trust, (file) => {
+    const wrapped = readContents(file.read, file.path);
+    return { wrapped, modifiedMs: file.modifiedMs() };
+  });
 }
 
 /**

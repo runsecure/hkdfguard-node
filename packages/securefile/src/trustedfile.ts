@@ -4,9 +4,11 @@ import { win32 } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { InvalidArgumentError, wipe } from '@runsecure/hkdfguard-abstractions';
 import { FILE_TOO_LARGE, KeyFileError, UnsupportedPlatformError } from './errors.js';
-import { unixAddon, windowsAddon, type OpenFileHandle, type WindowsAddon } from './native.js';
+import { unixAddon, windowsAddon, type OpenFileHandle, type UnixAddon, type WindowsAddon } from './native.js';
 import { KeyFileTrust } from './trust.js';
-import { aclWriters, readLink, resolveTrusted, statusOrUndefined, untrusted as unixUntrusted, verifyLocalFilesystem } from './unix.js';
+import {
+  aclWriters, readLink, resolveTrusted, statusOrUndefined, untrusted as unixUntrusted, verifyLocalFilesystem, verifyLocalMount,
+} from './unix.js';
 import {
   DriveType, GUARDED_RIGHTS, GUARDED_ROOT_RIGHTS, trustedPrincipals, verifyFinalPath, verifyNotReparsePoint, verifyPathForm, verifyTrustedOnly,
   type WinSecurity,
@@ -132,6 +134,8 @@ export interface TrustedFile {
   readonly path: string;
   /** Reads into the view it is given, returning the count; 0 at the end. */
   read(view: Uint8Array): number;
+  /** When this open file was last written - read through it, not its path - in milliseconds since the Unix epoch. */
+  modifiedMs(): number;
 }
 
 /**
@@ -150,12 +154,12 @@ export function withTrustedFile<T>(platform: string, arch: string, path: string,
     case 'win32':
       return withWindowsFile(windowsAddon(), path, trust, use);
     case 'linux':
-      return withUnixFile(path, trust, use, true);
+      return withUnixFile(path, trust, use, (given, resolved) => verifyLocalFilesystem(given, resolved));
     case 'darwin':
       // .NET and Java read struct stat at arm64 offsets; Node's lstat has no such limit, but the
       // supported platforms are kept the same in every port.
       if (arch !== 'arm64') throw new UnsupportedPlatformError(`Trusted files are read on Apple silicon Macs only; this process is ${arch}.`);
-      return withUnixFile(path, trust, use);
+      return withUnixFile(path, trust, use, verifyLocalOnMac);
     default:
       throw new UnsupportedPlatformError('Trusted files are read on Windows, Linux and macOS only.');
   }
@@ -243,7 +247,11 @@ function withWindowsFile<T>(addon: WindowsAddon, path: string, trust: KeyFileTru
     verifyTrustedOnly(security(addon.fileSecurity(file), full, full), full, full, GUARDED_RIGHTS, trusted, addon.accountName);
     verifyFolders(addon, full, trusted, false);
 
-    return use({ path: full, read: (view) => native(full, () => addon.readFile(file, view)) });
+    return use({
+      path: full,
+      read: (view) => native(full, () => addon.readFile(file, view)),
+      modifiedMs: () => native(full, () => addon.fileTime(file)),
+    });
   } finally {
     addon.closeFile(file);
   }
@@ -335,8 +343,20 @@ function native<T>(path: string, call: () => T): T {
   }
 }
 
+// macOS: the kernel says whether each filesystem on the way is local; an add-on built before it
+// could be asked is refused, never taken to mean "local".
+function verifyLocalOnMac(path: string, resolved: string, addon: UnixAddon): void {
+  const filesystem = addon.filesystem;
+  if (filesystem === undefined) {
+    throw new UnsupportedPlatformError('The native add-on of @runsecure/hkdfguard-securefile is out of date: it can\'t say which filesystem a '
+      + 'file is on. Run "npm rebuild @runsecure/hkdfguard-securefile".');
+  }
+  verifyLocalMount(path, resolved, (item) => filesystem(item));
+}
+
 // Wires the unix.ts rules to real files; exercised by the Unix-only real-file tests.
-function withUnixFile<T>(path: string, trust: KeyFileTrust, use: (file: TrustedFile) => T, localOnly = false): T {
+function withUnixFile<T>(path: string, trust: KeyFileTrust, use: (file: TrustedFile) => T,
+  verifyLocal: (path: string, resolved: string, addon: UnixAddon) => void): T {
   // The working directory is already a resolved path; resolveTrusted handles ".." itself.
   let absolute = path;
   if (!path.startsWith('/')) {
@@ -345,8 +365,8 @@ function withUnixFile<T>(path: string, trust: KeyFileTrust, use: (file: TrustedF
   }
   const addon = unixAddon(); // loaded first: no file is trusted unless its ACL can be read
   const resolved = resolveTrusted(absolute, trust, statusOrUndefined, readLink, (p) => aclWriters(p, addon));
-  // Linux: nothing on the way is on a network filesystem, whose own permissions the checks above can't see.
-  if (localOnly) verifyLocalFilesystem(path, resolved);
+  // Nothing on the way is on a network filesystem, whose own permissions the checks above can't see.
+  verifyLocal(path, resolved, addon);
 
   // resolved holds no symbolic link, so O_NOFOLLOW changes nothing for a file that passed; it only
   // makes certain the last component is still not one when it is opened. (libuv adds O_CLOEXEC.)
@@ -362,7 +382,11 @@ function withUnixFile<T>(path: string, trust: KeyFileTrust, use: (file: TrustedF
     // The descriptor itself is still a regular file: never a FIFO or device swapped in, which an
     // untrusted account can't do here anyway.
     if (!fstatSync(descriptor).isFile()) throw unixUntrusted(path, `'${resolved}' is no longer a regular file`);
-    return use({ path, read: (view) => readSync(descriptor, view, 0, view.length, null) });
+    return use({
+      path,
+      read: (view) => readSync(descriptor, view, 0, view.length, null),
+      modifiedMs: () => fstatSync(descriptor).mtimeMs,
+    });
   } finally {
     closeSync(descriptor);
   }

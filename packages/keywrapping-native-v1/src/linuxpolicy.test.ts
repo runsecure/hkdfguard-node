@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import { NotInstalledError, UnsupportedPlatformError, UntrustedError } from './errors.js';
 import {
   LINUX_MAX_SYMBOLIC_LINKS, linuxCandidatePaths, linuxChoosePath, linuxListingEnvironment, linuxParentOf, linuxParseListing,
+  LINUX_DPKG_QUERY, LINUX_MINIMUM_LIBRARY_VERSION, LINUX_RPM, linuxPackagePaths, linuxPackageVersion, linuxParsePackageVersion, linuxRequireMinimumVersion,
   linuxReadEnvironment, linuxResolveTrusted, linuxStartupEnvironment, linuxVerifyDependencies, linuxVerifyEnvironment, linuxVerifyListing, linuxVerifyPreloaded,
   linuxVerifyLoadedImage,
 } from './linuxpolicy.js';
@@ -289,5 +290,81 @@ describe("Linux dynamic linker's list mode", () => {
     const fs = standardHost();
     linuxVerifyListing(LIBRARY, [ESYS, `${LIB_DIR}/libc.so.6`], (p) => fs.resolve(p)!);
     untrusted(() => linuxVerifyListing(LIBRARY, [ESYS, '/home/dev/lib/libtss2-esys.so.0'], (p) => fs.resolve(p)!), '/home/dev/lib/libtss2-esys.so.0', 'uid 1000');
+  });
+});
+
+describe('Linux library version', () => {
+  const LIBRARY = '/usr/lib/x86_64-linux-gnu/libhkdfguard.so.1.0.0';
+  const LINK = '/usr/lib/x86_64-linux-gnu/libhkdfguard.so.1';
+  type Call = [string, ...string[]];
+
+  /** A package manager answering from `answers`, keyed by "program arguments"; anything else isn't installed or fails. */
+  function managers(answers: Record<string, string>): { query: (program: string, args: readonly string[]) => string | undefined; calls: Call[] } {
+    const calls: Call[] = [];
+    return { calls, query: (program, args) => { calls.push([program, ...args]); return answers[[program, ...args].join(' ')]; } };
+  }
+  const dpkg = (path: string, owner: string, shown: string) => ({
+    [`${LINUX_DPKG_QUERY} --search ${path}`]: `${owner}: ${path}\n`,
+    [`${LINUX_DPKG_QUERY} --show --showformat=\${db:Status-Abbrev} \${Version} ${owner}`]: shown,
+  });
+  const rpm = (path: string, shown: string) => ({ [`${LINUX_RPM} --query --file --queryformat %{VERSION}\\n ${path}`]: shown });
+
+  it('reads the upstream version of a package version', () => {
+    for (const text of ['0.9.2', '0.9.2-1', '1:0.9.2-1ubuntu1', '0.9.2~rc1', '0.9.2+build5', ' 0.9.2\n']) {
+      assert.deepEqual(linuxParsePackageVersion(text), [0, 9, 2], text);
+    }
+    assert.deepEqual(linuxParsePackageVersion('12.0.345-6.el9'), [12, 0, 345]);
+    for (const text of ['', '0.9', '0.9.x', 'v0.9.2', '0.9.2.1', '0.9.21234567890', '-0.9.2', 'a:0.9.2']) {
+      assert.equal(linuxParsePackageVersion(text), undefined, text);
+    }
+  });
+
+  it('asks dpkg which package owns the library, and for its version only when it is installed', () => {
+    const installed = managers(dpkg(LIBRARY, 'libhkdfguard1:amd64', 'ii  0.9.2-1'));
+    assert.equal(linuxPackageVersion([LIBRARY, LINK], installed.query), '0.9.2-1');
+    assert.deepEqual(installed.calls, [
+      [LINUX_DPKG_QUERY, '--search', LIBRARY],
+      [LINUX_DPKG_QUERY, '--show', '--showformat=${db:Status-Abbrev} ${Version}', 'libhkdfguard1:amd64'],
+    ]);
+
+    // Found by the path it was looked up at, when dpkg records that one.
+    assert.equal(linuxPackageVersion([LIBRARY, LINK], managers(dpkg(LINK, 'libhkdfguard1', 'ii  0.9.3')).query), '0.9.3');
+    // Removed but not purged, half-installed, or an owner that isn't a package name: no answer.
+    for (const shown of ['rc  0.9.2-1', 'iU  0.9.2-1', '']) {
+      assert.equal(linuxPackageVersion([LIBRARY], managers(dpkg(LIBRARY, 'libhkdfguard1', shown)).query), undefined, shown);
+    }
+    assert.equal(linuxPackageVersion([LIBRARY], managers(dpkg(LIBRARY, 'diversion by x from', 'ii  9.9.9')).query), undefined);
+    assert.equal(linuxPackageVersion([LIBRARY], managers(dpkg(LIBRARY, '--admindir=/tmp', 'ii  9.9.9')).query), undefined);
+  });
+
+  it('asks by the /lib alias too, only where /usr is merged', () => {
+    const merged = (folder: string) => `/usr${folder}`;
+    assert.deepEqual(linuxPackagePaths(LIBRARY, LINK, merged), [LIBRARY, LINK, '/lib/x86_64-linux-gnu/libhkdfguard.so.1.0.0']);
+    assert.deepEqual(linuxPackagePaths('/usr/lib64/libhkdfguard.so.1', '/usr/lib64/libhkdfguard.so.1', merged), ['/usr/lib64/libhkdfguard.so.1', '/lib64/libhkdfguard.so.1']);
+    // /lib is a folder of its own, missing, or untrusted: its files aren't this one.
+    for (const separate of [(folder: string) => folder, () => undefined, () => '/somewhere/else']) {
+      assert.deepEqual(linuxPackagePaths(LIBRARY, LINK, separate), [LIBRARY, LINK]);
+    }
+    assert.deepEqual(linuxPackagePaths('/opt/lib/libhkdfguard.so.1', '/opt/lib/libhkdfguard.so.1', merged), ['/opt/lib/libhkdfguard.so.1']);
+    const viaAlias = managers(dpkg('/lib/x86_64-linux-gnu/libhkdfguard.so.1.0.0', 'libhkdfguard1:amd64', 'ii  0.9.2-1'));
+    assert.equal(linuxPackageVersion(linuxPackagePaths(LIBRARY, LINK, merged), viaAlias.query), '0.9.2-1');
+  });
+
+  it('asks rpm when dpkg owns nothing, and reports no version when neither does', () => {
+    assert.equal(linuxPackageVersion([LIBRARY], managers(rpm(LIBRARY, '0.9.2\n')).query), '0.9.2');
+    assert.equal(linuxPackageVersion([LIBRARY, LINK], managers(rpm(LINK, '0.10.0\n')).query), '0.10.0');
+    assert.equal(linuxPackageVersion([LIBRARY], managers(rpm(LIBRARY, '0.9.2\n0.9.1\n')).query), undefined);
+    assert.equal(linuxPackageVersion([LIBRARY], managers(rpm(LIBRARY, '')).query), undefined);
+    assert.equal(linuxPackageVersion([LIBRARY, LINK], managers({}).query), undefined);
+  });
+
+  it('accepts the minimum or later, and refuses an older, unreadable or unknown version', () => {
+    assert.deepEqual(LINUX_MINIMUM_LIBRARY_VERSION, [0, 9, 2]);
+    for (const version of ['0.9.2', '0.9.2-1', '0.9.3', '0.10.0-2', '1:1.0.0-1']) linuxRequireMinimumVersion(LIBRARY, version);
+    for (const version of ['0.9.1', '0.9.1-9', '0.9.0', '0.8.99', '1:0.9.1-1', '0.0.0']) {
+      untrusted(() => linuxRequireMinimumVersion(LIBRARY, version), LIBRARY, 'older than the minimum', '0.9.2');
+    }
+    untrusted(() => linuxRequireMinimumVersion(LIBRARY, 'unstable'), "can't read", 'unstable');
+    untrusted(() => linuxRequireMinimumVersion(LIBRARY, undefined), 'no installed package', LIBRARY, '0.9.2');
   });
 });

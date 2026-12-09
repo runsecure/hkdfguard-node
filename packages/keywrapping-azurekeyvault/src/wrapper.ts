@@ -1,7 +1,7 @@
 import { createHash, randomFillSync } from 'node:crypto';
 import { CryptographyClient, KeyClient, type CryptographyClientOptions, type KeyVaultKey } from '@azure/keyvault-keys';
 import { HkdfGuardError, InvalidArgumentError, MAX_WRAPPED_KEY_BYTES, wipe, type KeyWrapper } from '@runsecure/hkdfguard-abstractions';
-import { KeyFileTrust, readTrustedKeyFile } from '@runsecure/hkdfguard-securefile';
+import { KeyFileTrust, readTrustedKeyFile, readTrustedKeyFileWithModified } from '@runsecure/hkdfguard-securefile';
 import * as envelope from './envelope.js';
 import { AzureKeyVaultError } from './errors.js';
 import { KeyVaultKeyId } from './keyId.js';
@@ -297,6 +297,15 @@ export class AzureKeyVaultKeyWrapper implements KeyWrapper {
    */
   async readKeyFile(path: string, signal?: AbortSignal): Promise<Uint8Array> {
     return readTrustedKeyFile(path, this.keyFileTrust, signal);
+  }
+
+  /**
+   * {@link readKeyFile}, with when the file was last written - read through the same open file that
+   * was checked and read, so it is that file's time. buildKeyRing takes the key file's age
+   * (keyFileMaxAgeDays) from it. Fails as readKeyFile does.
+   */
+  async readKeyFileWithModified(path: string, signal?: AbortSignal): ReturnType<typeof readTrustedKeyFileWithModified> {
+    return readTrustedKeyFileWithModified(path, this.keyFileTrust, signal);
   }
 
   private async wrapOwned(key: Uint8Array, result: Uint8Array, signal: AbortSignal | undefined): Promise<number> {
