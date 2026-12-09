@@ -3,6 +3,11 @@
   "version": "0.9.2",
   "description": "HkdfGuard KeyWrapper over one symmetric AWS KMS key (AWS SDK for JavaScript v3), reading key files only from where no untrusted account could have replaced them.",
   "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/runsecure/hkdfguard-node.git",
+    "directory": "packages/keywrapping-awskms"
+  },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {

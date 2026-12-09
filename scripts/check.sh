@@ -120,10 +120,17 @@ fi
 
 note "pack: what each published package would ship"
 for package in "${PUBLISHED_PACKAGES[@]}"; do
-    npm pack --dry-run --json --workspace "${package}" 2>/dev/null | node -e '
-        const [{ name, files }] = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    npm pack --dry-run --json --workspace "${package}" 2>/dev/null | PACKAGE_DIR="${package}" node -e '
+        const { readFileSync } = require("node:fs");
+        const [{ name, files }] = JSON.parse(readFileSync(0, "utf8"));
         const paths = files.map((f) => f.path);
         const problems = [];
+        // npm provenance (trusted publishing) refuses a package whose repository.url is not the
+        // repository the workflow runs in.
+        const { repository } = JSON.parse(readFileSync(`${process.env.PACKAGE_DIR}/package.json`, "utf8"));
+        if (repository?.url !== "git+https://github.com/runsecure/hkdfguard-node.git" || repository?.directory !== process.env.PACKAGE_DIR) {
+            problems.push(`repository must be { "type": "git", "url": "git+https://github.com/runsecure/hkdfguard-node.git", "directory": "${process.env.PACKAGE_DIR}" }`);
+        }
         if (!paths.includes("dist/index.js") || !paths.includes("dist/index.d.ts")) problems.push("dist/index.js or dist/index.d.ts is missing");
         for (const path of paths) {
             if (/\.test(-support)?\./.test(path)) problems.push(`ships test file ${path}`);

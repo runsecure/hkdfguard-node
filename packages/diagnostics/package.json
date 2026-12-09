@@ -3,6 +3,11 @@
   "version": "0.9.2",
   "description": "HkdfGuard OpenTelemetry tracing, metrics and logging names and helpers shared by every HkdfGuard package.",
   "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/runsecure/hkdfguard-node.git",
+    "directory": "packages/diagnostics"
+  },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {

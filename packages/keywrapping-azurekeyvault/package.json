@@ -3,6 +3,11 @@
   "version": "0.9.2",
   "description": "HkdfGuard KeyWrapper over an RSA wrapping key and an EC P-256 signing key in Azure Key Vault (Azure SDK for JavaScript), reading key files only from where no untrusted account could have replaced them.",
   "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/runsecure/hkdfguard-node.git",
+    "directory": "packages/keywrapping-azurekeyvault"
+  },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {

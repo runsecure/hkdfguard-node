@@ -3,6 +3,11 @@
   "version": "0.9.2",
   "description": "HkdfGuard KeyWrapper over the operating system's native HkdfGuard KMS library (TPM2, Secure Enclave, Platform Crypto Provider), loaded only after verification.",
   "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/runsecure/hkdfguard-node.git",
+    "directory": "packages/keywrapping-native-v1"
+  },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {

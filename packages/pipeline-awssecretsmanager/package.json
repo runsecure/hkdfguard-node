@@ -3,6 +3,11 @@
   "version": "0.9.2",
   "description": "HkdfGuard secret pipeline writer over AWS Secrets Manager (AWS SDK for JavaScript v3): pulls a fixed list of secrets, taken out of the response before the SDK can make them strings, encrypts each at once with a PipelineDataProtector bound to its file name, and writes one file per secret for FilePerSecretCache.",
   "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/runsecure/hkdfguard-node.git",
+    "directory": "packages/pipeline-awssecretsmanager"
+  },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {

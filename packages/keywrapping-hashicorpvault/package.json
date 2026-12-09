@@ -3,6 +3,11 @@
   "version": "0.9.2",
   "description": "HkdfGuard KeyWrapper over one key in a HashiCorp Vault transit secrets engine (Node's own HTTPS client, no third-party dependency), reading key files only from where no untrusted account could have replaced them.",
   "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/runsecure/hkdfguard-node.git",
+    "directory": "packages/keywrapping-hashicorpvault"
+  },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {

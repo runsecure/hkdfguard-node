@@ -3,6 +3,11 @@
   "version": "0.9.2",
   "description": "HkdfGuard secret pipeline writer over Google Cloud Secret Manager (Google Cloud client library for Node.js): pulls a fixed list of secrets, taken out of the response before the client can make them messages, encrypts each at once with a PipelineDataProtector bound to its file name, and writes one file per secret for FilePerSecretCache.",
   "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/runsecure/hkdfguard-node.git",
+    "directory": "packages/pipeline-googlesecretmanager"
+  },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {

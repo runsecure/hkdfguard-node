@@ -3,6 +3,11 @@
   "version": "0.9.2",
   "description": "HkdfGuard secret pipeline writers' shared base: pulls a fixed list of secrets from a secret store, encrypts each at once with a PipelineDataProtector bound to its file name, keeps only ciphertext, and writes one file per secret - the folder layout FilePerSecretCache reads.",
   "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/runsecure/hkdfguard-node.git",
+    "directory": "packages/pipeline"
+  },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {

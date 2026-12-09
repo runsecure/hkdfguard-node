@@ -55,12 +55,16 @@
 #     publishing names GitHub Actions, the repository runsecure/hkdfguard-node, the workflow file
 #     release.yml and the environment "release". npm then accepts only this workflow's OIDC token
 #     for that package, and provenance is attached automatically. Needs npm 11.5.1 or later, which
-#     the publish job installs.
+#     the publish job installs. scripts/configure-trusted-publishing.sh configures every package at
+#     once with `npm trust github` (npm 11.15.0 or later, logged in, 2FA on the account).
+#   - Every published package.json's repository.url must be this repository
+#     (git+https://github.com/runsecure/hkdfguard-node.git): npm refuses a provenance statement
+#     for any other. scripts/check.sh fails a package without it.
 #   - Trusted publishing can only be configured on a package that already exists. For the very
 #     first release, store a granular npm access token (publish rights on the @runsecure scope, a
-#     short expiry) as the "release" environment's NPM_TOKEN secret; once every package exists and
-#     has its trusted publisher, delete the secret and the token. While it is unset, the token is
-#     empty and only trusted publishing can succeed.
+#     short expiry) as the "release" environment's NPM_TOKEN secret; once every package exists, run
+#     scripts/configure-trusted-publishing.sh, then delete the secret and revoke the token. While
+#     it is unset, the token is empty and only trusted publishing can succeed.
 #   - The "release" environment (Settings > Environments), restricted to tags matching v*, ideally
 #     with required reviewers: a publish to npm can be deprecated but never truly undone.
 #   - The repository variable HKDFGUARD_PUBLISH_NPM set to "true". Until then, releases go to

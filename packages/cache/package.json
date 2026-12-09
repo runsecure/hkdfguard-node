@@ -3,6 +3,11 @@
   "version": "0.9.2",
   "description": "HkdfGuard protected caches: values encrypted under a key ring and bound to their names, with pull-through sources, collections and a cache over a trusted folder of one encrypted file per secret.",
   "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/runsecure/hkdfguard-node.git",
+    "directory": "packages/cache"
+  },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {

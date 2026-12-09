@@ -3,6 +3,11 @@
   "version": "0.9.2",
   "description": "HkdfGuard protected read-only cache over Google Cloud Secret Manager (Google Cloud client library for Node.js): each secret is read on its first lookup, taken out of the response before the client can make it a message, encrypted under the key ring's current key and cached only as ciphertext.",
   "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/runsecure/hkdfguard-node.git",
+    "directory": "packages/cache-googlesecretmanager"
+  },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
