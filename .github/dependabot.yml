@@ -10,6 +10,8 @@ updates:
   - package-ecosystem: npm
     # The root: npm workspaces, so every packages/* manifest and the one lockfile.
     directory: /
+    # Updates land on develop, and reach main with the next release.
+    target-branch: develop
     schedule:
       interval: weekly
     cooldown:
@@ -35,6 +37,8 @@ updates:
 
   - package-ecosystem: github-actions
     directory: /
+    # Updates land on develop, and reach main with the next release.
+    target-branch: develop
     schedule:
       interval: weekly
     cooldown:
