@@ -1,6 +1,6 @@
 {
   "name": "@runsecure/hkdfguard-options-certificate",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "Opens one X.509 certificate and its private key from where configuration says it is - the Windows certificate store, a macOS keychain, an OpenSSL 3 provider on Linux (TPM, PKCS#11), or a password-protected PKCS#12 or PEM file - without ever exporting a key the operating system holds.",
   "license": "SEE LICENSE IN LICENSE",
   "main": "dist/index.js",
@@ -25,8 +25,8 @@
     "test": "node --test --test-timeout=120000 \"dist/**/*.test.js\""
   },
   "dependencies": {
-    "@runsecure/hkdfguard-abstractions": "0.9.1",
-    "@runsecure/hkdfguard-securefile": "0.9.1"
+    "@runsecure/hkdfguard-abstractions": "0.9.2",
+    "@runsecure/hkdfguard-securefile": "0.9.2"
   },
   "devDependencies": {
     "@runsecure/hkdfguard-test-support": "0.0.0"

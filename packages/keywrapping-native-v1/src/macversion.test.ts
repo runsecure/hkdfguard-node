@@ -77,11 +77,12 @@ describe('macOS library version', () => {
   });
 
   it('accepts the minimum and above, and refuses below it', () => {
-    assert.equal(MAC_MINIMUM_LIBRARY_VERSION, version(0, 9, 0));
-    for (const v of [version(0, 9, 0), version(0, 9, 1), version(0, 10, 0), version(1, 0, 0)]) {
+    assert.equal(MAC_MINIMUM_LIBRARY_VERSION, version(0, 9, 2));
+    for (const v of [version(0, 9, 2), version(0, 9, 3), version(0, 10, 0), version(1, 0, 0)]) {
       macRequireMinimumVersion('/lib.dylib', thinImage(ARM64, idDylib(v)));
     }
-    untrusted(() => macRequireMinimumVersion('/lib.dylib', thinImage(ARM64, idDylib(version(0, 8, 0)))), '0.8.0', '0.9.0', '/lib.dylib');
+    untrusted(() => macRequireMinimumVersion('/lib.dylib', thinImage(ARM64, idDylib(version(0, 9, 1)))), '0.9.1', '0.9.2', '/lib.dylib');
+    untrusted(() => macRequireMinimumVersion('/lib.dylib', thinImage(ARM64, idDylib(version(0, 8, 0)))), '0.8.0', '0.9.2', '/lib.dylib');
   });
 
   it('refuses what is not a well-formed arm64 dylib', () => {

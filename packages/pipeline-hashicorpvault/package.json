@@ -1,6 +1,6 @@
 {
   "name": "@runsecure/hkdfguard-pipeline-hashicorpvault",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "HkdfGuard secret pipeline writer over HashiCorp Vault's KV secrets engine (Node's own HTTPS client): pulls a fixed list of secrets, parsed straight from the response stream, encrypts each at once with a PipelineDataProtector bound to its file name, and writes one file per secret for FilePerSecretCache.",
   "license": "SEE LICENSE IN LICENSE",
   "main": "dist/index.js",
@@ -20,13 +20,13 @@
     "test": "node --test --test-timeout=120000 \"dist/**/*.test.js\""
   },
   "dependencies": {
-    "@runsecure/hkdfguard-abstractions": "0.9.1",
-    "@runsecure/hkdfguard-integration-hashicorpvault": "0.9.1",
-    "@runsecure/hkdfguard-pipeline": "0.9.1"
+    "@runsecure/hkdfguard-abstractions": "0.9.2",
+    "@runsecure/hkdfguard-integration-hashicorpvault": "0.9.2",
+    "@runsecure/hkdfguard-pipeline": "0.9.2"
   },
   "devDependencies": {
-    "@runsecure/hkdfguard-cryptoprovider-aesgcm256": "0.9.1",
-    "@runsecure/hkdfguard-dek": "0.9.1",
+    "@runsecure/hkdfguard-cryptoprovider-aesgcm256": "0.9.2",
+    "@runsecure/hkdfguard-dek": "0.9.2",
     "@runsecure/hkdfguard-test-support": "0.0.0"
   },
   "engines": {

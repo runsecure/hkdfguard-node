@@ -131,10 +131,10 @@ export function winRevocationDecision(path: string, status: number): void {
 }
 
 /**
- * The oldest Windows native library release this package loads ([major, minor, patch]): 0.9.0, the
- * first to carry a version resource. Raise it when a release fixes a security issue.
+ * The oldest Windows native library release this package loads ([major, minor, patch]): 0.9.2. (0.9.0
+ * was the first to carry a version resource.) Raise it when a release fixes a security issue.
  */
-export const WIN_MINIMUM_LIBRARY_VERSION: readonly [number, number, number] = [0, 9, 0];
+export const WIN_MINIMUM_LIBRARY_VERSION: readonly [number, number, number] = [0, 9, 2];
 
 /**
  * Refuses a library whose file version - [major, minor, patch] from its signed version resource, or

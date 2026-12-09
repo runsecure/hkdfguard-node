@@ -59,10 +59,10 @@ export const PROBE_EXPORT = 'hkdfguard_wrap_dek';
 
 /**
  * The oldest native library release this package loads, in Mach-O's packed form
- * (major << 16 | minor << 8 | patch): 0.9.0. A release that fixes a security problem in the library
+ * (major << 16 | minor << 8 | patch): 0.9.2. A release that fixes a security problem in the library
  * raises it, so an older, genuinely signed copy can't be put back in its place.
  */
-export const MAC_MINIMUM_LIBRARY_VERSION = macPackVersion(0, 9, 0);
+export const MAC_MINIMUM_LIBRARY_VERSION = macPackVersion(0, 9, 2);
 /** How much of the file is read to find its version. */
 export const MAC_VERSION_READ_LIMIT = 64 * 1024;
 

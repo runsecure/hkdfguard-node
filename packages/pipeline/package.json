@@ -1,6 +1,6 @@
 {
   "name": "@runsecure/hkdfguard-pipeline",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "HkdfGuard secret pipeline writers' shared base: pulls a fixed list of secrets from a secret store, encrypts each at once with a PipelineDataProtector bound to its file name, keeps only ciphertext, and writes one file per secret - the folder layout FilePerSecretCache reads.",
   "license": "SEE LICENSE IN LICENSE",
   "main": "dist/index.js",
@@ -20,13 +20,13 @@
     "test": "node --test --test-timeout=120000 \"dist/**/*.test.js\""
   },
   "dependencies": {
-    "@runsecure/hkdfguard-abstractions": "0.9.1",
-    "@runsecure/hkdfguard-cache": "0.9.1"
+    "@runsecure/hkdfguard-abstractions": "0.9.2",
+    "@runsecure/hkdfguard-cache": "0.9.2"
   },
   "devDependencies": {
-    "@runsecure/hkdfguard-cryptoprovider-aesgcm256": "0.9.1",
-    "@runsecure/hkdfguard-dek": "0.9.1",
-    "@runsecure/hkdfguard-securefile": "0.9.1",
+    "@runsecure/hkdfguard-cryptoprovider-aesgcm256": "0.9.2",
+    "@runsecure/hkdfguard-dek": "0.9.2",
+    "@runsecure/hkdfguard-securefile": "0.9.2",
     "@runsecure/hkdfguard-test-support": "0.0.0"
   },
   "engines": {

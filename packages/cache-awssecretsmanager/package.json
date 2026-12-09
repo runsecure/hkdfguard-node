@@ -1,6 +1,6 @@
 {
   "name": "@runsecure/hkdfguard-cache-awssecretsmanager",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "HkdfGuard protected read-only cache over AWS Secrets Manager (AWS SDK for JavaScript v3): each secret is read on its first lookup, taken out of the response before the SDK can make it a string, encrypted under the key ring's current key and cached only as ciphertext.",
   "license": "SEE LICENSE IN LICENSE",
   "main": "dist/index.js",
@@ -21,13 +21,13 @@
   },
   "dependencies": {
     "@aws-sdk/client-secrets-manager": "^3.1162.0",
-    "@runsecure/hkdfguard-abstractions": "0.9.1",
-    "@runsecure/hkdfguard-cache": "0.9.1",
-    "@runsecure/hkdfguard-diagnostics": "0.9.1"
+    "@runsecure/hkdfguard-abstractions": "0.9.2",
+    "@runsecure/hkdfguard-cache": "0.9.2",
+    "@runsecure/hkdfguard-diagnostics": "0.9.2"
   },
   "devDependencies": {
     "@opentelemetry/api": "1.10.0",
-    "@runsecure/hkdfguard-dek": "0.9.1",
+    "@runsecure/hkdfguard-dek": "0.9.2",
     "@runsecure/hkdfguard-test-support": "0.0.0"
   },
   "engines": {
