@@ -15,7 +15,7 @@ import {
   checkMfaCredentials, copyHeaders, isValidNamespace, mergeHeaders, VaultClientOptions, VaultRequest, type HeaderMap, type VaultRequestCallback,
   type VaultRequestOptions, type VaultResponseCallback,
 } from './client-options.js';
-import { apiBase, isLoopback, MAX_TIMEOUT_MS, NAMESPACE_HEADER, REQUEST_HEADER } from './connection.js';
+import { apiBase, connectTo, isLoopback, MAX_TIMEOUT_MS, NAMESPACE_HEADER, REQUEST_HEADER } from './connection.js';
 import { formatGoDuration } from './duration.js';
 import { VaultRequestError } from './errors.js';
 import { VaultApis } from './generated/apis.js';
@@ -662,9 +662,16 @@ export class VaultClient extends VaultApis {
   // Where a redirect response says to go, if following it is allowed; undefined if it isn't one.
   #redirectTarget(sent: Sent, redirects: number): Target | undefined {
     const status = sent.response.statusCode ?? 0;
-    if (status !== 301 && status !== 302 && status !== 307) return undefined;
-
     const request = sent.request;
+    if (status !== 301 && status !== 302 && status !== 307) {
+      // Any other 3xx - a proxy's 303 or 308, say - is neither followed nor Vault's answer: read as one,
+      // a write it never made would look like a 204.
+      if (status >= 300 && status <= 399) {
+        throw new VaultRedirectError(status, 'only a 301, 302 or 307 redirect can be followed', undefined, request.method, request.url);
+      }
+      return undefined;
+    }
+
     const header = sent.response.headers.location;
     let location: URL | undefined;
     if (header) {
@@ -738,8 +745,11 @@ export class VaultClient extends VaultApis {
     if (protectedToken !== undefined) putProtectedToken(headers, this.#shared.tokenProtector, protectedToken, WHOSE);
 
     const shared = this.#shared;
+    // localhost over http is 127.0.0.1, never the resolver's choice (see connectTo).
+    const to = connectTo(target.https, target.hostname, target.port);
+    if (to.host !== undefined) headers.Host = to.host;
     const sent = (target.https ? httpsRequest : httpRequest)({
-      hostname: target.hostname, port: target.port, path: target.path, method: request.method, headers,
+      hostname: to.hostname, port: target.port, path: target.path, method: request.method, headers,
       agent: target.https ? shared.httpsAgent : shared.httpAgent,
     });
     let response: IncomingMessage | undefined;
@@ -803,10 +813,29 @@ function createRequest(method: string, target: Target, body: Uint8Array | undefi
   return new VaultRequest(method, urlOf(target), headers);
 }
 
-// A response not to be read: its connection freed for the next request.
+// How much of a response that won't be read is drained to free its connection for the next request,
+// and for how long, before the connection is dropped instead - as go-retryablehttp drains 4 KiB.
+const MAX_DISCARDED_BYTES = 4096;
+const DISCARD_TIMEOUT_MS = 1000;
+
+// A response not to be read: a short one drained, its connection freed for the next request; a long
+// or slow one dropped with its connection. The request's deadline no longer covers it, so whoever
+// answers can't keep the socket streaming past it.
 function discard(sent: Sent): void {
   sent.release();
-  sent.response.resume();
+  const response = sent.response;
+  if (response.complete || response.destroyed) {
+    response.resume();
+    return;
+  }
+  let drained = 0;
+  const timer = setTimeout(() => response.destroy(), DISCARD_TIMEOUT_MS);
+  timer.unref();
+  response.once('close', () => clearTimeout(timer));
+  response.on('data', (chunk: Uint8Array) => {
+    drained += chunk.length;
+    if (drained > MAX_DISCARDED_BYTES) response.destroy();
+  });
 }
 
 function checkTtl(ttlMs: unknown): void {

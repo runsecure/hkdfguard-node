@@ -152,7 +152,10 @@ const wrapper = new HashiCorpVaultTransitKeyWrapper('https://vault.example.com:8
 ```
 
 - **The address must be https**, except on a loopback address (a local Vault Agent or dev server):
-  every request carries a token, and wrap and unwrap carry plaintext DEKs. A path is kept as a
+  every request carries a token, and wrap and unwrap carry plaintext DEKs. `http://localhost` connects to
+  127.0.0.1, never to whichever address a resolver gives the name; a Vault listening only on IPv6
+  loopback is `http://[::1]:8200`. Loopback http trusts the machine: with nothing listening on the
+  port (the agent stopped, say), any local account can listen there and be sent the token. A path is kept as a
   prefix, for Vault behind a reverse proxy. Node never follows a redirect, which would carry the
   token elsewhere; a redirect is reported as an error.
 - **The context** is bound into every wrapped DEK as Vault's `associated_data` and must be given

@@ -106,6 +106,25 @@ describe('VaultClient redirects', () => {
     assert.equal(h.vault.requests[1]!.target, '/v1/b');
   });
 
+  it('sends an http redirect to localhost to 127.0.0.1, still naming localhost', async () => {
+    h.vault.answer(301, '', { Location: `http://localhost:${h.vault.port}/v1/b` });
+    await h.client({ followRedirects: true }).read('a');
+    assert.equal(h.vault.requests[1]!.header('Host'), `localhost:${h.vault.port}`);
+  });
+
+  for (const status of [300, 303, 304, 308]) {
+    it(`refuses a ${status}, which is neither followed nor Vault's answer`, async () => {
+      h.vault.answer(status, '', { Location: '/v1/elsewhere' });
+      await assert.rejects(h.client({ followRedirects: true }).write('a', { x: 1 }), (error: VaultRedirectError) => {
+        assert.ok(error instanceof VaultRedirectError);
+        assert.equal(error.statusCode, status);
+        assert.equal(error.reason, 'only a 301, 302 or 307 redirect can be followed');
+        return true;
+      });
+      assert.equal(h.vault.requests.length, 1);
+    });
+  }
+
   it('refuses a redirect over http off loopback', async () => {
     h.vault.answer(307, '', { Location: 'http://vault.example.com/v1/b' });
     await assert.rejects(h.client({ followRedirects: true }).read('a'), { reason: 'the redirect would send the token over unencrypted http' });

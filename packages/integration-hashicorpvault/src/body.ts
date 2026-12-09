@@ -107,6 +107,25 @@ export function readVaultErrors(body: Uint8Array): string[] | undefined {
   return listed;
 }
 
+/** How much of the errors a refusal lists its message quotes, in UTF-16 code units. */
+export const MAX_QUOTED_ERRORS_LENGTH = 512;
+
+/**
+ * `errors` joined by `separator` as a message quotes them: whoever answered as Vault wrote them, and
+ * the message reaches logs, so each control character (a line break that would start a forged log
+ * line, a terminal escape) becomes a space, and at most {@link MAX_QUOTED_ERRORS_LENGTH} is quoted,
+ * saying how long the whole was when it is cut.
+ */
+export function quotedErrors(errors: readonly string[], separator: string): string {
+  // C0, DEL and C1 controls, and the line and paragraph separators.
+  const text = errors.join(separator).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ');
+  if (text.length <= MAX_QUOTED_ERRORS_LENGTH) return text;
+  // Not cut between the halves of a surrogate pair.
+  const high = text.charCodeAt(MAX_QUOTED_ERRORS_LENGTH - 1);
+  const end = high >= 0xd800 && high <= 0xdbff ? MAX_QUOTED_ERRORS_LENGTH - 1 : MAX_QUOTED_ERRORS_LENGTH;
+  return `${text.slice(0, end)}... (${text.length} characters)`;
+}
+
 /**
  * Vault's answer as the transit key wrapper and the KV secret cache describe it: its status, the
  * status's name as .NET's HttpStatusCode spells it, and the errors it listed - "400 BadRequest:
@@ -114,7 +133,7 @@ export function readVaultErrors(body: Uint8Array): string[] | undefined {
  */
 export function describeAnswer(status: number, errors: readonly string[] | undefined): string {
   const name = STATUS_CODES[status]?.replace(/[^A-Za-z0-9]/g, '');
-  const detail = errors !== undefined && errors.length > 0 ? `: ${errors.join('; ')}` : '';
+  const detail = errors !== undefined && errors.length > 0 ? `: ${quotedErrors(errors, '; ')}` : '';
   return `${status}${name ? ` ${name}` : ''}${detail}`;
 }
 

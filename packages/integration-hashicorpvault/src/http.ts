@@ -8,7 +8,7 @@ import {
 import { Agent as HttpsAgent, request as httpsRequest, type AgentOptions } from 'node:https';
 import { HkdfGuardError, wipe, type DataProtector } from '@runsecure/hkdfguard-abstractions';
 import { delay, untilAborted } from '@runsecure/hkdfguard-abstractions/internal';
-import { checkTlsOptions, NAMESPACE_HEADER, REQUEST_HEADER, retryDelay, TOKEN_HEADER, type VaultApiBase } from './connection.js';
+import { checkTlsOptions, connectTo, NAMESPACE_HEADER, REQUEST_HEADER, retryDelay, TOKEN_HEADER, type VaultApiBase } from './connection.js';
 import { VaultRequestError } from './errors.js';
 import { createSecureContextOptions, type VaultTlsOptions } from './tls.js';
 import { isValidToken, MAX_TOKEN_LENGTH, type VaultTokenProvider, type VaultTokenSource } from './token.js';
@@ -269,7 +269,9 @@ export function createVaultAgent(tls: VaultTlsOptions, options: AgentOptions = {
 export function httpsAgentFor(agent: HttpAgent | undefined, tls: VaultTlsOptions | undefined): { agent: HttpAgent; own: boolean } {
   checkTlsOptions(agent, tls);
   if (agent !== undefined) return { agent, own: false };
-  return { agent: tls !== undefined ? createVaultAgent(tls) : new HttpsAgent({ keepAlive: true }), own: true };
+  // rejectUnauthorized is said, not left to Node's default, which NODE_TLS_REJECT_UNAUTHORIZED=0 turns off
+  // for the whole process: Vault's certificate goes unverified only through VaultTlsOptions.insecureSkipVerify.
+  return { agent: tls !== undefined ? createVaultAgent(tls) : new HttpsAgent({ keepAlive: true, rejectUnauthorized: true }), own: true };
 }
 
 /**
@@ -303,7 +305,11 @@ export class VaultConnector {
 
   /** A request to `path` on Vault, through the connector's agent; sent once the caller ends it. */
   request(method: string, path: string, headers: OutgoingHttpHeaders): ClientRequest {
-    return (this.https ? httpsRequest : httpRequest)({ hostname: this.hostname, port: this.port, path, method, agent: this.agent, headers });
+    const to = connectTo(this.https, this.hostname, this.port);
+    return (this.https ? httpsRequest : httpRequest)({
+      hostname: to.hostname, port: this.port, path, method, agent: this.agent,
+      headers: to.host === undefined ? headers : { ...headers, Host: to.host },
+    });
   }
 
   /** Closes the connections, destroying the connector's own agent (one given is the caller's). Safe to call more than once. */

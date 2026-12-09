@@ -58,7 +58,8 @@ export interface VaultApiBase {
  * @throws InvalidArgumentError ERR_HKDFGUARD_INVALID_VAULT_ADDRESS
  */
 export function apiBase(address: string, carries: string, options?: { allowUnencryptedHttp?: boolean }): VaultApiBase {
-  const invalid = (problem: string) => new InvalidArgumentError(`Vault's address '${address}' ${problem}`, 'ERR_HKDFGUARD_INVALID_VAULT_ADDRESS');
+  // The address without any credentials, query or fragment it holds: the message reaches logs.
+  const invalid = (problem: string) => new InvalidArgumentError(`Vault's address '${withoutSecrets(address)}' ${problem}`, 'ERR_HKDFGUARD_INVALID_VAULT_ADDRESS');
   if (/^unix:/i.test(address)) {
     throw invalid("is a unix socket, which can't be connected to here: reach Vault (or its agent) over https, or http on loopback.");
   }
@@ -93,6 +94,18 @@ export function apiBase(address: string, carries: string, options?: { allowUnenc
     prefix,
     base: `${prefix}/v1/`,
   };
+}
+
+// `address` as a message may quote it: without a query or fragment, and without whatever precedes
+// the last '@' after its scheme - user info, however malformed. A password or a token put in an
+// address by mistake is refused, but never repeated.
+function withoutSecrets(address: string): string {
+  let shown = address.split(/[?#]/, 1)[0]!;
+  const authority = shown.indexOf('//') + 2;
+  const at = shown.lastIndexOf('@');
+  if (authority >= 2 && at >= authority) shown = shown.slice(0, authority) + shown.slice(at + 1);
+  else if (at >= 0) shown = shown.slice(at + 1);
+  return shown;
 }
 
 /** '/'-separated segments, none empty, "." or "..": a path that stays where it's put. */
@@ -244,8 +257,28 @@ export function checkConnectionSettings(settings: VaultConnectionSettings): void
 
 /**
  * Whether `hostname` - as the URL parser normalized it, IPv6 with or without its brackets - is
- * localhost or an IP literal on the loopback network. No name is ever resolved.
+ * localhost or an IP literal on the loopback network. No name is resolved here, nor when the request
+ * is sent: see {@link connectTo}.
  */
 export function isLoopback(hostname: string): boolean {
   return hostname === 'localhost' || (isIPv4(hostname) && hostname.startsWith('127.')) || hostname === '[::1]' || hostname === '::1';
+}
+
+/** Where a request connects, and the Host header it must then carry (undefined for Node's own). */
+export interface VaultConnectTarget {
+  readonly hostname: string;
+  readonly host: string | undefined;
+}
+
+/**
+ * Where a request to `hostname` and `port` connects. Over http the name localhost is never given to
+ * the resolver: it connects to 127.0.0.1, still naming localhost in its Host header. A resolver
+ * answers localhost with ::1 as well as 127.0.0.1, and Node tries each; with Vault (or its agent)
+ * listening on only one, any local account could listen on the other, on the same port, and be sent
+ * the token - http has nothing to tell it from Vault. Over https the certificate does, so the name is
+ * resolved as any other. A Vault listening only on ::1 is reached as http://[::1]:port.
+ */
+export function connectTo(https: boolean, hostname: string, port: number | undefined): VaultConnectTarget {
+  if (https || hostname.toLowerCase() !== 'localhost') return { hostname, host: undefined };
+  return { hostname: '127.0.0.1', host: port === undefined ? 'localhost' : `localhost:${port}` };
 }

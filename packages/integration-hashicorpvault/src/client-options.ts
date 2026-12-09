@@ -117,7 +117,8 @@ export interface VaultClientOptions {
   readonly enforceReadYourWritesConsistency?: boolean;
   /**
    * Follows one redirect (301, 302 or 307) per request, never from https to http. Off: a redirect
-   * fails with {@link VaultRedirectError}, since it would carry the token wherever it points.
+   * fails with {@link VaultRedirectError}, since it would carry the token wherever it points. Any
+   * other 3xx fails with it either way.
    */
   readonly followRedirects?: boolean;
   /** The token every request is made with unless the request sets its own; undefined for none until {@link VaultClient.setToken}. */
