@@ -795,7 +795,7 @@ NAPI_MODULE_INIT() {
     { "extendedAcl", NULL, extended_acl, NULL, NULL, NULL, napi_enumerable, NULL },
     { "filesystem", NULL, filesystem, NULL, NULL, NULL, napi_enumerable, NULL },
   };
-  if (napi_define_properties(env, exports, 1, properties) != napi_ok) return NULL;
+  if (napi_define_properties(env, exports, sizeof properties / sizeof properties[0], properties) != napi_ok) return NULL;
 #else
   (void)env;
 #endif
