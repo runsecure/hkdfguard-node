@@ -24,7 +24,8 @@ export const FILE_TOO_LARGE = 'ERR_HKDFGUARD_FILE_TOO_LARGE';
  * - ERR_HKDFGUARD_INVALID_KEY_FILE (readTrustedKeyFile): it is empty, larger than
  *   MAX_WRAPPED_KEY_BYTES, or holds what looks like an unwrapped key.
  * - ERR_HKDFGUARD_FILE_TOO_LARGE (readTrustedFile): it is longer than the limit the caller gave.
- * - 'EBUSY': another process has it open for writing (Windows).
+ * - 'EBUSY' (Windows): another process has it open for writing or without sharing it for reading,
+ *   or holds an opportunistic lock on it that kept the open from returning.
  * - anything else: what the system reported ('EIO' when it reported nothing more specific).
  */
 export class KeyFileError extends HkdfGuardError {

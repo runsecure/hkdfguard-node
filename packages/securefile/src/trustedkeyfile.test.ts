@@ -354,7 +354,7 @@ describe('readTrustedKeyFile on Windows, real files', { skip: !isWindows && 'Win
     writeFileSync(path, wrapped());
     const writer = openSync(path, 'a');
     try {
-      await assert.rejects(readTrustedKeyFile(path, trustCurrentUser()), keyFileError('EBUSY', 'open for writing by another process'));
+      await assert.rejects(readTrustedKeyFile(path, trustCurrentUser()), keyFileError('EBUSY', 'held open by another process'));
     } finally {
       closeSync(writer);
     }

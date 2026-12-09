@@ -188,6 +188,12 @@ describe('readTrustedFile, real files', { skip: !isWindows && !isUnix && 'Window
     assert.throws(() => readTrustedFileSync(path, trustCurrentUser(), LIMIT), fileError(FILE_TOO_LARGE));
     if (!isRoot) assert.throws(() => readTrustedFileSync(path, KeyFileTrust.administratorsOnly, LIMIT * 2), fileError('EACCES', 'not trusted'));
     assert.throws(() => readTrustedFileSync(join(directory, 'missing.enc'), trustCurrentUser(), LIMIT), fileError('ENOENT'));
+    // "Not found" is an answer only from a trusted place: whoever can write the folder could have removed the file.
+    if (!isRoot) {
+      for (const missing of [join(directory, 'missing.enc'), join(directory, 'missing', 'secret.enc')]) {
+        assert.throws(() => readTrustedFileSync(missing, KeyFileTrust.administratorsOnly, LIMIT), fileError('EACCES', 'not trusted'), missing);
+      }
+    }
     assert.throws(() => readTrustedFileSync('', trustCurrentUser(), LIMIT), InvalidArgumentError);
     assert.throws(() => readTrustedFileSync(path, trustCurrentUser(), 0), InvalidArgumentError);
   });

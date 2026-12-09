@@ -149,7 +149,9 @@ export function providerKeyProblem(keyUri: string): string | undefined {
   }
   const path = keyUri.startsWith('file:') ? keyUri.slice('file:'.length) : keyUri;
   if (!isHostAbsolute(path)) {
-    return `Linux.KeyUri must be a "pkcs11:" URI or the absolute path of a key file the provider decodes (a TSS2 PRIVATE KEY PEM, for tpm2), not '${keyUri}'.`;
+    // Not quoted: a pkcs11: URI spelt in another case, or after a space, comes here, and may carry a pin-value.
+    return 'Linux.KeyUri must be a "pkcs11:" URI (in lower case, with nothing before it) or the absolute path of a key file the provider '
+      + 'decodes (a TSS2 PRIVATE KEY PEM, for tpm2).';
   }
   return undefined;
 }

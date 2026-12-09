@@ -341,15 +341,71 @@ static open_file* file_arg(napi_env env, napi_value value) {
   return file;
 }
 
+/* How long openFile waits for CreateFileW before cancelling it, in milliseconds. An open returns at
+ * once unless another process holds an opportunistic lock on the file - which any account that may
+ * read it can take - and doesn't acknowledge the break: the open then waits for as long as that
+ * process likes, on the thread that runs JavaScript. */
+#define OPEN_TIMEOUT_MS 5000
+
+typedef struct {
+  HANDLE thread; /* the thread calling CreateFileW, with THREAD_TERMINATE: what CancelSynchronousIo needs */
+  HANDLE opened; /* signalled once CreateFileW has returned */
+} open_watch;
+
+/* Cancels the watched thread's CreateFileW if it hasn't returned within OPEN_TIMEOUT_MS, and again
+ * each interval until it has. A cancel finds nothing to cancel once the open has returned: the
+ * watched thread does no other I/O before this one exits (see open_for_reading). */
+static DWORD WINAPI cancel_slow_open(LPVOID parameter) {
+  const open_watch* watch = parameter;
+  while (WaitForSingleObject(watch->opened, OPEN_TIMEOUT_MS) == WAIT_TIMEOUT) CancelSynchronousIo(watch->thread);
+  return 0;
+}
+
+/* CreateFileW for reading, with read sharing only, given OPEN_TIMEOUT_MS: the handle, or
+ * INVALID_HANDLE_VALUE with the Windows error in *error - ERROR_OPERATION_ABORTED for an open that
+ * was cancelled. An open that can't be watched isn't made. */
+static HANDLE open_for_reading(const wchar_t* path, DWORD* error) {
+  open_watch watch;
+  HANDLE watchdog = NULL;
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  watch.thread = NULL;
+  watch.opened = NULL;
+  *error = ERROR_SUCCESS;
+  if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &watch.thread, THREAD_TERMINATE, FALSE, 0)) {
+    *error = GetLastError();
+    watch.thread = NULL;
+  }
+  if (*error == ERROR_SUCCESS) {
+    watch.opened = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (watch.opened == NULL) *error = GetLastError();
+  }
+  if (*error == ERROR_SUCCESS) {
+    watchdog = CreateThread(NULL, 0, cancel_slow_open, &watch, 0, NULL);
+    if (watchdog == NULL) *error = GetLastError();
+  }
+  if (*error == ERROR_SUCCESS) {
+    handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    *error = GetLastError();
+    /* The watchdog exits before this thread does anything else, so a late cancel can't reach a later call. */
+    SetEvent(watch.opened);
+    WaitForSingleObject(watchdog, INFINITE);
+  }
+  if (watchdog != NULL) CloseHandle(watchdog);
+  if (watch.opened != NULL) CloseHandle(watch.opened);
+  if (watch.thread != NULL) CloseHandle(watch.thread);
+  return handle;
+}
+
 /* openFile(path): the file opened for reading with read sharing only - refused if another process
- * has it open for writing, and no one can open it for writing while it is held - as an opaque
- * handle, or the Windows error number. Closed by closeFile, or when the handle is collected. */
+ * has it open for writing or without sharing it for reading, and no one can open it for writing
+ * while it is held - as an opaque handle, or the Windows error number (ERROR_OPERATION_ABORTED if
+ * the open didn't return within OPEN_TIMEOUT_MS). Closed by closeFile, or when the handle is collected. */
 static napi_value open_file_call(napi_env env, napi_callback_info info) {
   wchar_t* path = single_wide_arg(env, info);
   if (path == NULL) return NULL;
-  HANDLE handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-  DWORD error = GetLastError();
+  DWORD error = ERROR_SUCCESS;
+  HANDLE handle = open_for_reading(path, &error);
   free(path);
   if (handle == INVALID_HANDLE_VALUE) return js_uint(env, error);
 

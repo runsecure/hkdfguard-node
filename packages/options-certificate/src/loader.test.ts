@@ -242,6 +242,9 @@ describe('CertificateOptionsLoader from a file', { skip }, () => {
     const passwords = new FakePasswords();
     const loaded = await loader({ passwords }).load(pfxOptions(fixture('openssl-aes.pfx'), 'tls-password', { requirePrivateKey: false }));
     assert.equal(passwords.buffers.length, 1);
+    // The file holds the certificate's key, which is never read: a certificate to trust, as a PEM one is.
+    assert.equal(loaded.hasPrivateKey, false);
+    assert.equal(loaded.keyLocation, undefined);
     await loaded.close();
   });
 

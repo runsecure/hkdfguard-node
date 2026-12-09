@@ -62,6 +62,24 @@ describe('Linux OpenSSL provider keys', () => {
     await assert.rejects(loader({ platform: 'linux' }).load({ linux: { keyUri: keyPath, certificateFile: certificatePath } }),
       (error: Error) => error instanceof InvalidCertificateFileError && /a key OpenSSL would read into the process/.test(error.message));
   });
+
+  it('refuses a key hidden inside a block of another label, which OpenSSL would still read', { skip }, async () => {
+    const certificatePath = join(directory!,'hidden.crt');
+    writeFileSync(certificatePath, pem(certificate(ecKey())));
+    const keyPath = join(directory!,'hidden-key.pem');
+    // "x-----BEGIN X-----" isn't at the start of a line, so OpenSSL passes over it and reads the key
+    // block after it; read as one block labelled X, the key would go unseen.
+    writeFileSync(keyPath, `x-----BEGIN X-----\n${ecKey().privateKey.export({ format: 'pem', type: 'pkcs8' }) as string}x-----END X-----\n`);
+    await assert.rejects(loader({ platform: 'linux' }).load({ linux: { keyUri: keyPath, certificateFile: certificatePath } }),
+      (error: Error) => error instanceof InvalidCertificateFileError && /holds another BEGIN line/.test(error.message));
+  });
+
+  it('reads a block only as far as its END line, and none inside another', () => {
+    const fail = (problem: string) => new Error(problem);
+    const blocks = pemBlocks(Buffer.from('-----BEGIN A-----\nAAAA\n-----END A-----\n-----BEGIN B-----\nProc-Type: 4,ENCRYPTED\n\nBBBB\n-----END B-----\n'), fail);
+    assert.deepEqual(blocks.map((b) => [b.label, [...b.headers], b.body.toString().trim()]), [['A', [], 'AAAA'], ['B', ['Proc-Type'], 'BBBB']]);
+    assert.throws(() => pemBlocks(Buffer.from('-----BEGIN A-----\n-----BEGIN B-----\nBBBB\n-----END B-----\n-----END A-----\n'), fail), /holds another BEGIN line/);
+  });
 });
 
 const provider = process.env.HKDFGUARD_TEST_OPENSSL_PROVIDER;

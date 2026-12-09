@@ -78,6 +78,8 @@ once; the loader validates first and rejects with `InvalidCertificateOptionsErro
 
 Without its private key (`requirePrivateKey` false), any source's certificate gives a
 `createSecureContext()` that trusts it - and its chain - alone (`ca`), in place of the system's roots.
+A PKCS#12 file's keys are then never decrypted, whatever it holds (its password is still needed, for
+its integrity check and its certificates).
 
 `LoadedCertificate` has `certificate` (a `node:crypto` `X509Certificate`), `chain` (the other
 certificates a PKCS#12 or PEM file held, in file order), `subject`, `notBefore`, `notAfter`,
@@ -95,7 +97,10 @@ certificates a PKCS#12 or PEM file held, in file order), `subject`, `notBefore`,
   recover a plaintext (Bleichenbacher's attack). A file key does it as Node does, with implicit rejection.
 - `configureServer(server, options?)` - makes a `tls.Server` (an `https` or `http2` secure server too)
   present the certificate and chain, through `server.setSecureContext`. Node's servers ignore a
-  `secureContext` option, so this is how a server gets it.
+  `secureContext` option, so this is how a server gets it. The server's own `ca`, `crl`, `ciphers`,
+  `sigalgs`, `ecdhCurve`, `dhparam`, `minVersion`, `maxVersion`, `secureProtocol`, `honorCipherOrder`
+  and `secureOptions` stay as they are unless `options` names them, so a call after a renewal changes
+  the certificate alone.
 - `createSecureContext(options?)` - a `SecureContext` for `tls.connect` (a client certificate), a
   `TLSSocket`, or what an `SNICallback` gives.
 - `close()` - waits for operations in flight, releases store handles and wipes what it holds; every

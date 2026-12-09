@@ -42,7 +42,8 @@ taken, so a renewal under the same subject needs no configuration change.
 Give a server the certificate with `configureServer`: Node's `tls.createServer`, `https.createServer`
 and `http2.createSecureServer` ignore a `secureContext` option. `createSecureContext()` is for
 `tls.connect` (a client certificate) and an `SNICallback`. Call `configureServer` again after loading
-a renewed certificate; connections already open keep theirs.
+a renewed certificate; connections already open keep theirs, and the server keeps the trust and
+protocol settings it has (`ca`, `minVersion`, `ciphers` and the like) unless the call names others.
 
 > **Security:** Matching by subject trusts whoever can add a certificate to the store to choose it.
 > Keep the certificate in a store only administrators can write, such as LocalMachine's My, or the

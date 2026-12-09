@@ -678,7 +678,12 @@ static napi_value windows_open_key(napi_env env, napi_callback_info info) {
   DWORD spec = 0;
   BOOL caller_free = FALSE;
   napi_value result;
-  if (!CryptAcquireCertificatePrivateKey(certificate->context, CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG | CRYPT_ACQUIRE_SILENT_FLAG, NULL,
+  /* COMPARE_KEY: the key the certificate's key-provider property names must be the certificate's own
+   * (its public key is compared with the certificate's), or the acquire fails with NTE_BAD_PUBLIC_KEY.
+   * A certificate whose property points at another key is then refused here, not signed for with a
+   * key - and a padding chosen from the certificate's key type - that isn't its own. */
+  if (!CryptAcquireCertificatePrivateKey(certificate->context,
+                                         CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG | CRYPT_ACQUIRE_SILENT_FLAG | CRYPT_ACQUIRE_COMPARE_KEY_FLAG, NULL,
                                          &handle, &spec, &caller_free)) {
     DWORD error = GetLastError();
     CHECK(napi_create_object(env, &result));

@@ -91,6 +91,12 @@ describe('CertificateOptionsValidator', () => {
     assert.ok(handle.some((f) => f.includes('persistent TPM handle') && f.includes('TSS2 PRIVATE KEY')), handle.join('\n'));
     assert.ok(validator.validate({ linux: { keyUri: 'keys/tls.pem', certificateFile: abs('a') } }).some((f) => f.startsWith('Linux.KeyUri must be')));
     assert.deepEqual(validator.validate({ linux: { keyUri: `file:${abs('tls-key.pem')}`, certificateFile: abs('a') } }), []);
+    // A pkcs11: URI in another case, or after a space, isn't taken as one - and its PIN isn't repeated.
+    for (const keyUri of ['PKCS11:token=t;object=k?pin-value=1234', ' pkcs11:token=t;object=k?pin-value=1234']) {
+      const failures = validator.validate({ linux: { keyUri, certificateFile: abs('a') } });
+      assert.ok(failures.some((f) => f.startsWith('Linux.KeyUri must be')), keyUri);
+      assert.ok(!failures.join('\n').includes('1234'), keyUri);
+    }
   });
 
   it("needs absolute paths, by the host's rules", () => {

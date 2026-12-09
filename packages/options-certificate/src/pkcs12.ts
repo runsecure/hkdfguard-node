@@ -31,17 +31,18 @@ export class Pkcs12Contents {
  * password at all. OpenSSL, keytool and Windows always write one unless told not to (-nomac). A
  * plaintext key is refused for the same reason as in a PEM key file: the password was named to
  * protect it, and it doesn't. Without a password - a file read under AllowUnprotectedPrivateKey -
- * neither is required: nothing is claimed to protect it.
+ * neither is required: nothing is claimed to protect it. With `readKeys` false its keys are passed
+ * over, never decrypted: the certificates alone.
  * @throws WrongPasswordError the file's MAC doesn't verify, or its contents don't decrypt
  * @throws InvalidCertificateFileError it isn't a PKCS#12 file; or, with a password, it has no MAC or
  *   holds a key that isn't encrypted
  * @throws UnsupportedCertificateError legacy RC2/RC4, PBMAC1, or public-key (enveloped or signed) contents
  */
-export function decodePkcs12(data: Buffer, password: Uint8Array | undefined): Pkcs12Contents {
+export function decodePkcs12(data: Buffer, password: Uint8Array | undefined, readKeys = true): Pkcs12Contents {
   const hasPassword = password !== undefined && password.length > 0;
   let read: pkcs12.Pkcs12Contents;
   try {
-    read = pkcs12.readPkcs12(data, password, { requireIntegrity: hasPassword });
+    read = pkcs12.readPkcs12(data, password, { requireIntegrity: hasPassword, readKeys });
   } catch (error) {
     throw certificateError(error, 'The PKCS#12 file');
   }

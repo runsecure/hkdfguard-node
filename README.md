@@ -278,6 +278,15 @@ path, reparse points, 8.3 names, drive type), made through the package's small C
 `kernel32` and `advapi32`, with `/DEPENDENTLOADFLAG` restricting their resolution to System32, and
 returns facts only: every rule is TypeScript, tested on every platform.
 
+A file that isn't there is reported missing (`ENOENT`) only where the folders that do exist on its
+path pass the same checks, on every platform: from anywhere else the answer is `EACCES`, since
+whoever could write there could have removed it. On Windows any account that may read a file can
+also hold it open: one open for writing, or without sharing it, is tried again a few times over
+about a third of a second (the asynchronous reads only) before `EBUSY`, and an open that an
+opportunistic lock keeps from returning is cancelled after five seconds, also `EBUSY` - five seconds
+in which the thread, and so the event loop, waits. Where that matters, give read access to key and
+secret files only to accounts you trust.
+
 [Wrap keys with AWS KMS](docs/how-to/use-aws-kms.md) covers the key, IAM permissions, credentials,
 key files, refresh intervals, limitations and troubleshooting.
 

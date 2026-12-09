@@ -22,7 +22,7 @@ describe('createSecureContext with a file key', { skip }, () => {
   for (const [file, certificateFile] of [['openssl-aes.pfx', 'rsa.crt'], ['openssl-ec.pfx', 'ec.crt'], ['dotnet-default.pfx', 'rsa.crt']] as const) {
     it(`serves a TLS handshake from ${file}, to a client trusting the certificate alone`, async () => {
       const server = await loader({ passwords: new FakePasswords(), ...realNow }).load(pfxOptions(fixture(file)));
-      // The certificate alone, from its PEM file: a PKCS#12 file's key is loaded even when none is required, as .NET loads it.
+      // The certificate alone, from its PEM file.
       const trusted = await loader(realNow).load(pemOptions(fixture(certificateFile), undefined, null, { requirePrivateKey: false }));
       const { serverCertificate } = await handshake((s) => server.configureServer(s), trusted.createSecureContext());
       assert.ok(serverCertificate.equals(server.certificate.raw));
@@ -64,6 +64,41 @@ describe('createSecureContext with a file key', { skip }, () => {
     assert.throws(() => server.configureServer(createServer()), ClosedError);
     await client.close();
     await trust.close();
+  });
+
+  it('trusts a PKCS#12 certificate alone when loaded without its key, though the file holds it', async () => {
+    const server = await loader({ passwords: new FakePasswords(), ...realNow }).load(pfxOptions(fixture('openssl-ec.pfx')));
+    const trusted = await loader({ passwords: new FakePasswords(), ...realNow }).load(pfxOptions(fixture('openssl-ec.pfx'), 'tls-password', { requirePrivateKey: false }));
+    assert.equal(trusted.hasPrivateKey, false);
+    // With ca set by the certificate, which it refuses to be given: a context with the file's key would take one.
+    assert.throws(() => trusted.createSecureContext({ ca: 'x' }), InvalidArgumentError);
+    const { serverCertificate } = await handshake((s) => server.configureServer(s), trusted.createSecureContext());
+    assert.ok(serverCertificate.equals(server.certificate.raw));
+    await server.close();
+    await trusted.close();
+  });
+
+  it("keeps a server's own trust and protocol settings when only the certificate changes", async () => {
+    const loaded = await loader({ passwords: new FakePasswords(), ...realNow }).load(pfxOptions(fixture('openssl-ec.pfx')));
+    const caPem = pem(certificate(rsaKey(1), { subject: 'CN=Client CA' }));
+    const settings = (server: Server) => server as unknown as { ca?: unknown; minVersion?: unknown; ciphers?: unknown };
+    const server = createServer({ ca: caPem, minVersion: 'TLSv1.3', requestCert: true });
+    try {
+      // As after a renewal: nothing repeated, nothing lost.
+      loaded.configureServer(server);
+      assert.equal(settings(server).ca, caPem);
+      assert.equal(settings(server).minVersion, 'TLSv1.3');
+      // One that is named replaces the server's, undefined included; the rest stay.
+      loaded.configureServer(server, { minVersion: 'TLSv1.2' });
+      assert.equal(settings(server).minVersion, 'TLSv1.2');
+      assert.equal(settings(server).ca, caPem);
+      loaded.configureServer(server, { ca: undefined });
+      assert.equal(settings(server).ca, undefined);
+      assert.equal(settings(server).minVersion, 'TLSv1.2');
+    } finally {
+      server.close();
+      await loaded.close();
+    }
   });
 
   it("refuses options that are the certificate's own to set", async () => {

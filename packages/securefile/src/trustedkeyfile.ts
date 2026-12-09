@@ -1,7 +1,7 @@
 import { InvalidArgumentError, MAX_WRAPPED_KEY_BYTES, wipe } from '@runsecure/hkdfguard-abstractions';
 import { INVALID_KEY_FILE, KeyFileError } from './errors.js';
 import { KeyFileTrust } from './trust.js';
-import { fillBounded, withTrustedFile } from './trustedfile.js';
+import { fillBounded, whileNotShared, withTrustedFile } from './trustedfile.js';
 
 // Exported from this module for the tests, which have always found it here.
 export { expandShortNames } from './trustedfile.js';
@@ -43,15 +43,15 @@ export const PLAINTEXT_TEXT_SCAN_LIMIT = 96;
  * @returns The file's contents, still wrapped, in a buffer the caller owns.
  * @throws KeyFileError 'ENOENT' (the file or a folder on its path doesn't exist), 'EACCES' (this
  *   account may not read it, or its location isn't trusted), ERR_HKDFGUARD_INVALID_KEY_FILE (empty,
- *   too long, or what looks like an unwrapped key), 'EBUSY' (another process has it open for
- *   writing), or the system's code for another failure.
+ *   too long, or what looks like an unwrapped key), 'EBUSY' (another process holds it open, as
+ *   {@link readTrustedFile} says), or the system's code for another failure.
  * @throws InvalidArgumentError `path` is empty or holds a NUL, `trust` isn't a KeyFileTrust, or it
  *   names a Windows principal that can't be trusted.
  * @throws UnsupportedPlatformError not Windows, Linux or an Apple silicon Mac, or the Windows add-on isn't built.
  */
 export async function readTrustedKeyFile(path: string, trust: KeyFileTrust = KeyFileTrust.administratorsOnly, signal?: AbortSignal): Promise<Uint8Array> {
   signal?.throwIfAborted();
-  return readOnPlatform(process.platform, process.arch, path, trust);
+  return whileNotShared(() => readOnPlatform(process.platform, process.arch, path, trust), signal);
 }
 
 /**
