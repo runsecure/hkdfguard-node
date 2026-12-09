@@ -190,7 +190,9 @@ service_name="$(learn_name "${SERVICE}")"
 
 write_policy "\"${SERVICE}\" = \"${service_name}\""
 if command -v python3 >/dev/null; then
-    python3 -c 'import sys, tomllib; tomllib.load(open(sys.argv[1], "rb"))' "${POLICY}" \
+    # -I: isolated, so neither the working directory, PYTHON* variables nor a user's site-packages
+    # can supply the modules this imports - it runs as root.
+    python3 -I -c 'import sys, tomllib; tomllib.load(open(sys.argv[1], "rb"))' "${POLICY}" \
         || die "${POLICY} is not valid TOML"
 fi
 note "wrote ${POLICY}"

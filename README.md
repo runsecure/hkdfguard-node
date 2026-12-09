@@ -113,7 +113,9 @@ securefile's and options-certificate's) are compiled and linked with Control Flo
 (`/guard:cf`) on Windows, as well as ASLR and DEP, and on Linux with full RELRO (`-z relro -z now`),
 a non-executable stack, `-fstack-clash-protection` and, on x64, `-fcf-protection=full`; each
 Windows add-on's tests check its DependentLoadFlags and Control Flow Guard bits. Each package's
-install script runs node-gyp with the running Node.js, never through a shell or a `PATH` lookup.
+install script runs node-gyp with the running Node.js, never through a shell or a `PATH` lookup: the
+node-gyp npm names (`npm_config_node_gyp`, when it is an absolute path), else one installed as a
+package above the package being built - never one found from the working directory.
 The add-on only
 loads and calls the library; every verification rule (path ownership, code signature on Windows and
 macOS, the dynamic linker's environment, what would be and what was actually loaded) is TypeScript,
@@ -280,7 +282,8 @@ silicon macOS) - and must not look like a plaintext key. Anyone who can call `km
 key could otherwise replace a key file and choose your DEK. On Linux and macOS the checks are Node's
 own `fs` calls; on Windows they need Win32 calls (owner and DACL through the opened handle, final
 path, reparse points, 8.3 names, drive type), made through the package's small C add-on
-(`native/hkdfguard_securefile.c`), compiled by node-gyp at install on Windows only. It links only
+(`native/hkdfguard_securefile.c`), compiled by node-gyp at install; on Linux and macOS the same
+add-on reads a path's access control list. On Windows it links only
 `kernel32` and `advapi32`, with `/DEPENDENTLOADFLAG` restricting their resolution to System32, and
 returns facts only: every rule is TypeScript, tested on every platform.
 
@@ -840,8 +843,9 @@ git tag v0.2.0 && git push origin main v0.2.0
 
 The **Release** workflow (`release.yml`) then:
 
-1. **version**: checks the tag (`scripts/release-tag.sh`), refusing it unless every package and
-   every reference between them is already at that version.
+1. **version**: refuses a tag whose commit isn't on `main`, so a tag pushed on an unmerged commit
+   releases nothing; then checks the tag (`scripts/release-tag.sh`), refusing it unless every
+   package and every reference between them is already at that version.
 2. **build**: the same `build.yml` CI runs, on every OS.
 3. **pack**: packs every published package once, from the tagged commit, and attests the
    tarballs' build provenance (`gh attestation verify <file> --repo runsecure/hkdfguard-node`).

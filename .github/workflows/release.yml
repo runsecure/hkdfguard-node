@@ -10,9 +10,9 @@
 # pre-release; a pre-release suffix is also published to npm under the "next" dist-tag rather than
 # "latest", so `npm install` never picks it up by default. Five jobs:
 #
-#   version         turns the tag into the version it releases (scripts/release-tag.sh); fails on a
-#                   malformed tag, or unless every package and every reference between them is
-#                   already at that version.
+#   version         requires the tagged commit to be on main, then turns the tag into the version it
+#                   releases (scripts/release-tag.sh); fails on a malformed tag, or unless every
+#                   package and every reference between them is already at that version.
 #   build           build.yml, the same reusable workflow ci.yml runs, on every supported OS.
 #   pack            packs every published package from the tagged commit, once, and attests the
 #                   provenance of those exact tarballs. They are what both publish jobs ship.
@@ -97,6 +97,23 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+          fetch-depth: 0 # every branch's history, for the check below
+
+      # A tag can be pushed on any commit by anyone who may push tags, including one that was never
+      # reviewed or merged. Only a commit that main contains is released; every later job needs
+      # this one, so nothing is built, attested or published for any other.
+      - name: Require the tagged commit to be on main
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse --verify "HEAD^{commit}")"
+          if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+            echo "::error::$TAG is on $commit, which is not on main; merge it to main and tag that commit."
+            exit 1
+          fi
+          echo "$TAG ($commit) is on main."
 
       - name: Set up Node.js
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
