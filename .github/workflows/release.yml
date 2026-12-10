@@ -64,7 +64,10 @@
 #     first release, store a granular npm access token (publish rights on the @runsecure scope, a
 #     short expiry) as the "release" environment's NPM_TOKEN secret; once every package exists, run
 #     scripts/configure-trusted-publishing.sh, then delete the secret and revoke the token. While
-#     it is unset, the token is empty and only trusted publishing can succeed.
+#     it is unset, the token is empty and only trusted publishing can succeed. While it is set,
+#     the job only stages each version (npm no longer lets such a token publish directly): approve
+#     them with 2FA under Staged Packages on npmjs.com. Staging a package that doesn't exist yet
+#     publishes a public 0.0.0-stage placeholder version of it.
 #   - The "release" environment (Settings > Environments), restricted to tags matching v*, ideally
 #     with required reviewers: a publish to npm can be deprecated but never truly undone.
 #   - The repository variable HKDFGUARD_PUBLISH_NPM set to "true". Until then, releases go to
@@ -262,19 +265,39 @@ jobs:
       # in dependency order. A version already on the registry is skipped, so a run that failed
       # part-way can be re-run. NODE_AUTH_TOKEN is only for the first release (see the header);
       # unset, npm authenticates with this job's OIDC token through trusted publishing.
+      #
+      # With the token, each version is staged (npm stage publish) rather than published: npm lets
+      # a token that bypasses 2FA only stage, and a maintainer then approves the staged versions
+      # with 2FA on npmjs.com (Staged Packages; up to 100 at once) or with `npm stage approve`.
+      # A staged version is not on the registry yet, so a re-run tries to stage it again and npm
+      # refuses; every package is still tried, and the step fails after naming the ones refused.
       - name: Publish to npm with provenance
         shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
+          if [[ -n "$NODE_AUTH_TOKEN" ]]; then
+            command=(npm stage publish)
+            echo "NPM_TOKEN is set: staging each version for approval on npmjs.com"
+          else
+            command=(npm publish)
+          fi
+          refused=()
           while read -r tarball name; do
             if npm view "$name@$VERSION" version >/dev/null 2>&1; then
               echo "$name@$VERSION is already published; skipping"
               continue
             fi
-            npm publish "release/packages/$tarball" --provenance --access public --tag "$DIST_TAG"
+            if ! "${command[@]}" "release/packages/$tarball" --provenance --access public --tag "$DIST_TAG"; then
+              if [[ "${command[1]}" != "stage" ]]; then exit 1; fi
+              refused+=("$name@$VERSION")
+            fi
           done < release/publish-order.txt
+          if (( ${#refused[@]} )); then
+            printf 'npm refused to stage (already staged?): %s\n' "${refused[@]}"
+            exit 1
+          fi
 
   github-release:
     needs: [version, pack, publish-npm]
