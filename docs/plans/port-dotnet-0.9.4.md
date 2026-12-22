@@ -356,7 +356,9 @@ Tests (spec §14.2-§14.3, unit level):
 - .NET-only fixes: `InternalsVisibleTo` (L14), the Dockerfile (L13), `stackalloc`, `SocketsHttpHandler`
   (L5 as stated), `Span<char>` partial writes. For the Node equivalents, see §7.
 - Benchmarks: optional. If added, cover the native provider at 32 B, 1 KiB and 64 KiB for both
-  algorithms.
+  algorithms. Done: `packages/integration/src/native-benchmark.ts`, a plain script (no benchmark
+  library), over a key file and a native ephemeral key. The protector round trip is left out at
+  64 KiB, whose value is over the format's 4096-character limit.
 
 ## 6. Pipeline names and template escapes (names spec)
 
@@ -402,6 +404,21 @@ production bug today.
 done in step 1. Items 5 and 6 were run against the installed signed library on macOS arm64; a
 revoked signature couldn't be produced, so that refusal is tested through the policy only. Item 1
 was checked against real arm64 listings in tests, not yet on an arm64 Linux host.
+
+Optional parts:
+- **Item 9.** The documentation was already done (README: no public API accepts a DEK; the hooks
+  in `dist` are no barrier). The hooks stay where they are, since moving them would mean rewriting
+  the module-private constructor hand-offs, for no gain against code already in the process.
+  `native/src/architecture.test.ts` checks that every published package's `exports` map opens only
+  `dist/**/index.js` entry points, and that none of them exports a `*ForTests` name. A planted
+  export fails it.
+- **Item 10.** `release.yml` refuses a run unless the checkout and `refs/tags/$TAG^{commit}` are
+  both `GITHUB_SHA`, which catches a tag moved after the push. The `v*` tag ruleset and the
+  `release` environment's required reviewers are still to be checked by hand in GitHub's settings.
+- **Extra tests.** The M3 tests (a sibling key under a retired version, and concurrent refetch after
+  retirement) are in `cache/src/remote.test.ts`. The fake library that writes output and then fails
+  was already covered: `native-interop/src/binding.test.ts`, "zeroes the output on every status
+  but OK", and the async rejection, which fills the output before throwing.
 
 **Already in Node, or doesn't apply:**
 - M3 remote-cache retirement: has it, through `cache/src/store.ts` expiry, single-flight refetch, and the resolver re-resolving.

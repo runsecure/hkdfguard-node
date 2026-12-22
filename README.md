@@ -751,6 +751,12 @@ skipped, saying why. The test that a key file outside the roots is refused (-40)
 `HKDFGUARD_TEST_MAX_WRAPPED_SESSIONS=1` (with `[session] max_wrapped_sessions = 1`) and
 `HKDFGUARD_TEST_ENCRYPT_MAX_AGE_SECONDS=60` (with `[payloads] encrypt_max_age_seconds = 60`).
 
+**Benchmark:** `node packages/integration/dist/native-benchmark.js` (after a build) times
+`NativeCryptoProvider`'s encrypt and decrypt over a key file and over a native ephemeral key, at
+32 B, 1 KiB and 64 KiB for both algorithms, plus a `DataProtector` round trip through a ring over
+each. It finds the service and key file folder as the tests do, and prints the median of several
+samples (`--samples=7`, `--sample-ms=200` by default). It isn't a test, so `npm test` never runs it.
+
 The tests against the real system and the installed native library are in three platform suites
 in `packages/native-interop/src`, each skipped as a whole on the other platforms and each
 case skipped with its reason when what it needs is missing - never passed:

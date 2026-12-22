@@ -10,8 +10,8 @@
 # pre-release; a pre-release suffix is also published to npm under the "next" dist-tag rather than
 # "latest", so `npm install` never picks it up by default. Five jobs:
 #
-#   version         requires the tagged commit to be on main, then turns the tag into the version it
-#                   releases (scripts/release-tag.sh); fails on a malformed tag, or unless every
+#   version         requires the tag to still name the commit the run was started for, and that
+#                   commit to be on main, then turns the tag into the version it releases (scripts/release-tag.sh); fails on a malformed tag, or unless every
 #                   package and every reference between them is already at that version.
 #   build           build.yml, the same reusable workflow ci.yml runs, on every supported OS.
 #   pack            packs every published package from the tagged commit, once, and attests the
@@ -113,14 +113,21 @@ jobs:
 
       # A tag can be pushed on any commit by anyone who may push tags, including one that was never
       # reviewed or merged. Only a commit that main contains is released; every later job needs
-      # this one, so nothing is built, attested or published for any other.
-      - name: Require the tagged commit to be on main
+      # this one, so nothing is built, attested or published for any other. The tag must still
+      # name the commit this run was started for (GITHUB_SHA): a tag moved after the push would
+      # otherwise give the release one commit's name and another's contents.
+      - name: Require the tag to name this run's commit, on main
         shell: bash
         env:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           commit="$(git rev-parse --verify "HEAD^{commit}")"
+          tagged="$(git rev-parse --verify "refs/tags/$TAG^{commit}")"
+          if [[ "$commit" != "$GITHUB_SHA" || "$tagged" != "$GITHUB_SHA" ]]; then
+            echo "::error::$TAG names $tagged and the checkout is $commit, but this run was started for $GITHUB_SHA; was the tag moved? Push a new tag."
+            exit 1
+          fi
           if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
             echo "::error::$TAG is on $commit, which is not on main; merge it to main and tag that commit."
             exit 1

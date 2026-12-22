@@ -231,6 +231,35 @@ describe('RemoteSecretCache: fetch on miss and name matching', () => {
     assert.equal(await decryptString(cache, 'item'), 'value');
     assert.equal(cache.fetches.length, 2);
   });
+
+  it('refetches every key of a secret whose key was retired, once, under the current key', async () => {
+    const cache = newCache();
+    cache.onFetch = (_name, sink) => sink.setBytesWithJsonKeys(utf8('{"a":"1","b":"2"}'));
+    assert.equal(await decryptString(cache, 's#a'), '1');
+    assert.equal(await decryptString(cache, 's#b'), '2');
+    assert.equal(cache.fetches.length, 1);
+    cache.ring.add(2, new RecordingKey());
+    assert.equal(await cache.ring.remove(1), true);
+    // The sibling read after the first refetch comes from it, under key 2, not from version 1.
+    assert.equal(await decryptString(cache, 's#a'), '1');
+    assert.equal(await decryptString(cache, 's#b'), '2');
+    assert.equal(cache.fetches.length, 2);
+  });
+
+  it('shares one refetch between concurrent lookups of a secret whose key was retired', async () => {
+    const cache = newCache();
+    cache.set('shared', 'value');
+    assert.equal(await decryptString(cache, 'shared'), 'value');
+    cache.ring.add(2, new RecordingKey());
+    assert.equal(await cache.ring.remove(1), true);
+    const fetch = gate(cache, 'value');
+    const lookups = Array.from({ length: 8 }, () => decryptString(cache, 'shared'));
+    await fetch.started;
+    await settle();
+    fetch.release();
+    assert.deepEqual(await Promise.all(lookups), Array(8).fill('value'));
+    assert.equal(cache.fetches.length, 2);
+  });
 });
 
 describe('SecretValueSink', () => {

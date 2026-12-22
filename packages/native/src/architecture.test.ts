@@ -37,3 +37,59 @@ describe('key file paths (spec D13)', () => {
     assert.doesNotMatch("import { join } from 'node:path';", FS_USE);
   });
 });
+
+/*
+ * The test hooks (buildKeyRingForTests, pipelineForTests, sessionKeyForTests and the rest) ship in
+ * dist, as plain module exports: they are no barrier against code already running in the process,
+ * which could reach any internal state anyway. What is checked here is that no public API offers
+ * them: every published package's exports map opens only its entry points, so a hook's module is
+ * reachable by file path alone, never by package name; and no entry point exports one.
+ */
+const PACKAGES_ROOT = join(__dirname, '..', '..');
+const HOOK_NAME = /ForTests$/;
+
+function publishedPackages(): { directory: string; manifest: { name: string; exports?: Record<string, unknown> } }[] {
+  return readdirSync(PACKAGES_ROOT, { withFileTypes: true }).flatMap((entry) => {
+    if (!entry.isDirectory()) return [];
+    const directory = join(PACKAGES_ROOT, entry.name);
+    let manifest;
+    try {
+      manifest = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8'));
+    } catch {
+      return [];
+    }
+    return manifest.private === true ? [] : [{ directory, manifest }];
+  });
+}
+
+/** The built file an exports entry resolves to, or undefined for one that isn't a module (package.json). */
+function entryFile(target: unknown): string | undefined {
+  if (typeof target === 'string') return target.endsWith('.js') ? target : undefined;
+  const conditions = target as { default?: unknown; require?: unknown };
+  return entryFile(conditions.require ?? conditions.default);
+}
+
+describe('test hooks stay off the public API', () => {
+  const packages = publishedPackages();
+
+  it('finds the published packages', () => {
+    assert.ok(packages.length >= 20, `found only ${packages.length}`);
+  });
+
+  for (const { directory, manifest } of packages) {
+    it(`${manifest.name} opens only its entry points, none exporting a test hook`, () => {
+      assert.ok(manifest.exports !== undefined, 'no exports map: every file in dist could be imported by package name');
+      for (const [subpath, target] of Object.entries(manifest.exports)) {
+        assert.ok(!subpath.includes('*'), `'${subpath}' opens a pattern of files`);
+        const file = entryFile(target);
+        if (file === undefined) {
+          assert.equal(subpath, './package.json', `'${subpath}' resolves to no module`);
+          continue;
+        }
+        assert.match(file, /^\.\/dist\/(?:.+\/)?index\.js$/, `'${subpath}' opens ${file}, not an entry point`);
+        const hooks = Object.keys(require(join(directory, file)) as object).filter((name) => HOOK_NAME.test(name));
+        assert.deepEqual(hooks, [], `'${subpath}' exports a test hook`);
+      }
+    });
+  }
+});
