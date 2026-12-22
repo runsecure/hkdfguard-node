@@ -12,11 +12,13 @@ both from one call per secret. A SecretBinary is refused: the protector encrypts
 of the library's own and hands the SDK `{}` in its place, so the value never becomes a string.
 
 ```ts
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
+import { AeadAlgorithm } from '@runsecure/hkdfguard-abstractions';
+import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { AwsSecretsManagerSecretPipelineWriter } from '@runsecure/hkdfguard-pipeline-awssecretsmanager';
 
-const protector = new AesGcmPipelineDataProtector(new DefaultFormatProvider(), 3);
+// A new DEK for this run, at key version 3, used with ChaCha20-Poly1305 (AES-256-GCM when omitted).
+const protector = new PipelineDataProtector(new DefaultFormatProvider(), 3, AeadAlgorithm.ChaCha20Poly1305);
 // A client of its own, credentials from the SDK's default chain (IRSA or EKS Pod Identity on EKS);
 // or pass a SecretsManagerClient of yours to the constructor.
 const writer = AwsSecretsManagerSecretPipelineWriter.create(protector, ['prod/app#username', 'prod/app#password', 'prod/api-key'],
@@ -27,7 +29,8 @@ try {
 } finally {
   await writer.close();
 }
-// Then hand protector.keyBase64() to the wrap tool on standard input, and register the key at version 3.
+// Then deliver the DEK with protector.writeDek, emit the host's KeyFiles entry (version 3,
+// ChaCha20Poly1305), and close the protector: see the pipeline package's README, "Deliver the DEK".
 ```
 
 See the module documentation (`src/index.ts`) for names, errors and who owns the client.

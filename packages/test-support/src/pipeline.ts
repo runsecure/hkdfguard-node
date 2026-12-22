@@ -31,7 +31,7 @@ export interface PipelineStoreUnderTest {
 /** What the contract runs against. */
 export interface PipelineWriterFixture {
   /**
-   * A new protector, the only key in the pipeline: an AesGcmPipelineDataProtector at key version 3
+   * A new protector, the only key in the pipeline: an PipelineDataProtector at key version 3
    * (the contract checks values start "enc::v3::") over the dek package's DefaultFormatProvider,
    * allowing values as long as FilePerSecretCache reads - `new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT)` -
    * so {@link LARGE_VALUE_LENGTH} fits. Closed when the test ends.

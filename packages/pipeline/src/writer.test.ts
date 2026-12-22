@@ -4,8 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { describe, it, type TestContext } from 'node:test';
-import { ClosedError, HkdfGuardError, InvalidArgumentError, isZero, type PipelineDataProtector } from '@runsecure/hkdfguard-abstractions';
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
+import {
+  ClosedError, HkdfGuardError, InvalidArgumentError, isZero, type PipelineDataProtector as PipelineDataProtectorContract,
+} from '@runsecure/hkdfguard-abstractions';
+import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { decryptPipelineValue, PIPELINE_FORMAT_LIMIT, secretPipelineWriterContract } from '@runsecure/hkdfguard-test-support';
 import { InvalidSecretDataError, PinnedBody, SecretPipelineWriter, SecretsNotFoundError, type SecretRequest } from './index.js';
@@ -33,7 +35,7 @@ class FakeStore {
 class FakeWriter extends SecretPipelineWriter {
   closed = 0;
 
-  constructor(protector: PipelineDataProtector, secretNames: readonly string[], private readonly store: FakeStore, defaultKey?: string,
+  constructor(protector: PipelineDataProtectorContract, secretNames: readonly string[], private readonly store: FakeStore, defaultKey?: string,
     isValidSecretName: (name: string) => boolean = FakeStore.isValidName) {
     super(protector, secretNames, isValidSecretName, defaultKey);
   }
@@ -56,14 +58,14 @@ const allowingUnderscore = (name: string) => /^[A-Za-z0-9/_-]*$/.test(name);
 
 /** A writer whose name rule is missing. */
 class NullRuleWriter extends SecretPipelineWriter {
-  constructor(protector: PipelineDataProtector) {
+  constructor(protector: PipelineDataProtectorContract) {
     super(protector, ['app'], undefined as unknown as (name: string) => boolean);
   }
 
   protected override async readSecret(): Promise<void> {}
 }
 
-const newProtector = () => new AesGcmPipelineDataProtector(new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT), 3);
+const newProtector = () => new PipelineDataProtector(new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT), 3);
 
 const fixture = (t: { after(fn: () => unknown): void }) => {
   const protector = newProtector();

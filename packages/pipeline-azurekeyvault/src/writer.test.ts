@@ -6,7 +6,7 @@ import { gzipSync } from 'node:zlib';
 import { createDefaultHttpClient, type HttpClient, type PipelinePolicy, type PipelineRequest, type PipelineResponse } from '@azure/core-rest-pipeline';
 import { SecretClient, type SecretClientOptions } from '@azure/keyvault-secrets';
 import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
+import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { decryptPipelineValue, PIPELINE_FORMAT_LIMIT, secretPipelineWriterContract } from '@runsecure/hkdfguard-test-support';
 import { AzureKeyVaultSecretPipelineWriter, InvalidSecretDataError, SecretsNotFoundError, type KeyVaultCredential } from './index.js';
@@ -169,7 +169,7 @@ function credential(): KeyVaultCredential {
   return { getToken: async () => ({ token: TOKEN, expiresOnTimestamp: Date.now() + 3_600_000 }) };
 }
 
-const newProtector = () => new AesGcmPipelineDataProtector(new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT), 3);
+const newProtector = () => new PipelineDataProtector(new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT), 3);
 
 /** A fake vault, a protector, and writers over them - all closed when the test ends. */
 async function setUp(t: TestContext) {

@@ -238,6 +238,29 @@ Tests (spec §14.2-§14.3, unit level):
 
 ### Step 3. Pipeline (spec §9)
 
+**Status (2026-12-21): done, uncommitted.**
+- Full suite on macOS with native library 0.9.4: 2322 tests, 2310 pass, 0 fail, 12 skipped.
+- `AesGcmPipelineDataProtector` is now `PipelineDataProtector`, the same name as the abstractions
+  interface. The managed module imports the interface as `PipelineDataProtectorContract`. Tests
+  that use both drop the type import, or alias it where a fake implements the interface. The
+  compatibility corpora keep the old name: they record what wrote them.
+- Tests (`pipeline.test.ts`, "spec §9.1"):
+  - The package's exported surface is checked, and its exports map refuses a deep import.
+  - The constructor ignores a DEK passed after its three arguments.
+  - `keyBase64` and `writeDek` give the vectors' DEK, never their `K_chacha`.
+  - A ChaCha20-Poly1305 value decrypts with Node's own cipher under the vectors' `K_chacha`.
+  - `close` zeroes the DEK, the session key (`K_chacha`) and the base64 buffer. A new
+    module-only hook, `pipelineSessionForTests`, reaches the session.
+- Docs: the protector's TSDoc states the §9.1 rules, with an example that emits the `KeyFiles`
+  entry. The four writer READMEs show the algorithm. The pipeline README has "Deliver the DEK":
+  signed and plaintext delivery, key file roots, `ENVELOPE_REPLAYED`, and emitting
+  `{ Version, Path, Algorithm }`.
+- Pipeline to host (`integration/src/pipeline-to-host.test.ts`) now also writes secret files
+  through a `SecretPipelineWriter` and reads them back through `FilePerSecretCache` over the
+  native ring, under each algorithm.
+- Fixed a step-2 flake in `native-interop/src/native.test.ts`. It flipped the character before
+  `==`, whose low bits must be zero, so 1 run in 16 got "malformed" rather than "altered".
+
 - `PipelineDataProtector` in `cryptoprovider-managed`, with
   `constructor(formatProvider, keyVersion, algorithm = Aes256Gcm)` and an `algorithm` getter.
   - There is no public way to supply a DEK. A test checks the exported surface.

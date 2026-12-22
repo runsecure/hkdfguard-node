@@ -147,7 +147,10 @@ describe('the installed native library', () => {
     };
     assertStatus(Status.ciphertextAuthFailed, decrypt(value, text('other')), 'another AAD');
     assertStatus(Status.ciphertextAuthFailed, decrypt(value, text('aad'), AeadAlgorithm.ChaCha20Poly1305), 'the other algorithm');
-    for (const at of [0, value.length >> 1, value.length - 3]) {
+    // Never the character before '==': its low 4 bits must be zero, so changing them makes the value
+    // malformed (-116) rather than altered.
+    assert.equal(Buffer.from(value).toString('latin1').slice(-2), '==');
+    for (const at of [0, value.length >> 1, value.length - 4]) {
       const changed = Uint8Array.from(value);
       changed[at] = changed[at] === 0x41 ? 0x42 : 0x41;
       assertStatus(Status.ciphertextAuthFailed, decrypt(changed, text('aad')), `character ${at}`);

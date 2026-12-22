@@ -5,10 +5,10 @@ import { join, resolve } from 'node:path';
 import { describe, it, mock, type TestContext } from 'node:test';
 import { SpanStatusCode } from '@opentelemetry/api';
 import {
-  AuthenticationFailedError, configurationPurpose, InvalidArgumentError, KeyNotFoundError, type PipelineDataProtector, type ProtectedReadOnlyCache,
+  AuthenticationFailedError, configurationPurpose, InvalidArgumentError, KeyNotFoundError, type ProtectedReadOnlyCache,
 } from '@runsecure/hkdfguard-abstractions';
 import { ProtectedCacheCollection } from '@runsecure/hkdfguard-cache';
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
+import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DataEncryptionKey, DefaultFormatProvider, KeyRing } from '@runsecure/hkdfguard-dek';
 import { AttributeNames, HkdfGuardTelemetry, MetricNames, SpanNames } from '@runsecure/hkdfguard-diagnostics';
 import { SecretPipelineWriter, type SecretRequest } from '@runsecure/hkdfguard-pipeline';
@@ -114,7 +114,7 @@ describe('JsonSecretsFileReadOnlyCache: loading', () => {
   it('decrypts what a pipeline writes under the key it wraps', async (t) => {
     const f = fixture(t);
     if (f === undefined) return;
-    const protector = new AesGcmPipelineDataProtector(new DefaultFormatProvider(), 1);
+    const protector = new PipelineDataProtector(new DefaultFormatProvider(), 1);
     t.after(() => protector.close());
     const writer = new InMemoryWriter(protector, new Map([['db-password', 'pässwörd'], ['api-key', 'key']]));
     await writer.pullSecrets();

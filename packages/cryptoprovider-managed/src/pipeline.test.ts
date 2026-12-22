@@ -1,7 +1,9 @@
 import { strict as assert } from 'node:assert';
 import { spawn } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createDecipheriv, createHash, randomBytes, type DecipherChaCha20Poly1305 } from 'node:crypto';
 import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { PassThrough, Transform, Writable } from 'node:stream';
 import { describe, it } from 'node:test';
 import {
@@ -10,19 +12,19 @@ import {
 } from '@runsecure/hkdfguard-abstractions';
 import { TestFormatProvider } from '@runsecure/hkdfguard-test-support';
 import { base64Bytes } from './codec.js';
-import { AesGcmPipelineDataProtector, pipelineForTests } from './pipeline.js';
+import { PipelineDataProtector, pipelineForTests, pipelineSessionForTests } from './pipeline.js';
 import { providerForTests } from './provider.js';
-import { EncryptionBudget } from './session.js';
+import { EncryptionBudget, sessionKeyForTests } from './session.js';
 
 const id = 'Pipeline:Secret';
-const newPipeline = () => new AesGcmPipelineDataProtector(new TestFormatProvider(), 42);
+const newPipeline = () => new PipelineDataProtector(new TestFormatProvider(), 42);
 
-function decrypt(p: AesGcmPipelineDataProtector, formatted: string, identifier: string): string {
+function decrypt(p: PipelineDataProtector, formatted: string, identifier: string): string {
   const result = new Uint8Array(p.maxDecryptedLength(formatted));
   return new TextDecoder().decode(result.subarray(0, p.decrypt(formatted, identifier, result)));
 }
 
-describe('AesGcmPipelineDataProtector', () => {
+describe('PipelineDataProtector', () => {
   it('round-trips strings and bytes', () => {
     const p = newPipeline();
     for (const plaintext of ['hello', 'héllo wörld ✓ 🔐', '']) {
@@ -142,11 +144,11 @@ describe('AesGcmPipelineDataProtector', () => {
   });
 
   it('requires a format provider', () => {
-    assert.throws(() => new AesGcmPipelineDataProtector(undefined as unknown as EncryptedFormatProvider, 1), InvalidArgumentError);
+    assert.throws(() => new PipelineDataProtector(undefined as unknown as EncryptedFormatProvider, 1), InvalidArgumentError);
   });
 });
 
-describe('AesGcmPipelineDataProtector.writeDek', () => {
+describe('PipelineDataProtector.writeDek', () => {
   /** A Writable that keeps both the very chunk it is handed and a copy of it as it was then. */
   class RecordingStream extends Writable {
     readonly handed: Uint8Array[] = [];
@@ -273,4 +275,74 @@ describe('AesGcmPipelineDataProtector.writeDek', () => {
     if (!stuck.closed) await once(stuck, 'close');
     assert.ok(isZero(handed!), 'zeroed once the stream has closed');
   });
+});
+
+/** The native aead-sessions-v1 vectors' DEK and K_chacha: derived by the native library, not by this package. */
+const vectors = JSON.parse(readFileSync(join(__dirname, '..', 'src', 'vectors', 'aead-sessions-v1-vectors.json'), 'utf8')) as
+  { dek: string; chachapoly_key: { key: string } };
+const VECTOR_DEK = new Uint8Array(Buffer.from(vectors.dek, 'hex'));
+const VECTOR_K_CHACHA = new Uint8Array(Buffer.from(vectors.chachapoly_key.key, 'hex'));
+
+describe('PipelineDataProtector (spec §9.1)', () => {
+  it('takes no DEK through its public surface', () => {
+    // The package exports no hook, and its exports map keeps every module but the index out of reach.
+    const index = require('@runsecure/hkdfguard-cryptoprovider-managed') as Record<string, unknown>;
+    assert.deepEqual(Object.keys(index).sort(), [
+      'ENCRYPTION_WARNING_THRESHOLD', 'InMemoryCryptoProvider', 'KEY_SIZE', 'MAX_ENCRYPTIONS_PER_KEY', 'ManagedCryptoProviderFactory',
+      'NONCE_SIZE', 'OVERHEAD', 'PipelineDataProtector', 'TAG_SIZE', 'isAlgorithmSupported',
+    ]);
+    assert.throws(() => require('@runsecure/hkdfguard-cryptoprovider-managed/dist/pipeline.js'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
+
+    // The constructor takes a format provider, a version and an algorithm, and nothing more: a DEK
+    // passed after them is ignored, and every protector makes its own.
+    assert.equal(PipelineDataProtector.length, 2);
+    const Constructor = PipelineDataProtector as unknown as new (...args: unknown[]) => PipelineDataProtector;
+    const offered = Uint8Array.from(VECTOR_DEK);
+    const p = new Constructor(new TestFormatProvider(), 1, AeadAlgorithm.Aes256Gcm, offered, { key: offered, dek: offered });
+    const q = new PipelineDataProtector(new TestFormatProvider(), 1);
+    const own = Buffer.from(new TextDecoder().decode(p.keyBase64()), 'base64');
+    assert.notDeepEqual(new Uint8Array(own), VECTOR_DEK);
+    assert.notEqual(new TextDecoder().decode(p.keyBase64()), new TextDecoder().decode(q.keyBase64()));
+    p.close();
+    q.close();
+  });
+
+  it('hands over the DEK, never K_chacha, through keyBase64 and writeDek', async () => {
+    const p = pipelineForTests(new TestFormatProvider(), 1, { key: Uint8Array.from(VECTOR_DEK) }, AeadAlgorithm.ChaCha20Poly1305);
+    const fromBase64 = new Uint8Array(Buffer.from(new TextDecoder().decode(p.keyBase64()), 'base64'));
+    assert.deepEqual(fromBase64, VECTOR_DEK);
+    assert.notDeepEqual(fromBase64, VECTOR_K_CHACHA);
+
+    const written: Buffer[] = [];
+    await p.writeDek(new Writable({ write(chunk: Buffer, _encoding, callback) { written.push(Buffer.from(chunk)); callback(); } }));
+    assert.deepEqual(new Uint8Array(Buffer.from(Buffer.concat(written).toString('latin1'), 'base64')), VECTOR_DEK);
+    p.close();
+  });
+
+  it('encrypts ChaCha20-Poly1305 values under K_chacha derived from the DEK, as an independent implementation reads them', () => {
+    const p = pipelineForTests(new TestFormatProvider(), 1, { key: Uint8Array.from(VECTOR_DEK) }, AeadAlgorithm.ChaCha20Poly1305);
+    const sealed = Buffer.from(Buffer.from(new TestFormatProvider().parse(p.encrypt('for the host', id)).value).toString('latin1'), 'base64');
+    const decipher = createDecipheriv('chacha20-poly1305', VECTOR_K_CHACHA, sealed.subarray(0, 12), { authTagLength: 16 }) as DecipherChaCha20Poly1305;
+    decipher.setAAD(configurationAad(id), { plaintextLength: sealed.length - 28 });
+    decipher.setAuthTag(sealed.subarray(sealed.length - 16));
+    const plaintext = Buffer.concat([decipher.update(sealed.subarray(12, sealed.length - 16)), decipher.final()]);
+    assert.equal(plaintext.toString(), 'for the host');
+    p.close();
+  });
+
+  for (const algorithm of [AeadAlgorithm.Aes256Gcm, AeadAlgorithm.ChaCha20Poly1305]) {
+    it(`close zeroes the DEK, the session's key and the base64 buffer (${algorithm})`, () => {
+      const key = Uint8Array.from(VECTOR_DEK);
+      const p = pipelineForTests(new TestFormatProvider(), 1, { key }, algorithm);
+      const sessionKey = sessionKeyForTests(pipelineSessionForTests(p));
+      if (algorithm === AeadAlgorithm.ChaCha20Poly1305) assert.deepEqual(sessionKey, VECTOR_K_CHACHA);
+      else assert.deepEqual(sessionKey, VECTOR_DEK);
+      assert.notEqual(sessionKey, key); // the session holds a key of its own
+      const encoded = p.keyBase64();
+      p.close();
+      assert.ok(isZero(key), 'DEK');
+      assert.ok(isZero(sessionKey), 'session key');
+      assert.ok(isZero(encoded), 'base64');
+    });
+  }
 });

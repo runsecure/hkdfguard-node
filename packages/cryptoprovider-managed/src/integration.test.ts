@@ -5,7 +5,7 @@ import { AeadAlgorithm, AuthenticationFailedError, configurationPurpose, type Da
 import { ProtectedCache } from '@runsecure/hkdfguard-cache';
 import { buildKeyRing, DataEncryptionKey, DefaultFormatProvider, KeyRing } from '@runsecure/hkdfguard-dek';
 import { EncryptedConfigurationReader, flattenJson, mapLookup } from '@runsecure/hkdfguard-encryptedconfig';
-import { AesGcmPipelineDataProtector } from './pipeline.js';
+import { PipelineDataProtector } from './pipeline.js';
 import { ManagedCryptoProviderFactory, providerForTests } from './provider.js';
 
 // The managed provider plugged into the dek and cache packages, end to end - and the interop between
@@ -28,8 +28,8 @@ async function ringWithKey(key: Uint8Array): Promise<KeyRing> {
 }
 
 /** A pipeline protector and its key, read back through keyBase64. */
-function pipelineAndKey(): { pipeline: AesGcmPipelineDataProtector; key: Uint8Array } {
-  const pipeline = new AesGcmPipelineDataProtector(new DefaultFormatProvider(), VERSION);
+function pipelineAndKey(): { pipeline: PipelineDataProtector; key: Uint8Array } {
+  const pipeline = new PipelineDataProtector(new DefaultFormatProvider(), VERSION);
   const key = new Uint8Array(Buffer.from(new TextDecoder().decode(pipeline.keyBase64()), 'base64'));
   return { pipeline, key };
 }

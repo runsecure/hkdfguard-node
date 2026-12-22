@@ -13,11 +13,13 @@ options every HkdfGuard Vault integration shares. The token comes from a `VaultT
 pipeline has no key ring to protect it with - copied into a buffer zeroed after each read.
 
 ```ts
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
+import { AeadAlgorithm } from '@runsecure/hkdfguard-abstractions';
+import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { HashiCorpVaultSecretPipelineWriter, StaticVaultTokenSource } from '@runsecure/hkdfguard-pipeline-hashicorpvault';
 
-const protector = new AesGcmPipelineDataProtector(new DefaultFormatProvider(), 3);
+// A new DEK for this run, at key version 3, used with ChaCha20-Poly1305 (AES-256-GCM when omitted).
+const protector = new PipelineDataProtector(new DefaultFormatProvider(), 3, AeadAlgorithm.ChaCha20Poly1305);
 const token = new StaticVaultTokenSource(process.env['VAULT_TOKEN'] ?? '');
 const writer = new HashiCorpVaultSecretPipelineWriter(process.env['VAULT_ADDR'] ?? 'https://vault.example.com:8200', token, protector,
   ['myapp/db#username', 'myapp/db#password', 'myapp/api']);
@@ -28,7 +30,8 @@ try {
   await writer.close();
   token.close();
 }
-// Then hand protector.keyBase64() to the wrap tool on standard input, and register the key at version 3.
+// Then deliver the DEK with protector.writeDek, emit the host's KeyFiles entry (version 3,
+// ChaCha20Poly1305), and close the protector: see the pipeline package's README, "Deliver the DEK".
 ```
 
 A missing secret or key rejects with `SecretsNotFoundError` once every secret has been read, the

@@ -85,3 +85,58 @@ export async function provision(writer: SecretPipelineWriter, folder: string): P
   }
 }
 ```
+
+## Deliver the DEK
+
+`PipelineDataProtector` (in `@runsecure/hkdfguard-cryptoprovider-managed`) makes a new DEK for each
+run. That DEK exists only in the pipeline's memory until the host wraps it, so never write it to a
+secret store, a pipeline variable, an artifact, a cache or a log. `writeDek` writes it, as base64
+with no line ending, to the standard input of the `hkdfguard` command that delivers it. It is always
+the DEK, never the ChaCha20-Poly1305 key derived from it: the host derives that itself.
+
+- **Signed delivery (recommended wherever the host supports it):** in the pipeline,
+  `hkdfguard seal-dek -sn <service> --to <host EK> --to-fingerprint <fp> --expires-in <duration> --dek-stdin --out <envelope>`
+  seals the DEK for one host. On the host, `hkdfguard wrap -kf <key file> -sn <service> --dek-envelope-file <envelope>`
+  writes the key file.
+- **Plaintext delivery:** on the host itself, `hkdfguard wrap -kf <key file> -sn <service> --dek-stdin`.
+
+`wrap` writes key files only beneath the native policy's key file roots, so use a folder per service,
+such as `/etc/hkdfguard/keys/com.company.orders/`. After the host accepts an envelope dated ahead of
+its clock (within the allowed skew), it refuses a correctly dated one as `ENVELOPE_REPLAYED` until
+its clock passes the earlier envelope's `created_at`; the refusal says when. A pipeline that retries
+delivery waits at least that long.
+
+Neither the key file nor the envelope records the key's version or algorithm, so the pipeline emits
+them as the host's `KeyFiles` entry, beside the key file. That way the two can't be set by hand and
+drift apart:
+
+```ts
+import { spawn } from 'node:child_process';
+import { writeFile } from 'node:fs/promises';
+import { AeadAlgorithm, aeadAlgorithmName } from '@runsecure/hkdfguard-abstractions';
+import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
+import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
+
+const service = 'com.company.orders';
+const keyFilePath = `/etc/hkdfguard/keys/${service}/orders-v7.key`;
+const protector = new PipelineDataProtector(new DefaultFormatProvider(), 7, AeadAlgorithm.ChaCha20Poly1305);
+try {
+  // ... pull and write the secrets with a SecretPipelineWriter over `protector` ...
+
+  // Plaintext delivery, on the host: the DEK goes straight to hkdfguard wrap's standard input.
+  const wrap = spawn('hkdfguard', ['wrap', '-kf', keyFilePath, '-sn', service, '--dek-stdin'], { stdio: ['pipe', 'inherit', 'inherit'] });
+  const exited = new Promise((resolve, reject) => { wrap.once('error', reject); wrap.once('close', resolve); });
+  await protector.writeDek(wrap.stdin);
+  wrap.stdin.end();
+  if (await exited !== 0) throw new Error('hkdfguard wrap failed');
+
+  // The host's KeyFiles entry: this key file, at this run's version, with this run's algorithm.
+  const entry = { Version: protector.keyVersion, Path: keyFilePath, Algorithm: aeadAlgorithmName(protector.algorithm) };
+  await writeFile('keyfiles-entry.json', JSON.stringify(entry, null, 2));
+} finally {
+  protector.close(); // zeroes the DEK, the ChaCha20-Poly1305 key and the base64 buffer
+}
+```
+
+Deploy the run's values and its key file together: at a new key version, or by replacing a
+version's key file and every value under it in the same deployment.

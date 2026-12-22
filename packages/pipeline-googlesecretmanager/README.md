@@ -12,11 +12,13 @@ is made on the client's gRPC stub with the writer's own response deserializer, s
 becomes a protobuf message or a string; it and the message gRPC received are zeroed.
 
 ```ts
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
+import { AeadAlgorithm } from '@runsecure/hkdfguard-abstractions';
+import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { GoogleSecretManagerSecretPipelineWriter } from '@runsecure/hkdfguard-pipeline-googlesecretmanager';
 
-const protector = new AesGcmPipelineDataProtector(new DefaultFormatProvider(), 3);
+// A new DEK for this run, at key version 3, used with ChaCha20-Poly1305 (AES-256-GCM when omitted).
+const protector = new PipelineDataProtector(new DefaultFormatProvider(), 3, AeadAlgorithm.ChaCha20Poly1305);
 // A client of its own, signed in with Application Default Credentials (Workload Identity on GKE);
 // or pass a SecretManagerServiceClient of yours to the constructor.
 const writer = GoogleSecretManagerSecretPipelineWriter.create('my-project', protector, ['db-login#username', 'db-login#password', 'api-key']);
@@ -26,7 +28,8 @@ try {
 } finally {
   await writer.close();
 }
-// Then hand protector.keyBase64() to the wrap tool on standard input, and register the key at version 3.
+// Then deliver the DEK with protector.writeDek, emit the host's KeyFiles entry (version 3,
+// ChaCha20Poly1305), and close the protector: see the pipeline package's README, "Deliver the DEK".
 ```
 
 See the module documentation (`src/index.ts`) for names, options, retries and errors.

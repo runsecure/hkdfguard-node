@@ -4,8 +4,8 @@ import { describe, it, type TestContext } from 'node:test';
 import {
   GetSecretValueCommand, SecretsManagerClient, SecretsManagerServiceException, type SecretsManagerClientConfig,
 } from '@aws-sdk/client-secrets-manager';
-import { HkdfGuardError, InvalidArgumentError, isZero, type PipelineDataProtector } from '@runsecure/hkdfguard-abstractions';
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
+import { HkdfGuardError, InvalidArgumentError, isZero } from '@runsecure/hkdfguard-abstractions';
+import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { decryptPipelineValue, PIPELINE_FORMAT_LIMIT, secretPipelineWriterContract } from '@runsecure/hkdfguard-test-support';
 import { AwsSecretsManagerSecretPipelineWriter, InvalidSecretDataError, SecretsNotFoundError, type GetSecretValueClient } from './index.js';
@@ -141,7 +141,7 @@ function recordOutputs(client: SecretsManagerClient): Record<string, unknown>[] 
   return outputs;
 }
 
-const newProtector = () => new AesGcmPipelineDataProtector(new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT), 3);
+const newProtector = () => new PipelineDataProtector(new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT), 3);
 
 /** A fake, a client sending to it, a protector, and writers over them - all closed when the test ends. */
 function setUp(t: TestContext) {

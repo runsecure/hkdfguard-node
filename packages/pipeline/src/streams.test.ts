@@ -7,9 +7,9 @@ import { EOL, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
 import { describe, it, type TestContext } from 'node:test';
-import { configurationPurpose, type PipelineDataProtector } from '@runsecure/hkdfguard-abstractions';
+import { configurationPurpose } from '@runsecure/hkdfguard-abstractions';
 import { FilePerSecretCache } from '@runsecure/hkdfguard-cache';
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
+import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DataEncryptionKey, DefaultFormatProvider, KeyRing } from '@runsecure/hkdfguard-dek';
 import { KeyFileTrust } from '@runsecure/hkdfguard-securefile';
 import {
@@ -48,8 +48,8 @@ const SECRETS = new Map([
   [LONG_NAME, 'long'],
 ]);
 
-async function pulled(t: TestContext, secrets: ReadonlyMap<string, string> = SECRETS): Promise<{ protector: AesGcmPipelineDataProtector; writer: InMemoryWriter }> {
-  const protector = new AesGcmPipelineDataProtector(new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT), 3);
+async function pulled(t: TestContext, secrets: ReadonlyMap<string, string> = SECRETS): Promise<{ protector: PipelineDataProtector; writer: InMemoryWriter }> {
+  const protector = new PipelineDataProtector(new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT), 3);
   t.after(() => protector.close());
   const writer = new InMemoryWriter(protector, secrets);
   await writer.pullSecrets();
@@ -96,7 +96,7 @@ describe('SecretPipelineWriter: the JSON object', () => {
   });
 
   it('is an empty object when the pull found nothing', async (t) => {
-    const protector = new AesGcmPipelineDataProtector(new DefaultFormatProvider(), 3);
+    const protector = new PipelineDataProtector(new DefaultFormatProvider(), 3);
     t.after(() => protector.close());
     const writer = new InMemoryWriter(protector, new Map(), ['absent']);
     await assert.rejects(writer.pullSecrets(), { code: 'ERR_HKDFGUARD_SECRETS_NOT_FOUND' });
@@ -114,7 +114,7 @@ describe('SecretPipelineWriter: the JSON object', () => {
     const formatter = new DefaultFormatProvider();
     const odd = { format: (version: number, value: Uint8Array) => `"\\\n${formatter.format(version, value)}`, parse: formatter.parse.bind(formatter),
       maxDecryptedLength: formatter.maxDecryptedLength.bind(formatter) };
-    const protector = new AesGcmPipelineDataProtector(odd, 3);
+    const protector = new PipelineDataProtector(odd, 3);
     t.after(() => protector.close());
     const writer = new InMemoryWriter(protector, new Map([['item', 'x']]));
     await writer.pullSecrets();

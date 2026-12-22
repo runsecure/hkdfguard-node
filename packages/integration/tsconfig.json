@@ -10,6 +10,8 @@
     { "path": "../encryptedconfig" },
     { "path": "../native" },
     { "path": "../native-interop" },
+    { "path": "../pipeline" },
+    { "path": "../securefile" },
     { "path": "../test-support" }
   ]
 }

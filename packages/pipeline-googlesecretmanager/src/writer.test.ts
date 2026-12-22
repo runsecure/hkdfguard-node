@@ -5,7 +5,7 @@ import { protos, SecretManagerServiceClient } from '@google-cloud/secret-manager
 import * as grpc from '@grpc/grpc-js';
 import { InvalidArgumentError, isZero } from '@runsecure/hkdfguard-abstractions';
 import { crc32c } from '@runsecure/hkdfguard-abstractions/internal';
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
+import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { decryptPipelineValue, PIPELINE_FORMAT_LIMIT, secretPipelineWriterContract } from '@runsecure/hkdfguard-test-support';
 import { ResponseCapture, type AccessedSecretVersion } from './capture.js';
@@ -114,7 +114,7 @@ async function startFake(t: TestContext): Promise<{ google: FakeSecretManager; c
   return { google, client, port };
 }
 
-const newProtector = () => new AesGcmPipelineDataProtector(new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT), 3);
+const newProtector = () => new PipelineDataProtector(new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT), 3);
 
 /** A fake, a client, a protector, and writers over them - all closed when the test ends. */
 async function setUp(t: TestContext) {

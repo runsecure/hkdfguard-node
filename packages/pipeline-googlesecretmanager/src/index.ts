@@ -9,17 +9,20 @@
  * holding a JSON object is read by key too ("db-login#password"). No key ring is involved.
  *
  * ```ts
- * import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
+ * import { AeadAlgorithm } from '@runsecure/hkdfguard-abstractions';
+ * import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
  * import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
  * import { GoogleSecretManagerSecretPipelineWriter } from '@runsecure/hkdfguard-pipeline-googlesecretmanager';
  *
- * const protector = new AesGcmPipelineDataProtector(new DefaultFormatProvider(), 3);
+ * // A new DEK for this run, at key version 3, used with ChaCha20-Poly1305 (AES-256-GCM when omitted).
+ * const protector = new PipelineDataProtector(new DefaultFormatProvider(), 3, AeadAlgorithm.ChaCha20Poly1305);
  * const writer = GoogleSecretManagerSecretPipelineWriter.create('my-project', protector,
  *   ['db-login#username', 'db-login#password', 'api-key']);  // Application Default Credentials
  * try {
  *   await writer.pullSecrets();
  *   await writer.writeProtectedSecretFiles('/etc/hkdfguard/secrets/myapp');
- *   // Then hand protector.keyBase64() to the wrap tool on standard input, and register the key at version 3.
+ *   // Then deliver the DEK with protector.writeDek (hkdfguard wrap or seal-dek --dek-stdin), and emit the
+ *   // host's KeyFiles entry: { Version: 3, Path: <key file>, Algorithm: "ChaCha20Poly1305" }.
  * } finally {
  *   await writer.close();
  * }

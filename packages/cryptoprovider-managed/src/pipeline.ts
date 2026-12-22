@@ -2,7 +2,7 @@ import { randomFillSync } from 'node:crypto';
 import { Transform, type Writable } from 'node:stream';
 import {
   AeadAlgorithm, aeadValueLength, ClosedError, configurationAad, InvalidArgumentError, KeyNotFoundError, wipe,
-  type EncryptedFormatProvider, type PipelineDataProtector,
+  type EncryptedFormatProvider, type PipelineDataProtector as PipelineDataProtectorContract,
 } from '@runsecure/hkdfguard-abstractions';
 import { isWritable, writeChunks } from '@runsecure/hkdfguard-abstractions/internal';
 import { AttributeNames, HkdfGuardTelemetry, SpanNames } from '@runsecure/hkdfguard-diagnostics';
@@ -19,24 +19,61 @@ let pendingInternals: { key?: Uint8Array; budget?: EncryptionBudget } | undefine
  * package's own tests, never from the package index - the exports map keeps it out of reach.
  */
 export function pipelineForTests(formatProvider: EncryptedFormatProvider, keyVersion: number,
-  internals: { key?: Uint8Array; budget?: EncryptionBudget }, algorithm?: AeadAlgorithm): AesGcmPipelineDataProtector {
+  internals: { key?: Uint8Array; budget?: EncryptionBudget }, algorithm?: AeadAlgorithm): PipelineDataProtector {
   pendingInternals = internals;
   try {
-    return new AesGcmPipelineDataProtector(formatProvider, keyVersion, algorithm);
+    return new PipelineDataProtector(formatProvider, keyVersion, algorithm);
   } finally {
     pendingInternals = undefined;
   }
 }
 
+// Set by PipelineDataProtector's static block.
+let sessionOf: (protector: PipelineDataProtector) => AeadSession;
+
+/** Tests only: a protector's session, to check its key (K_chacha, for ChaCha20-Poly1305) is zeroed. Never exported from the package index. */
+export function pipelineSessionForTests(protector: PipelineDataProtector): AeadSession {
+  return sessionOf(protector);
+}
+
 /**
- * The managed {@link PipelineDataProtector}: generates a random 32-byte DEK in memory and uses it for
- * its whole life with one algorithm - AES-256-GCM unless another is given - with no KEK, no key ring
- * and no refresh. Each value is bound to its secret identifier (the configuration key it will be
- * stored under) and stamped with the key version. Neither the key file nor the DEK records the
- * algorithm, so the pipeline delivers it alongside: configure the key file's algorithm to match.
- * close() zeroes the key and its base64 form; every later operation throws ClosedError.
+ * The managed pipeline data protector (PipelineDataProtector in @runsecure/hkdfguard-abstractions):
+ * encrypts a deployment's secrets in the pipeline, before any key file exists, with no native
+ * library, no KEK and no key ring.
+ *
+ * - It generates one random 32-byte DEK for its whole life and uses it with `algorithm` alone -
+ *   AES-256-GCM unless another is given - deriving K_chacha from it for ChaCha20-Poly1305.
+ * - **The DEK exists in memory only, and is persisted only on the host.** No public API accepts a
+ *   DEK, and none may be added. It leaves the process only through {@link writeDek} or
+ *   {@link keyBase64}, to the hkdfguard CLI that wraps it on the host (`hkdfguard wrap --dek-stdin`)
+ *   or seals it for the host (`hkdfguard seal-dek --dek-stdin`). Never write it to a secret store, a
+ *   pipeline variable, an artifact, a cache or a log. So every pipeline run makes a new DEK; deploy
+ *   the run's values and its key file together.
+ * - Each value is bound to its secret identifier (the configuration key it will be stored under)
+ *   and stamped with `keyVersion`, in the same value form a key file's provider reads.
+ * - Neither the key file nor the DEK records the algorithm: the host must register the key file at
+ *   `keyVersion` with the same `algorithm`. Emit both with the key file, as the host's KeyFiles entry
+ *   (`{ "Version": keyVersion, "Path": ..., "Algorithm": ... }`), so the two can't drift apart.
+ * - writeDek and keyBase64 hand over the DEK, never K_chacha: the host derives K_chacha itself.
+ * - close() zeroes the DEK, K_chacha and the base64 buffer; every later operation throws ClosedError.
+ *
+ * Node has no pinned memory: zeroing reaches these buffers, not copies OpenSSL may have made.
+ *
+ * @example
+ * ```ts
+ * const protector = new PipelineDataProtector(new DefaultFormatProvider(), 7, AeadAlgorithm.ChaCha20Poly1305);
+ * try {
+ *   const value = protector.encrypt(secret, 'ConnectionStrings:Orders');
+ *   // ... write the values; then hand the DEK to hkdfguard wrap (or seal-dek) on standard input:
+ *   await protector.writeDek(child.stdin);
+ *   // ... and emit the host's KeyFiles entry beside the key file:
+ *   const entry = { Version: protector.keyVersion, Path: keyFilePath, Algorithm: aeadAlgorithmName(protector.algorithm) };
+ * } finally {
+ *   protector.close();
+ * }
+ * ```
  */
-export class AesGcmPipelineDataProtector implements PipelineDataProtector {
+export class PipelineDataProtector implements PipelineDataProtectorContract {
   readonly #session: AeadSession;
   readonly #key: Uint8Array;
   #base64: Uint8Array | undefined;
@@ -69,14 +106,18 @@ export class AesGcmPipelineDataProtector implements PipelineDataProtector {
     }
   }
 
+  static {
+    sessionOf = (protector) => protector.#session;
+  }
+
   /** Encryptions performed under this key so far. */
   get encryptionCount(): number {
     return this.#session.budget.count;
   }
 
   /**
-   * The key, base64-encoded as ASCII bytes: encoded once, into a buffer zeroed on close. Encoded
-   * byte to byte, so the key never exists as a string, which could not be zeroed.
+   * The DEK - never K_chacha - base64-encoded as ASCII bytes: encoded once, into a buffer zeroed on
+   * close. Encoded byte to byte, so the DEK never exists as a string, which could not be zeroed.
    */
   keyBase64(): Uint8Array {
     this.#requireOpen();
@@ -85,8 +126,8 @@ export class AesGcmPipelineDataProtector implements PipelineDataProtector {
   }
 
   /**
-   * Writes the key to `destination` as the wrap tool's `--dek-stdin` reads it: its base64 form as
-   * ASCII, no line ending. Encoded straight from the key into a Buffer of its own - never through a
+   * Writes the DEK - never K_chacha - to `destination` as `hkdfguard wrap --dek-stdin` and
+   * `hkdfguard seal-dek --dek-stdin` read it: its base64 form as ASCII, no line ending. Encoded straight from the key into a Buffer of its own - never through a
    * string, nor the buffer {@link keyBase64} returns - which is zeroed once the stream is done with
    * it: its write called back, or the stream closed. An abort destroys `destination` first, so no
    * more of the key is written, and still zeroes the buffer only once the stream lets go of it.
@@ -158,7 +199,7 @@ export class AesGcmPipelineDataProtector implements PipelineDataProtector {
     return this.formatProvider.maxDecryptedLength(encrypted);
   }
 
-  /** Zeroes the key and its base64 form. Safe to call more than once. */
+  /** Zeroes the DEK, K_chacha (the session's key) and the base64 form. Safe to call more than once. */
   close(): void {
     if (this.#closed) {
       return;
