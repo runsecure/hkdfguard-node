@@ -9,6 +9,15 @@ export enum FileType {
   Symlink = 'symbolic link',
 }
 
+/**
+ * One principal a macOS extended ACL entry lets change a path: a user or a group by id, or
+ * 'unknown' (id -1) when the entry's GUID maps to no local user or group - never trusted.
+ */
+export interface AclWriteGrant {
+  kind: 'user' | 'group' | 'unknown';
+  id: number;
+}
+
 /** One path itself - never what a symbolic link points to. */
 export interface FileStatus {
   uid: number;
@@ -16,6 +25,8 @@ export interface FileStatus {
   /** The low 12 mode bits. */
   perm: number;
   type: FileType;
+  /** macOS: who the path's own extended ACL lets change it, which the mode bits don't show; absent or empty when nobody. */
+  aclWriteGrants?: readonly AclWriteGrant[];
 }
 
 export const PERM_GROUP_WRITE = 0o020;

@@ -268,6 +268,34 @@ describe('AzureKeyVaultSecretPipelineWriter', () => {
     });
   }
 
+  for (const [body, answered] of [
+    [`{"value":"s3cret","id":"${VAULT}/secrets/Other/1"}`, "'Other'"],
+    [`{"value":"s3cret","id":"${VAULT}/keys/Item/1"}`, `the id '${VAULT}/keys/Item/1'`],
+    [`{"value":"s3cret","id":"${VAULT}/secrets/Item/1/extra"}`, `the id '${VAULT}/secrets/Item/1/extra'`],
+    ['{"value":"s3cret","id":"not a url"}', "the id 'not a url'"],
+    ['{"value":"s3cret","id":5}', 'no id'],
+    ['{"value":"s3cret"}', 'no id'],
+  ] as const) {
+    it(`refuses a response for another secret, keeping nothing: ${body}`, async (t) => {
+      const { vault, create } = await setUp(t);
+      vault.rawBody = body;
+      const writer = create(['Item']);
+      await assert.rejects(writer.pullSecrets(), (e: unknown) => e instanceof InvalidSecretDataError
+        && e.message === `Key Vault answered a request for secret 'Item' with ${answered}.`);
+      assert.equal(writer.protectedSecrets.size, 0);
+    });
+  }
+
+  it('accepts an answer naming the secret in another case, with or without a version', async (t) => {
+    for (const id of [`${VAULT}/secrets/ITEM/1`, `${VAULT}/secrets/item`]) {
+      const { vault, create } = await setUp(t);
+      vault.rawBody = JSON.stringify({ value: 's3cret', id });
+      const writer = create(['Item']);
+      await writer.pullSecrets();
+      assert.equal(writer.protectedSecrets.size, 1, id);
+    }
+  });
+
   it('finds nothing in a response without a string value', async (t) => {
     const { vault, create } = await setUp(t);
     vault.rawBody = `{"value":5,"id":"${VAULT}/secrets/Item/1"}`;

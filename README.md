@@ -318,9 +318,19 @@ WinVerifyTrust once more, now checking revocation across the signing chain and a
 revocation data over the network. It refuses the library only when a certificate is definitely
 revoked; if revocation can't be determined (offline, no data), it loads. A host whose network
 silently drops traffic, rather than refusing it, may stall once, on the first load, until that
-lookup times out. On macOS revocation isn't checked: the defences are the Developer ID and Team ID
-pins, the admin-only system install, and the minimum library version. A compromised signing
-identity is answered by a new release and a raised minimum version.
+lookup times out. On macOS, once the signature and its requirement have passed, the loader checks
+the signature again with `kSecCSEnforceRevocationChecks`, asking Apple's servers about the signing
+certificates and the notarization. It refuses the library only when macOS reports one definitely
+revoked (`errSecCertificateRevoked`, `errSecCSRevokedNotarization` or `CSSMERR_TP_CERT_REVOKED`);
+any other result, such as servers it can't reach, lets the load continue, as on Windows. The
+minimum library version still answers an older release signed before an identity was revoked.
+
+On macOS the loader also reads each path component's extended ACL, which `ls -l`'s mode bits don't
+show. An allow entry that gives anyone but the install's owners a write-type right (write, append,
+delete, delete a child, write attributes, write the ACL, change the owner) refuses the load, as
+the same grant in the mode bits would; administrators may hold one only on the system directories
+above an install. Deny entries, read-only grants and inherit-only entries don't count. Remove an
+entry with `chmod -a`.
 
 **Which calls block.** Opening a key file, generating a native ephemeral key and releasing one run
 on libuv's thread pool, so a TPM operation there never blocks the event loop. Encrypt and decrypt

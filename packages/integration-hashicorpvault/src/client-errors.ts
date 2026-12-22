@@ -1,5 +1,6 @@
 // The errors a VaultClient reports Vault's refusals, and answers that aren't what was expected, as.
 import { HkdfGuardError } from '@runsecure/hkdfguard-abstractions';
+import { withoutSecrets } from './connection.js';
 import { VaultRequestError } from './errors.js';
 
 /**
@@ -14,7 +15,10 @@ export class VaultResponseError extends VaultRequestError {
   readonly rawResponseBytes: Uint8Array | undefined;
   /** The method of the request Vault refused. */
   readonly requestMethod: string;
-  /** The URL of the request Vault refused, without its token (which is never in a URL). */
+  /**
+   * The URL of the request Vault refused, without its query, fragment or user info - which may hold
+   * a secret - and without its token (which is never in a URL).
+   */
   readonly requestUrl: string;
 
   constructor(message: string, statusCode: number, errors: readonly string[], rawResponseBytes: Uint8Array | undefined, requestMethod: string,
@@ -23,7 +27,7 @@ export class VaultResponseError extends VaultRequestError {
     this.errors = Object.freeze([...errors]);
     this.rawResponseBytes = rawResponseBytes;
     this.requestMethod = requestMethod;
-    this.requestUrl = requestUrl;
+    this.requestUrl = withoutSecrets(requestUrl);
   }
 }
 
@@ -36,19 +40,19 @@ export class VaultResponseError extends VaultRequestError {
 export class VaultRedirectError extends VaultRequestError {
   /** Why the redirect wasn't followed. */
   readonly reason: string;
-  /** Where the redirect pointed, if that could be read; undefined otherwise. */
+  /** Where the redirect pointed, without its query, fragment or user info, if that could be read; undefined otherwise. */
   readonly redirectLocation: string | undefined;
   /** The method of the redirected request. */
   readonly requestMethod: string;
-  /** The URL of the redirected request. */
+  /** The URL of the redirected request, without its query, fragment or user info. */
   readonly requestUrl: string;
 
   constructor(statusCode: number, reason: string, redirectLocation: string | undefined, requestMethod: string, requestUrl: string) {
     super(`${statusCode}: redirect error: ${reason}`, { statusCode });
     this.reason = reason;
-    this.redirectLocation = redirectLocation;
+    this.redirectLocation = redirectLocation === undefined ? undefined : withoutSecrets(redirectLocation);
     this.requestMethod = requestMethod;
-    this.requestUrl = requestUrl;
+    this.requestUrl = withoutSecrets(requestUrl);
   }
 }
 

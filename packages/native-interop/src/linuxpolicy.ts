@@ -275,16 +275,44 @@ export function linuxStartupEnvironment(read: () => Uint8Array): Uint8Array {
 }
 
 /**
+ * The values `names` have in an environment block (/proc/self/environ's NUL-separated bytes), in
+ * order, each decoded as strict UTF-8. Only those variables are decoded: a value the dynamic linker
+ * reads as bytes, decoded lossily, would be checked as a different path - one that usually doesn't
+ * exist, and so passes - so one that isn't valid UTF-8 refuses, naming the variable but never
+ * quoting it. Every other variable is skipped without being decoded.
+ */
+function environmentValues(initialEnvironment: Uint8Array, names: readonly string[]): [string, string][] {
+  const strict = new TextDecoder('utf-8', { fatal: true });
+  const found: [string, string][] = [];
+  let start = 0;
+  while (start < initialEnvironment.length) {
+    let end = initialEnvironment.indexOf(0, start);
+    if (end < 0) end = initialEnvironment.length;
+    const entry = initialEnvironment.subarray(start, end);
+    start = end + 1;
+    const equals = entry.indexOf(0x3d); // '='
+    if (equals <= 0) continue;
+    // Every name wanted is ASCII, so a byte-for-byte comparison is exact.
+    const name = names.find((n) => n.length === equals && n.split('').every((c, i) => c.charCodeAt(0) === entry[i]));
+    if (name === undefined) continue;
+    try {
+      found.push([name, strict.decode(entry.subarray(equals + 1))]);
+    } catch (error) {
+      throw new UntrustedError(`${name}, as this process started with it, is not valid UTF-8, so where it makes the dynamic linker look `
+        + `can't be checked; refusing to load the HkdfGuard native library. Unset ${name}, or give it a UTF-8 value.`, { cause: error });
+    }
+  }
+  return found;
+}
+
+/**
  * Every value each dynamic-linker variable has had: in the environment the process started with
  * (`initialEnvironment`, /proc/self/environ's NUL-separated block) and in the current one.
  */
 export function linuxReadEnvironment(current: Readonly<Record<string, string | undefined>>, initialEnvironment: Uint8Array): Map<string, string[]> {
   const names = [ENV_LIBRARY_PATH, ENV_PRELOAD, ENV_AUDIT, ...LINUX_REFUSED_VARIABLES];
   const values = new Map(names.map((n) => [n, [] as string[]]));
-  for (const entry of new TextDecoder().decode(initialEnvironment).split('\0')) {
-    const equals = entry.indexOf('=');
-    if (equals > 0) values.get(entry.slice(0, equals))?.push(entry.slice(equals + 1));
-  }
+  for (const [name, value] of environmentValues(initialEnvironment, names)) values.get(name)!.push(value);
   for (const name of names) {
     const value = current[name];
     if (value !== undefined && !values.get(name)!.includes(value)) values.get(name)!.push(value);
@@ -354,11 +382,7 @@ export function linuxVerifyEnvironment(environment: ReadonlyMap<string, readonly
 export function linuxListingEnvironment(initialEnvironment: Uint8Array): Record<string, string> {
   const environment: Record<string, string> = {};
   const names = [ENV_LIBRARY_PATH, ENV_PRELOAD, ENV_TUNABLES];
-  for (const entry of new TextDecoder().decode(initialEnvironment).split('\0')) {
-    const equals = entry.indexOf('=');
-    const name = equals < 0 ? '' : entry.slice(0, equals);
-    if (names.includes(name)) environment[name] = entry.slice(equals + 1);
-  }
+  for (const [name, value] of environmentValues(initialEnvironment, names)) environment[name] = value;
   return environment;
 }
 

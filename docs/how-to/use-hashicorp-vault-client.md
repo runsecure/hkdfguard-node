@@ -128,12 +128,16 @@ const unwrapped = await vault.unwrap(wrapped!.wrapInfo!.token!, KvV2ReadResponse
 - `VaultResponseError`: Vault refused the request - its `statusCode`, the `errors` it listed.
   Its message quotes at most 512 characters of them, control characters replaced by spaces; `errors`
   has them whole.
-  A JSON answer listing no errors is reported by its status alone, and any other body is quoted
-  only to its first 512 bytes; the whole body is in `rawResponseBytes`.
-  `VaultClient.isErrorStatus(error, 404)` finds it among an error's causes.
+  Any other answer - a JSON one listing no errors, a proxy's error page - is reported by its status
+  alone, since it may hold a secret; the whole body is in `rawResponseBytes`. `requestUrl` has no
+  query, fragment or user info. `VaultClient.isErrorStatus(error, 404)` finds it among an error's
+  causes.
 - `VaultRedirectError`: a redirect the client wouldn't follow. Redirects are off unless
   `followRedirects` is set, since they'd carry the token wherever they point. A 3xx other than 301,
-  302 or 307 is never followed, and never read as Vault's answer.
+  302 or 307 is never followed, and never read as Vault's answer. `redirectLocation` and
+  `requestUrl` have no query, fragment or user info.
+- `VaultClientOptions.fromEnvironment` refuses a variable it can't read with a `RangeError` that
+  names the variable and what it expected, never its value: `VAULT_ADDR`, say, can hold a credential.
 - `VaultJsonError`: the answer isn't the JSON expected.
 - Node's network error when Vault can't be reached, a DOMException named `TimeoutError` past
   `requestTimeoutMs` (60 seconds by default, its token, retries and redirect included; at most

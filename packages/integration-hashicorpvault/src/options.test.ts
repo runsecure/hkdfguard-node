@@ -118,6 +118,24 @@ describe('VaultClientOptions.fromEnvironment', () => {
     }
   });
 
+  it('names a variable it refuses, never quoting its value, anywhere in the error chain', () => {
+    const secret = 'hvs.CAESIs3cret';
+    for (const environment of [{ VAULT_ADDR: `vault.example.com/?token=${secret}` }, { VAULT_AGENT_ADDR: `${secret}@vault:8200` },
+      { VAULT_CLIENT_TIMEOUT: secret }, { VAULT_RATE_LIMIT: secret }, { VAULT_RETRY_WAIT_MIN: secret }, { VAULT_MAX_RETRIES: secret },
+      { VAULT_SKIP_VERIFY: secret }, { VAULT_DISABLE_REDIRECTS: secret }]) {
+      const [name] = Object.keys(environment);
+      assert.throws(() => VaultClientOptions.fromEnvironment(protector, environment), (error: unknown) => {
+        assert.ok(error instanceof RangeError);
+        assert.ok(error.message.includes(name!) && error.message.includes('expected'), error.message);
+        for (let e: unknown = error; e !== undefined; e = (e as Error).cause) {
+          assert.ok(!String((e as Error).message).includes(secret), `${name}: ${String((e as Error).message)}`);
+        }
+        assert.equal(error.cause, undefined);
+        return true;
+      });
+    }
+  });
+
   it('leaves redirects as they are for VAULT_DISABLE_REDIRECTS false, and a bare rate its own burst', () => {
     const options = VaultClientOptions.fromEnvironment(protector, { VAULT_DISABLE_REDIRECTS: 'false', VAULT_RATE_LIMIT: '2.7' });
     assert.equal(options.followRedirects, undefined);

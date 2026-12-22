@@ -344,6 +344,34 @@ describe('SecretJsonBody', () => {
     });
   }
 
+  for (const [body, textProperty, options, expected] of [
+    ['{"secretString":"s3cret"}', 'SecretString', { base64Property: 'SecretBinary' }, 'SecretString'],
+    ['{"SECRETSTRING":"s3cret"}', 'SecretString', {}, 'SecretString'],
+    ['{"SecretString":null,"secretbinary":"AAE="}', 'SecretString', { base64Property: 'SecretBinary' }, 'SecretBinary'],
+    ['{"Value":"s3cret"}', 'value', {}, 'value'],
+    ['{"Val\\u0075e":"s3cret"}', 'value', {}, 'value'],
+    ['{"Data":{"value":"s3cret"}}', 'value', { objectPath: ['data'] }, 'data'],
+    ['{"data":{"DATA":{"value":"s3cret"}}}', 'value', { objectPath: ['data', 'data'] }, 'data'],
+    // Even an empty or non-string value: the body isn't what this was written for.
+    ['{"VALUE":null,"value":"s3cret"}', 'value', {}, 'value'],
+  ] as const) {
+    it(`refuses a property that differs from an expected one only in case, without quoting it: ${body}`, async () => {
+      const message = new RegExp(`differs from '${expected}' only in case`);
+      await refused((sink) => SecretJsonBody.capture(utf8(body), sink, textProperty, options), message);
+      await refused((sink) => SecretJsonBody.captureAsync([utf8(body)], sink, textProperty, options), message);
+    });
+  }
+
+  it('still reads a property that differs in more than case, or only outside ASCII', async () => {
+    for (const body of ['{"values":"x","value":"s3cret"}', '{"valuE2":"x","value":"s3cret"}', '{"välue":"x","value":"s3cret"}']) {
+      const [, value] = await captured(body);
+      assert.equal(value, 's3cret', body);
+    }
+    // A nested property in another case is not on the path, and is left alone.
+    const [, nested] = await captured('{"tags":{"Value":"t"},"value":"s3cret"}');
+    assert.equal(nested, 's3cret');
+  });
+
   it('refuses values under duplicate parents', async () => {
     await refused((sink) => SecretJsonBody.capture(utf8('{"data":{"value":"a"},"data":{"value":"b"}}'), sink, 'value', { objectPath: ['data'] }));
   });

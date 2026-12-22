@@ -398,6 +398,11 @@ production bug today.
 | 9 | L14 equivalent | Test hooks ship in `dist`, reachable by file path: `buildKeyRingForTests`, `pipelineForTests` (takes a raw key), `sessionKeyForTests` and others. | Document "no public API accepts a DEK; internals are no barrier". Optionally move hooks into `*.test-support.ts` (excluded from the package) and add a check that `dist` has no `*ForTests` exports. |
 | 10 | M1/M2 release | `release.yml` checks the tag commit is on main, and `release-tag.sh` binds the name to the versions. There's no signed-tag verification, so the M1 attack doesn't apply as written. | Optional: assert `refs/tags/$TAG^{commit} == GITHUB_SHA`. Check by hand that the `v*` tag ruleset and required reviewers on the `release` environment are set. |
 
+**Status:** items 1-7 are done, each with tests, and release-noted under 0.9.4's Fixes. Item 8 was
+done in step 1. Items 5 and 6 were run against the installed signed library on macOS arm64; a
+revoked signature couldn't be produced, so that refusal is tested through the policy only. Item 1
+was checked against real arm64 listings in tests, not yet on an arm64 Linux host.
+
 **Already in Node, or doesn't apply:**
 - M3 remote-cache retirement: has it, through `cache/src/store.ts` expiry, single-flight refetch, and the resolver re-resolving.
 - L2 Vault TLS through `TrustedFile`: has it.

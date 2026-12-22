@@ -1,6 +1,6 @@
 import { GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
 import { HkdfGuardError, wipe, type KeyRing } from '@runsecure/hkdfguard-abstractions';
-import { RemoteSecretCache, SecretNameMatching, type SecretValueSink } from '@runsecure/hkdfguard-cache';
+import { InvalidSecretDataError, RemoteSecretCache, SecretNameMatching, type SecretValueSink } from '@runsecure/hkdfguard-cache';
 import type { Logger } from '@runsecure/hkdfguard-diagnostics';
 import { SecretCapture } from './capture.js';
 
@@ -121,6 +121,13 @@ export class AwsSecretsManagerSecretCache extends RemoteSecretCache {
     // Decoded from "", so empty; zeroed whatever it holds.
     const binary = (output as { SecretBinary?: unknown } | undefined)?.SecretBinary;
     if (binary instanceof Uint8Array) wipe(binary);
+    // The value is already in the sink; throwing here discards it, since a fetch's values are kept
+    // only once it returns. Names are exact in Secrets Manager, and this cache asks by name.
+    const answered = (output as { Name?: unknown } | undefined)?.Name;
+    if (answered !== name) {
+      throw new InvalidSecretDataError(`Secrets Manager answered a request for secret '${name}' with `
+        + `${typeof answered === 'string' ? `'${answered}'` : 'no name'}.`);
+    }
   }
 }
 

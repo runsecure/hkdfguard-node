@@ -174,6 +174,7 @@ function readObject(reader: JsonReader, path: readonly string[], target: Target)
   while (reader.read() && reader.token() === JsonToken.PropertyName) {
     if (path.length > 0) {
       const isParent = reader.valueTextEquals(path[0]!);
+      if (!isParent) refuseOtherCase(reader, path[0]!);
       reader.read();
       if (isParent && reader.token() === JsonToken.StartObject) readObject(reader, path.slice(1), target);
       else reader.skip();
@@ -187,6 +188,10 @@ function readObject(reader: JsonReader, path: readonly string[], target: Target)
 function readProperty(reader: JsonReader, target: Target): void {
   const isText = reader.valueTextEquals(target.textProperty!);
   const isBase64 = !isText && target.base64Property !== undefined && reader.valueTextEquals(target.base64Property);
+  if (!isText && !isBase64) {
+    refuseOtherCase(reader, target.textProperty!);
+    if (target.base64Property !== undefined) refuseOtherCase(reader, target.base64Property);
+  }
   reader.read();
 
   if (!(isText || isBase64) || reader.token() !== JsonToken.String) {
@@ -200,6 +205,17 @@ function readProperty(reader: JsonReader, target: Target): void {
     target.handedOver = true;
   }
   target.secrets.push([reader.tokenStart, reader.bytesConsumed]);
+}
+
+// A property name that is an expected one in another case ("secretString" for "SecretString") is
+// refused: matched exactly, it would be passed over, and an SDK that matches names ignoring case
+// would read the secret from it into a string. No store sends one, so it means the body isn't what
+// this was written for. Only the expected name is quoted: the one found isn't decoded.
+function refuseOtherCase(reader: JsonReader, expected: string): void {
+  if (reader.valueTextEqualsIgnoringAsciiCase(expected)) {
+    throw new InvalidSecretDataError(`The response body has a property that differs from '${expected}' only in case; `
+      + 'refusing it rather than leave a secret in it unprotected.');
+  }
 }
 
 function handOver(reader: JsonReader, isBase64: boolean, sink: SecretValueSink): void {

@@ -68,7 +68,11 @@ one and the application calls `allowMacUserInstall()` from
 `@runsecure/hkdfguard-native-interop` before it first uses the library. That is for a
 developer machine: another process of your account could replace a library in your home folder as
 it is loaded. Its home folder is your account's, from the account database; setting `$HOME` doesn't
-move it. Either install must be version 0.9.4 or later.)
+move it. Either install must be version 0.9.4 or later.) When it loads the library,
+`@runsecure/hkdfguard-native-interop` also asks Apple's servers whether the signing certificate or
+the notarization has been revoked; only a definite revocation stops the load, and an offline host
+still starts. Don't add an ACL entry (`chmod +a`) that lets anyone else write to the install's
+folders: the loader refuses it as it would a group- or world-writable folder.
 
 > **TODO (maintainer):** give the package's file name and where to download it.
 

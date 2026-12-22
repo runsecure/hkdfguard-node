@@ -1,6 +1,6 @@
 import { SecretClient, type SecretClientOptions } from '@azure/keyvault-secrets';
 import { HkdfGuardError, InvalidArgumentError, type KeyRing } from '@runsecure/hkdfguard-abstractions';
-import { RemoteSecretCache, SecretNameMatching, type SecretValueSink } from '@runsecure/hkdfguard-cache';
+import { InvalidSecretDataError, RemoteSecretCache, SecretNameMatching, type SecretValueSink } from '@runsecure/hkdfguard-cache';
 import type { Logger } from '@runsecure/hkdfguard-diagnostics';
 import { Capture, captureWithin, secretCapturePolicy } from './capture.js';
 
@@ -114,8 +114,9 @@ export class AzureKeyVaultSecretCache extends RemoteSecretCache {
     // The value reaches the sink through the capture policy; what SecretClient returns holds it
     // blanked, so it isn't read here.
     const capture = new Capture(sink);
+    let secret: { name?: unknown; properties?: { id?: unknown } } | undefined;
     try {
-      await captureWithin(capture, () => this.#client.getSecret(name, { abortSignal: signal }));
+      secret = await captureWithin(capture, () => this.#client.getSecret(name, { abortSignal: signal }));
     } catch (error) {
       // Missing - Key Vault's own SecretNotFound, nothing handed over. Any other 404 (a proxy, a wrong
       // vault URL path) is a fault to report, not "no such secret", which would let a collection fall
@@ -125,6 +126,14 @@ export class AzureKeyVaultSecretCache extends RemoteSecretCache {
     }
     if (!capture.captured) {
       throw new HkdfGuardError('ERR_HKDFGUARD_INVALID_STATE', 'Key Vault\'s response didn\'t pass through the cache\'s capture policy.');
+    }
+    // The value is already in the sink; throwing here discards it, since a fetch's values are kept
+    // only once it returns. Key Vault's names ignore case, so the answer may differ in case only.
+    const answered = typeof secret?.name === 'string' && secret.name !== '' ? secret.name : undefined;
+    if (answered === undefined || answered.toLowerCase() !== name.toLowerCase()) {
+      const id = typeof secret?.properties?.id === 'string' ? secret.properties.id : undefined;
+      throw new InvalidSecretDataError(`Key Vault answered a request for secret '${name}' with `
+        + `${answered !== undefined ? `'${answered}'` : id === undefined ? 'no id' : `the id '${id}'`}.`);
     }
   }
 }

@@ -137,6 +137,25 @@ describe('Linux environment', () => {
     assert.deepEqual(linuxReadEnvironment({ LD_PRELOAD: 'x.so' }, new Uint8Array(0)).get('LD_PRELOAD'), ['x.so']);
   });
 
+  it('refuses a linker variable that is not valid UTF-8, never quoting it, and ignores other variables', () => {
+    const bytes = (...parts: (string | number[])[]) => Uint8Array.from(parts.flatMap((p) => typeof p === 'string' ? [...new TextEncoder().encode(p)] : p));
+    // /opt/\xff/lib: decoded lossily it is /opt/\ufffd/lib, which doesn't exist, and so used to pass.
+    for (const name of ['LD_LIBRARY_PATH', 'LD_PRELOAD', 'LD_AUDIT']) {
+      const environ = bytes('PATH=/usr/bin\0', `${name}=/opt/`, [0xff], '/lib\0');
+      assert.throws(() => linuxReadEnvironment({}, environ), (e: unknown) =>
+        e instanceof UntrustedError && e.message.includes(name) && e.message.includes('not valid UTF-8') && !e.message.includes('/opt/'));
+    }
+    for (const name of ['LD_LIBRARY_PATH', 'LD_PRELOAD', 'GLIBC_TUNABLES']) {
+      untrusted(() => linuxListingEnvironment(bytes(`${name}=`, [0xc3, 0x28], '\0')), name);
+    }
+    // Another variable that isn't UTF-8, or one whose name only starts like a linker variable, is never decoded.
+    const others = bytes('HOME=', [0xff, 0xfe], '\0LD_LIBRARY_PATHX=', [0xff], '\0LD_LIBRARY_PATH=/usr/lib\0');
+    assert.deepEqual(linuxReadEnvironment({}, others).get('LD_LIBRARY_PATH'), ['/usr/lib']);
+    assert.deepEqual(linuxListingEnvironment(others), { LD_LIBRARY_PATH: '/usr/lib' });
+    // A valid non-ASCII path is kept as it is.
+    assert.deepEqual(linuxReadEnvironment({}, block('LD_LIBRARY_PATH=/opt/bibliothèque')).get('LD_LIBRARY_PATH'), ['/opt/bibliothèque']);
+  });
+
   it("refuses the load when the startup environment can't be read, rather than using the current one", () => {
     const startup = block('LD_PRELOAD=/opt/pre.so');
     assert.equal(linuxStartupEnvironment(() => startup), startup);

@@ -99,7 +99,7 @@ export function apiBase(address: string, carries: string, options?: { allowUnenc
 // `address` as a message may quote it: without a query or fragment, and without whatever precedes
 // the last '@' after its scheme - user info, however malformed. A password or a token put in an
 // address by mistake is refused, but never repeated.
-function withoutSecrets(address: string): string {
+export function withoutSecrets(address: string): string {
   let shown = address.split(/[?#]/, 1)[0]!;
   const authority = shown.indexOf('//') + 2;
   const at = shown.lastIndexOf('@');

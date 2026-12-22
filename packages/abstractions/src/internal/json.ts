@@ -126,12 +126,25 @@ export class JsonReader {
 
   /** Whether the string or property name just read is, unescaped, exactly `text` - for matching property names, never secrets. */
   valueTextEquals(text: string): boolean {
+    return this.#compareText(text, equalBytes);
+  }
+
+  /**
+   * Whether the string or property name just read is, unescaped, `text` with ASCII letters in any
+   * case - for refusing a property name that differs from an expected one only in case, never for
+   * secrets. Bytes outside ASCII must match exactly.
+   */
+  valueTextEqualsIgnoringAsciiCase(text: string): boolean {
+    return this.#compareText(text, equalBytesIgnoringAsciiCase);
+  }
+
+  #compareText(text: string, equal: (a: Uint8Array, b: Uint8Array) => boolean): boolean {
     const expected = encoder.encode(text);
-    if (!this.#valueEscaped) return equalBytes(this.#json.subarray(this.#valueStart, this.#valueEnd), expected);
+    if (!this.#valueEscaped) return equal(this.#json.subarray(this.#valueStart, this.#valueEnd), expected);
 
     const unescaped = new Uint8Array(this.valueLength);
     try {
-      return equalBytes(unescaped.subarray(0, this.copyString(unescaped)), expected);
+      return equal(unescaped.subarray(0, this.copyString(unescaped)), expected);
     } finally {
       wipe(unescaped);
     }
@@ -418,5 +431,13 @@ function writeUtf8(c: number, destination: Uint8Array, written: number): number 
 function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+const asciiLower = (byte: number): number => (byte >= 0x41 && byte <= 0x5a ? byte + 0x20 : byte);
+
+function equalBytesIgnoringAsciiCase(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (asciiLower(a[i]!) !== asciiLower(b[i]!)) return false;
   return true;
 }

@@ -481,6 +481,18 @@ describe('AzureKeyVaultSecretCache: fetching and caching', () => {
     assert.equal(await decryptString(cache, 'item'), 'value');
   });
 
+  it('refuses a response for another secret, keeping nothing, but accepts the name in another case', async (t) => {
+    const vault = await FakeKeyVault.start(t);
+    const cache = create(vault);
+    vault.rawBody = `{"value":"s3cret","id":"${VAULT}/secrets/other/0123456789abcdef0123456789abcdef"}`;
+    await assert.rejects(cache.decrypt('item', new Uint8Array(16)), (e: unknown) => e instanceof InvalidSecretDataError
+      && e.message === "Key Vault answered a request for secret 'item' with 'other'.");
+
+    // Key Vault's names ignore case: its answer for 'item' may name 'ITEM'.
+    vault.rawBody = `{"value":"right","id":"${VAULT}/secrets/ITEM/0123456789abcdef0123456789abcdef"}`;
+    assert.equal(await decryptString(cache, 'item'), 'right');
+  });
+
   it('propagates a credential failure', async (t) => {
     const vault = await FakeKeyVault.start(t);
     const failure = new Error('no token');

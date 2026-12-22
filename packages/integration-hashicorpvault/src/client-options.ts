@@ -163,14 +163,14 @@ export const VaultClientOptions = {
     // Later variables win, as in vault-client-go.
     for (const name of ['VAULT_ADDR', 'VAULT_AGENT_ADDR']) {
       const address = value(name);
-      if (address !== undefined) settings.address = parse(name, address, parseAddress);
+      if (address !== undefined) settings.address = parse(name, address, parseAddress, 'an absolute URI such as https://vault.example.com:8200');
     }
     const timeout = value('VAULT_CLIENT_TIMEOUT');
-    if (timeout !== undefined) settings.requestTimeoutMs = parse('VAULT_CLIENT_TIMEOUT', timeout, parseGoDuration);
+    if (timeout !== undefined) settings.requestTimeoutMs = parse('VAULT_CLIENT_TIMEOUT', timeout, parseGoDuration, GO_DURATION);
     const rateLimit = value('VAULT_RATE_LIMIT');
-    if (rateLimit !== undefined) settings.rateLimiter = parse('VAULT_RATE_LIMIT', rateLimit, parseRateLimit);
+    if (rateLimit !== undefined) settings.rateLimiter = parse('VAULT_RATE_LIMIT', rateLimit, parseRateLimit, 'a rate, optionally followed by \':\' and a burst, such as 10 or 10.5:20');
     const disableRedirects = value('VAULT_DISABLE_REDIRECTS');
-    if (disableRedirects !== undefined && parse('VAULT_DISABLE_REDIRECTS', disableRedirects, parseGoBool)) settings.followRedirects = false;
+    if (disableRedirects !== undefined && parse('VAULT_DISABLE_REDIRECTS', disableRedirects, parseGoBool, GO_BOOL)) settings.followRedirects = false;
     const namespace = value('VAULT_NAMESPACE');
     if (namespace !== undefined) {
       if (!isValidNamespace(namespace)) throw new RangeError('VAULT_NAMESPACE contains non-printable characters.');
@@ -184,7 +184,7 @@ export const VaultClientOptions = {
 
     const tls: { -readonly [K in keyof VaultTlsOptions]: VaultTlsOptions[K] } = {};
     const skipVerify = value('VAULT_SKIP_VERIFY');
-    if (skipVerify !== undefined) tls.insecureSkipVerify = parse('VAULT_SKIP_VERIFY', skipVerify, parseGoBool);
+    if (skipVerify !== undefined) tls.insecureSkipVerify = parse('VAULT_SKIP_VERIFY', skipVerify, parseGoBool, GO_BOOL);
     const files = [['VAULT_CACERT', 'serverCertificateFile'], ['VAULT_CAPATH', 'serverCertificateDirectory'],
       ['VAULT_CLIENT_CERT', 'clientCertificateFile'], ['VAULT_CLIENT_KEY', 'clientCertificateKeyFile']] as const;
     for (const [variable, option] of files) {
@@ -199,11 +199,11 @@ export const VaultClientOptions = {
 
     const retry: { -readonly [K in keyof VaultRetryOptions]: VaultRetryOptions[K] } = {};
     const waitMin = value('VAULT_RETRY_WAIT_MIN');
-    if (waitMin !== undefined) retry.retryWaitMinMs = parse('VAULT_RETRY_WAIT_MIN', waitMin, parseGoDuration);
+    if (waitMin !== undefined) retry.retryWaitMinMs = parse('VAULT_RETRY_WAIT_MIN', waitMin, parseGoDuration, GO_DURATION);
     const waitMax = value('VAULT_RETRY_WAIT_MAX');
-    if (waitMax !== undefined) retry.retryWaitMaxMs = parse('VAULT_RETRY_WAIT_MAX', waitMax, parseGoDuration);
+    if (waitMax !== undefined) retry.retryWaitMaxMs = parse('VAULT_RETRY_WAIT_MAX', waitMax, parseGoDuration, GO_DURATION);
     const maxRetries = value('VAULT_MAX_RETRIES');
-    if (maxRetries !== undefined) retry.retryMax = parse('VAULT_MAX_RETRIES', maxRetries, parseInteger);
+    if (maxRetries !== undefined) retry.retryMax = parse('VAULT_MAX_RETRIES', maxRetries, parseInteger, 'an integer');
     if (Object.keys(retry).length > 0) settings.retry = retry;
     return settings;
   },
@@ -305,12 +305,16 @@ function checkHeader(name: unknown, value: unknown, allowVault: boolean): void {
   if (typeof value !== 'string' || !/^[\x20-\x7e\t]*$/.test(value)) throw new RangeError(`The header '${name}' has a value that can't be sent.`);
 }
 
-function parse<T>(name: string, value: string, parser: (value: string) => T): T {
+const GO_DURATION = "a Go duration such as 30s, 1m30s or 500ms";
+const GO_BOOL = 'a boolean: 1, t, T, TRUE, true, True, 0, f, F, FALSE, false or False';
+
+// An environment variable's value, converted. A value that can't be is never quoted, nor the
+// parser's error chained, which may quote it: a variable such as VAULT_ADDR can hold a credential.
+function parse<T>(name: string, value: string, parser: (value: string) => T, expected: string): T {
   try {
     return parser(value);
-  } catch (error) {
-    throw new RangeError(`Configuration error: could not convert the ${name} environment variable's value '${value}': ${(error as Error).message}`,
-      { cause: error });
+  } catch {
+    throw new RangeError(`Configuration error: could not convert the ${name} environment variable's value: expected ${expected}.`);
   }
 }
 

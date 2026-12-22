@@ -253,6 +253,21 @@ describe('AwsSecretsManagerSecretPipelineWriter', () => {
     });
   }
 
+  for (const [body, answered] of [
+    ['{"Name":"other","SecretString":"s3cret"}', "'other'"],
+    ['{"Name":"ITEM","SecretString":"s3cret"}', "'ITEM'"],
+    ['{"SecretString":"s3cret"}', 'no name'],
+  ] as const) {
+    it(`refuses a response for another secret, keeping nothing: ${body}`, async (t) => {
+      const { aws, create } = setUp(t);
+      aws.rawBody = body;
+      const writer = create(['item']);
+      await assert.rejects(writer.pullSecrets(), (e: unknown) => e instanceof InvalidSecretDataError
+        && e.message === `Secrets Manager answered a request for secret 'item' with ${answered}.`);
+      assert.equal(writer.protectedSecrets.size, 0);
+    });
+  }
+
   it('refuses a client whose send never runs the command\'s middleware', async (t) => {
     const { protector } = setUp(t);
     const canned: GetSecretValueClient = { send: async () => ({ SecretString: 's3cret' }) };

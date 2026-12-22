@@ -3,9 +3,9 @@ import { describe, it } from 'node:test';
 import { NotInstalledError, UnsupportedPlatformError, UntrustedError } from './errors.js';
 import {
   MAC_CODE_REQUIREMENT, MAC_REFUSED_DYLD_VARIABLES, MAC_SYSTEM_DIRECTORY, MAC_SYSTEM_PATH, MAC_TEAM_ID, macChoosePath, macParentOf, macRefuseShadowing,
-  macRequireSupportedPlatform, macUserPath, macVerifyLoadedImage, macVerifyLocation, macVerifySignature, PROBE_EXPORT,
+  macRequireSupportedPlatform, macRevocationRefuses, macUserPath, macVerifyLoadedImage, macVerifyLocation, macVerifyNotRevoked, macVerifySignature, PROBE_EXPORT,
 } from './macpolicy.js';
-import { ENOENT, ENOTDIR, FileType, type FileStatus } from './unixpath.js';
+import { ENOENT, ENOTDIR, FileType, type AclWriteGrant, type FileStatus } from './unixpath.js';
 
 const ROOT = 0, USER = 501, OTHER_USER = 502, WHEEL = 0, ADMIN = 80, STAFF = 20;
 const HOME = '/Users/dev';
@@ -149,6 +149,36 @@ describe('macOS path integrity', () => {
     untrusted(() => verify(group, macUserPath(HOME), USER_OWNERS), 'writable by group 20');
   });
 
+  it('refuses an ACL entry that lets anyone but the owners change a component', () => {
+    const withGrant = (fs: Map<string, FileStatus>, path: string, ...grants: AclWriteGrant[]) => {
+      fs.set(path, { ...fs.get(path)!, aclWriteGrants: grants });
+      return fs;
+    };
+    for (const path of [MAC_SYSTEM_PATH, MAC_SYSTEM_DIRECTORY, '/Library']) {
+      untrusted(() => verify(withGrant(systemInstall(), path, { kind: 'user', id: OTHER_USER }), MAC_SYSTEM_PATH, SYSTEM_OWNERS), `'${path}'`, 'uid 502', 'chmod -a');
+      untrusted(() => verify(withGrant(systemInstall(), path, { kind: 'group', id: STAFF }), MAC_SYSTEM_PATH, SYSTEM_OWNERS), 'group 20');
+      untrusted(() => verify(withGrant(systemInstall(), path, { kind: 'unknown', id: -1 }), MAC_SYSTEM_PATH, SYSTEM_OWNERS), 'an unresolvable principal');
+    }
+    // The current user is no owner of a system install.
+    untrusted(() => verify(withGrant(systemInstall(), MAC_SYSTEM_PATH, { kind: 'user', id: USER }), MAC_SYSTEM_PATH, SYSTEM_OWNERS), 'uid 501');
+    // Administrators only on the system directories above an install, as for group-write.
+    untrusted(() => verify(withGrant(systemInstall(), MAC_SYSTEM_DIRECTORY, { kind: 'group', id: ADMIN }), MAC_SYSTEM_PATH, SYSTEM_OWNERS), 'group 80');
+    untrusted(() => verify(withGrant(userInstall(), `${HOME}/.hkdfguard`, { kind: 'user', id: OTHER_USER }), macUserPath(HOME), USER_OWNERS), 'uid 502');
+  });
+
+  it('accepts an ACL grant to an owner, or to administrators on the system directories above an install', () => {
+    const fs = systemInstall();
+    fs.set(MAC_SYSTEM_PATH, { ...fs.get(MAC_SYSTEM_PATH)!, aclWriteGrants: [{ kind: 'user', id: ROOT }] });
+    for (const directory of ['/', '/Library', '/Library/Application Support']) {
+      fs.set(directory, { ...fs.get(directory)!, aclWriteGrants: [{ kind: 'group', id: ADMIN }, { kind: 'group', id: WHEEL }] });
+    }
+    verify(fs, MAC_SYSTEM_PATH, SYSTEM_OWNERS);
+    const users = userInstall();
+    users.set(`${HOME}/.hkdfguard/v1`, { ...users.get(`${HOME}/.hkdfguard/v1`)!, aclWriteGrants: [{ kind: 'user', id: USER }] });
+    users.set('/Users', { ...users.get('/Users')!, aclWriteGrants: [{ kind: 'group', id: ADMIN }] });
+    verify(users, macUserPath(HOME), USER_OWNERS);
+  });
+
   it('lets only the system directories above an install be wheel- or admin-writable', () => {
     const staffWritable = systemInstall();
     staffWritable.set('/Library/Application Support', dir(ROOT, STAFF, 0o775));
@@ -206,6 +236,24 @@ describe('macOS code signature and dyld', () => {
     macVerifySignature('/x.dylib', (_, requirement) => { checked = requirement; return 0; });
     assert.equal(checked, MAC_CODE_REQUIREMENT);
     for (const status of [-67050, -67062]) untrusted(() => macVerifySignature('/x.dylib', () => status), 'MFW3T8R8J3', String(status));
+  });
+
+  it('refuses a definite revocation, passing the requirement to the check', () => {
+    // errSecCertificateRevoked, errSecCSRevokedNotarization, CSSMERR_TP_CERT_REVOKED
+    for (const status of [-67820, -66992, -2147409652]) {
+      let checked = '';
+      untrusted(() => macVerifyNotRevoked('/x.dylib', (_, requirement) => { checked = requirement; return status; }), 'revoked', String(status));
+      assert.equal(checked, MAC_CODE_REQUIREMENT);
+      assert.ok(macRevocationRefuses(status));
+    }
+  });
+
+  it('lets the load continue when revocation cannot be established', () => {
+    // success; errSecIncompleteCertRevocationCheck; errSecNetworkFailure; anything else (the first pass decided validity)
+    for (const status of [0, -67635, -67636, -67050, -1]) {
+      assert.doesNotThrow(() => macVerifyNotRevoked('/x.dylib', () => status));
+      assert.ok(!macRevocationRefuses(status));
+    }
   });
 
   it('refuses any dyld search path, fallback ones included, whatever it holds; and reads only the variables it checks', () => {

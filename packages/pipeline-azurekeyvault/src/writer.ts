@@ -106,8 +106,8 @@ export class AzureKeyVaultSecretPipelineWriter extends SecretPipelineWriter {
   /**
    * @throws RestError (rejecting) any Key Vault failure but 404 (access denied, a disabled secret, the
    *   vault unreachable); a credential that can't get a token rejects with its own error
-   * @throws InvalidSecretDataError (rejecting) the response isn't Key Vault's JSON, or a JSON object
-   *   value holds a key twice
+   * @throws InvalidSecretDataError (rejecting) the response isn't Key Vault's JSON or its id names
+   *   another secret, or a JSON object value holds a key twice
    */
   protected override async readSecret(name: string, requests: readonly SecretRequest[], values: Map<string, string>, signal?: AbortSignal): Promise<void> {
     // Filled by the client's capture policy, from the body in a buffer of the library's own, once
@@ -115,7 +115,7 @@ export class AzureKeyVaultSecretPipelineWriter extends SecretPipelineWriter {
     const read = new Map<string, string>();
     const capture = new Capture((buffer, length) => {
       read.clear();
-      this.#protectValues(buffer, length, requests, read);
+      this.#protectValues(buffer, length, name, requests, read);
     });
     try {
       await captureWithin(capture, () => this.#client.getSecret(name, { abortSignal: signal }));
@@ -130,14 +130,22 @@ export class AzureKeyVaultSecretPipelineWriter extends SecretPipelineWriter {
     for (const [fileName, value] of read) values.set(fileName, value);
   }
 
-  // Encrypts the top-level value of a Get Secret body, and each requested key it holds.
-  #protectValues(body: Uint8Array, length: number, requests: readonly SecretRequest[], values: Map<string, string>): void {
+  // Encrypts the top-level value of a Get Secret body, and each requested key it holds, keeping them
+  // only if the body's id shows it answers the request for name.
+  #protectValues(body: Uint8Array, length: number, name: string, requests: readonly SecretRequest[], values: Map<string, string>): void {
     const reader = new JsonReader(body, length);
     try {
       if (!SecretPipelineWriter.startsObject(reader)) throw new InvalidSecretDataError("The response body isn't a JSON object.");
 
       let protectedOnce = false;
+      let id: string | undefined;
       while (SecretPipelineWriter.nextProperty(reader)) {
+        if (reader.valueTextEquals('id')) {
+          reader.read();
+          id = reader.token() === JsonToken.String ? reader.getString() : undefined;
+          reader.skip();
+          continue;
+        }
         const isValue = reader.valueTextEquals('value');
         reader.read();
         if (!isValue || reader.token() !== JsonToken.String) {
@@ -155,6 +163,13 @@ export class AzureKeyVaultSecretPipelineWriter extends SecretPipelineWriter {
           wipe(text);
         }
       }
+
+      // The values are encrypted already; dropping them keeps them from being written under name.
+      const answered = secretNameOf(id);
+      if (answered === undefined || answered.toLowerCase() !== name.toLowerCase()) {
+        values.clear();
+        throw new InvalidSecretDataError(`Key Vault answered a request for secret '${name}' with ${describeAnswered(answered, id)}.`);
+      }
     } catch (error) {
       // Never chained, and never quoting the byte rejected, which may be in the secret.
       if (error instanceof MalformedJsonError) {
@@ -163,6 +178,30 @@ export class AzureKeyVaultSecretPipelineWriter extends SecretPipelineWriter {
       throw error;
     }
   }
+}
+
+/**
+ * The secret's name in a Get Secret id - https://<vault>/secrets/<name>[/<version>] - as SecretClient
+ * reads it; undefined if there's no id or it isn't a secret's. Key Vault's names ignore case, so the
+ * answer may differ from the request in case only.
+ */
+function secretNameOf(id: string | undefined): string | undefined {
+  if (id === undefined) return undefined;
+  let url: URL;
+  try {
+    url = new URL(id);
+  } catch {
+    return undefined;
+  }
+  const segments = url.pathname.split('/').filter((s) => s !== '');
+  if ((segments.length !== 2 && segments.length !== 3) || segments[0]!.toLowerCase() !== 'secrets') return undefined;
+  return decodeURIComponent(segments[1]!);
+}
+
+/** How a refused answer is named: its secret's name, else its id, else none. */
+function describeAnswered(answered: string | undefined, id: string | undefined): string {
+  if (answered !== undefined) return `'${answered}'`;
+  return id === undefined ? 'no id' : `the id '${id}'`;
 }
 
 // A copy of the caller's client options, with the capture policy after every per-retry policy of theirs.

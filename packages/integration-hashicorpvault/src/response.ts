@@ -213,33 +213,20 @@ export function readResponse<T>(body: Uint8Array, tokenProtector: DataProtector,
   }
 }
 
-/** How much of a body that isn't Vault's JSON a refusal's message quotes, in bytes. */
-export const MAX_QUOTED_BODY_BYTES = 512;
-
 /**
  * The error a refusal is reported as: the errors `body` lists, as {"errors":[...]} or
- * {"error":"..."} - in its message as {@link quotedErrors} gives them, whole in its `errors`. A JSON object listing none - a KV v2 read of a deleted version answers 404 with
- * the secret's metadata, custom metadata included - is reported by its status alone: the message is
- * what reaches logs, and the body isn't Vault saying what went wrong. Anything else - a proxy's error
- * page, say - is quoted, at most {@link MAX_QUOTED_BODY_BYTES} of it. Either way the whole body is
- * kept in rawResponseBytes.
+ * {"error":"..."} - in its message as {@link quotedErrors} gives them, whole in its `errors`.
+ * Anything else - a JSON object listing none (a KV v2 read of a deleted version answers 404 with the
+ * secret's metadata, custom metadata included), or a proxy's error page - is reported by its status
+ * alone: the message is what reaches logs, and the body isn't Vault saying what went wrong and may
+ * hold a secret. The whole body is then kept in rawResponseBytes, for a caller to inspect.
  */
 export function responseError(status: number, body: Uint8Array, method: string, url: string): VaultResponseError {
   const reason = reasonPhrase(status);
   const errors = readVaultErrors(body);
   if (errors !== undefined && errors.length > 0) return new VaultResponseError(`${status}${reason}: ${quotedErrors(errors, ', ')}`, status, errors, undefined, method, url);
   const raw = body.length > 0 ? Uint8Array.from(body) : undefined;
-  const message = raw === undefined || errors !== undefined ? `${status}${reason}` : `${status}${reason}: ${quoted(raw)}`;
-  return new VaultResponseError(message, status, [], raw, method, url);
-}
-
-// The start of a body as text: at most MAX_QUOTED_BODY_BYTES, cut on a character boundary, saying how
-// long the whole was when it is cut.
-function quoted(body: Uint8Array): string {
-  if (body.length <= MAX_QUOTED_BODY_BYTES) return new TextDecoder().decode(body);
-  // stream: an incomplete last character is held back rather than shown as U+FFFD.
-  const start = new TextDecoder().decode(body.subarray(0, MAX_QUOTED_BODY_BYTES), { stream: true });
-  return `${start}... (${body.length} bytes)`;
+  return new VaultResponseError(`${status}${reason}`, status, [], raw, method, url);
 }
 
 /** " Not Found" for 404: the space and the status's reason, as Go's http.StatusText; "" for one without a name. */

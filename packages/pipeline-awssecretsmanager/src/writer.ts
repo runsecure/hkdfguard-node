@@ -108,7 +108,7 @@ export class AwsSecretsManagerSecretPipelineWriter extends SecretPipelineWriter 
    * @throws SecretsManagerServiceException (rejecting) any AWS failure but ResourceNotFoundException
    *   (access denied, a secret scheduled for deletion), or the SDK's own error (no credentials, AWS unreachable)
    * @throws InvalidSecretDataError (rejecting) the secret is a SecretBinary, the response isn't
-   *   Secrets Manager's JSON, or a key/value secret holds a key twice
+   *   Secrets Manager's JSON or names another secret, or a key/value secret holds a key twice
    */
   protected override async readSecret(name: string, requests: readonly SecretRequest[], values: Map<string, string>, signal?: AbortSignal): Promise<void> {
     // Filled by the command's capture, from the body in a buffer of the library's own, once per
@@ -117,7 +117,7 @@ export class AwsSecretsManagerSecretPipelineWriter extends SecretPipelineWriter 
     const command = new GetSecretValueCommand({ SecretId: name });
     const capture = new SecretCapture((buffer, length) => {
       read.clear();
-      this.#protectValues(buffer, length, requests, read);
+      this.#protectValues(buffer, length, name, requests, read);
     }, signal);
     capture.attachTo(command);
 
@@ -143,14 +143,22 @@ export class AwsSecretsManagerSecretPipelineWriter extends SecretPipelineWriter 
     for (const [fileName, value] of read) values.set(fileName, value);
   }
 
-  // Encrypts the top-level SecretString of a GetSecretValue body, and each requested key it holds.
-  #protectValues(body: Uint8Array, length: number, requests: readonly SecretRequest[], values: Map<string, string>): void {
+  // Encrypts the top-level SecretString of a GetSecretValue body, and each requested key it holds,
+  // keeping them only if the body's Name shows it answers the request for name.
+  #protectValues(body: Uint8Array, length: number, name: string, requests: readonly SecretRequest[], values: Map<string, string>): void {
     const reader = new JsonReader(body, length);
     try {
       if (!SecretPipelineWriter.startsObject(reader)) throw new InvalidSecretDataError("The response body isn't a JSON object.");
 
       let protectedOnce = false;
+      let answered: string | undefined;
       while (SecretPipelineWriter.nextProperty(reader)) {
+        if (reader.valueTextEquals('Name')) {
+          reader.read();
+          answered = reader.token() === JsonToken.String ? reader.getString() : undefined;
+          reader.skip();
+          continue;
+        }
         const isText = reader.valueTextEquals('SecretString');
         const isBinary = !isText && reader.valueTextEquals('SecretBinary');
         reader.read();
@@ -164,6 +172,10 @@ export class AwsSecretsManagerSecretPipelineWriter extends SecretPipelineWriter 
         this.#protectSecretString(reader, requests, values);
         protectedOnce = true;
       }
+
+      // Secrets Manager's names are case-sensitive, so the answer must match exactly. The values
+      // are encrypted already; dropping them keeps them from being written under name.
+      checkAnswered(name, answered, values);
     } catch (error) {
       // Never chained, and never quoting the byte rejected, which may be in the secret.
       if (error instanceof MalformedJsonError) {
@@ -183,6 +195,17 @@ export class AwsSecretsManagerSecretPipelineWriter extends SecretPipelineWriter 
     } finally {
       wipe(text);
     }
+  }
+}
+
+/**
+ * Refuses a response for another secret than `name`: Secrets Manager's names are exact, and the
+ * writer asks by name. `values`, already encrypted, are dropped first.
+ */
+function checkAnswered(name: string, answered: string | undefined, values: Map<string, string>): void {
+  if (answered !== name) {
+    values.clear();
+    throw new InvalidSecretDataError(`Secrets Manager answered a request for secret '${name}' with ${answered === undefined ? 'no name' : `'${answered}'`}.`);
   }
 }
 

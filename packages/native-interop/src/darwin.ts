@@ -4,7 +4,7 @@ import { UntrustedError } from './errors.js';
 import { BoundNativeLibrary } from './library.js';
 import {
   MAC_VERSION_READ_LIMIT, macChoosePath, macDylibCurrentVersion, macFormatVersion, macHomeFromAccount, macRefuseShadowing, macRequireMinimumVersion, macRequireSupportedPlatform,
-  macVerifyLoadedImage, macVerifyLocation, macVerifySignature, PROBE_EXPORT,
+  macVerifyLoadedImage, macVerifyLocation, macVerifyNotRevoked, macVerifySignature, PROBE_EXPORT,
 } from './macpolicy.js';
 import { nativeAddon } from './native.js';
 import { macStatusDescriptions } from './status.js';
@@ -26,13 +26,20 @@ export function errnoOf(error: unknown): number {
   return (code !== undefined ? (constants.errno as Record<string, number>)[code] : undefined) ?? -1;
 }
 
-function lstatStatus(path: string): FileStatus {
+/** lstat, plus who the path's extended ACL lets change it. */
+export function lstatStatus(path: string): FileStatus {
+  let status: FileStatus;
   try {
     const stat = lstatSync(path);
-    return statusFromMode(stat.uid, stat.gid, stat.mode);
+    status = statusFromMode(stat.uid, stat.gid, stat.mode);
   } catch (error) {
     throw new UntrustedError(`lstat('${path}') failed with errno ${errnoOf(error)}.`, { cause: error });
   }
+  const grants = nativeAddon().aclWriteGrants!(path);
+  if (typeof grants === 'number') {
+    throw new UntrustedError(`Could not read the access control list of '${path}' (errno ${grants}); refusing to load the HkdfGuard native library from a location whose writers can't be told.`);
+  }
+  return { ...status, aclWriteGrants: grants };
 }
 
 /**
@@ -48,6 +55,7 @@ export function loadDarwinLibrary(allowUserInstall: boolean): BoundNativeLibrary
   const { path, isSystem } = macChoosePath(unixProbe, macHomeFromAccount(native.accountHome!()), allowUserInstall);
   macVerifyLocation(path, lstatStatus, isSystem ? [0] : [0, process.geteuid!()]);
   macVerifySignature(path, native.checkCodeSignature!);
+  macVerifyNotRevoked(path, (file, requirement) => native.checkCodeSignature!(file, requirement, true));
   const start = readStart(path);
   macRequireMinimumVersion(path, start);
   const version = macFormatVersion(macDylibCurrentVersion(start));

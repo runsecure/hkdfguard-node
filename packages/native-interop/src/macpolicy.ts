@@ -1,5 +1,5 @@
 import { NotInstalledError, UnsupportedPlatformError, UntrustedError } from './errors.js';
-import { ENOENT, ENOTDIR, FileType, PERM_GROUP_WRITE, PERM_OTHER_WRITE, type FileStatus } from './unixpath.js';
+import { ENOENT, ENOTDIR, FileType, PERM_GROUP_WRITE, PERM_OTHER_WRITE, type AclWriteGrant, type FileStatus } from './unixpath.js';
 
 /*
  * The macOS loader's decisions, kept free of system calls (they are passed in) so they can be
@@ -21,8 +21,12 @@ import { ENOENT, ENOTDIR, FileType, PERM_GROUP_WRITE, PERM_OTHER_WRITE, type Fil
  *     writable by anyone but its owner - except that the system directories above an install
  *     (/, /Library, /Library/Application Support, /Users) may also be writable by the wheel or
  *     admin group when root owns them. Every component of a system install must be owned by root;
- *     of a user install, by root or the current user.
- *  3. Code signature. The file's signature must be valid and satisfy MAC_CODE_REQUIREMENT.
+ *     of a user install, by root or the current user. An extended ACL entry that lets anyone else
+ *     change a component refuses it too, as the same grant in the mode bits would; deny entries,
+ *     read-only grants and inherit-only entries don't.
+ *  3. Code signature. The file's signature must be valid and satisfy MAC_CODE_REQUIREMENT. A second
+ *     pass checks the signer's certificates and notarization for revocation with Apple's servers;
+ *     only a definite revocation refuses the load, so a host that can't reach them still starts.
  *     Its version - LC_ID_DYLIB's current_version, which the signature covers - must be at least
  *     MAC_MINIMUM_LIBRARY_VERSION, so an older genuine release can't be planted in its place. In a
  *     universal file every arm64 slice must meet it, since which of them dyld maps isn't decided
@@ -212,6 +216,19 @@ function macVerifyComponent(path: string, status: FileStatus, trustedOwners: rea
     && !(status.uid === 0 && ADMINISTRATIVE_GROUPS.includes(status.gid) && SHARED_SYSTEM_DIRECTORIES.includes(path))) {
     throw new UntrustedError(`'${path}' is writable by group ${status.gid}; the HkdfGuard native library is only loaded from a location only its owner can modify (administrators may also write only to the system directories above an install: ${SHARED_SYSTEM_DIRECTORIES.join(', ')}).`);
   }
+  // An extended ACL entry grants what the mode bits don't show; the same rule applies to it.
+  for (const grant of status.aclWriteGrants ?? []) {
+    const allowed = grant.kind === 'group'
+      ? ADMINISTRATIVE_GROUPS.includes(grant.id) && SHARED_SYSTEM_DIRECTORIES.includes(path)
+      : grant.kind === 'user' && trustedOwners.includes(grant.id);
+    if (!allowed) {
+      throw new UntrustedError(`'${path}' has an access control list entry that lets ${describeGrant(grant)} change it; the HkdfGuard native library is only loaded from a location only its owner can modify. Remove the entry (chmod -a).`);
+    }
+  }
+}
+
+function describeGrant(grant: AclWriteGrant): string {
+  return grant.kind === 'unknown' ? 'an unresolvable principal' : grant.kind === 'group' ? `group ${grant.id}` : `uid ${grant.id}`;
 }
 
 /** Requires a valid signature satisfying MAC_CODE_REQUIREMENT; `checkSignature` returns 0 or the failing OSStatus. */
@@ -219,6 +236,32 @@ export function macVerifySignature(path: string, checkSignature: (path: string, 
   const status = checkSignature(path, MAC_CODE_REQUIREMENT);
   if (status !== 0) {
     throw new UntrustedError(`'${path}' is not validly signed by the HkdfGuard team (${MAC_TEAM_ID}); code signature check failed with OSStatus ${status}.`);
+  }
+}
+
+/** errSecCertificateRevoked: a certificate in the signer's chain was revoked. */
+export const MAC_CERTIFICATE_REVOKED = -67820;
+/** errSecCSRevokedNotarization: Apple's notarization service reports the code revoked. */
+export const MAC_NOTARIZATION_REVOKED = -66992;
+/** CSSMERR_TP_CERT_REVOKED: the same verdict as the older trust policy reports it. */
+export const MAC_TRUST_POLICY_CERTIFICATE_REVOKED = -2147409652;
+
+/** Whether a revocation pass that returned `status` refuses the load: only a definite revocation does. */
+export function macRevocationRefuses(status: number): boolean {
+  return status === MAC_CERTIFICATE_REVOKED || status === MAC_NOTARIZATION_REVOKED || status === MAC_TRUST_POLICY_CERTIFICATE_REVOKED;
+}
+
+/**
+ * The revocation pass, run after {@link macVerifySignature}: the signature check again with
+ * kSecCSEnforceRevocationChecks (`checkWithRevocation` returns its OSStatus). The load is refused
+ * only when macOS definitively reports the signing certificate, or the notarization, revoked. Any
+ * other result - success, the revocation servers unreachable, an incomplete check - lets it
+ * continue, so a host with no network still starts; the first pass already decided validity.
+ */
+export function macVerifyNotRevoked(path: string, checkWithRevocation: (path: string, requirement: string) => number): void {
+  const status = checkWithRevocation(path, MAC_CODE_REQUIREMENT);
+  if (macRevocationRefuses(status)) {
+    throw new UntrustedError(`'${path}' is signed with a certificate, or notarized under a ticket, that has been revoked (OSStatus ${status}); refusing to load it. Install a current release.`);
   }
 }
 

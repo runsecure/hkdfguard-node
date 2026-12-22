@@ -13,7 +13,9 @@
  *     on every platform. Only ever called when the application asks for it.
  *   - symbolImagePath (Unix): which file the dynamic linker mapped an export from (dladdr).
  *   - loadedPath (Linux): which file an already-loaded soname is bound to (RTLD_NOLOAD + dlinfo).
- *   - checkCodeSignature / productVersion (macOS): SecStaticCodeCheckValidity; kern.osproductversion.
+ *   - checkCodeSignature / productVersion (macOS): SecStaticCodeCheckValidity (optionally with
+ *     kSecCSEnforceRevocationChecks); kern.osproductversion.
+ *   - aclWriteGrants (macOS): who a path's extended ACL lets change it (acl_get_link_np).
  *   - accountHome (macOS): the effective user's home from the account database (getpwuid_r).
  *   - programFilesPath / fileAttributes / securityDescriptor / describeSid / verifiedSigner (Windows):
  *     the known folder, reparse-point attributes, owner and DACL, account names, and the signer of the
@@ -52,8 +54,11 @@
 #include <Security/Security.h>
 #include <sys/sysctl.h>
 #include <errno.h>
+#include <membership.h>
 #include <pwd.h>
+#include <sys/acl.h>
 #include <unistd.h>
+#include <uuid/uuid.h>
 #endif
 #endif
 
@@ -802,12 +807,32 @@ static napi_value loaded_path(napi_env env, napi_callback_info info) {
 /* --- macOS --------------------------------------------------------------------------------------- */
 
 #if defined(__APPLE__)
-/* checkCodeSignature(path, requirement): 0 (errSecSuccess) when the signature is valid for every
- * architecture under strict validation and satisfies requirement, else the failing OSStatus. */
+/* checkCodeSignature(path, requirement, enforceRevocation?): 0 (errSecSuccess) when the signature
+ * is valid for every architecture under strict validation and satisfies requirement, else the
+ * failing OSStatus. With enforceRevocation true, also kSecCSEnforceRevocationChecks: the signer's
+ * certificates are checked for revocation with Apple's servers, whatever the user's preference;
+ * which of the results that brings refuse the load is the caller's to decide. */
 static napi_value check_code_signature(napi_env env, napi_callback_info info) {
-  size_t argc = 2;
-  napi_value argv[2];
+  size_t argc = 3;
+  napi_value argv[3];
   CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+  if (argc < 2) {
+    napi_throw_type_error(env, NULL, "checkCodeSignature(path, requirement, enforceRevocation?)");
+    return NULL;
+  }
+  bool enforce_revocation = false;
+  if (argc >= 3) {
+    napi_valuetype type;
+    CHECK(napi_typeof(env, argv[2], &type));
+    if (type == napi_boolean) {
+      CHECK(napi_get_value_bool(env, argv[2], &enforce_revocation));
+    } else if (type != napi_undefined) {
+      napi_throw_type_error(env, NULL, "enforceRevocation must be a boolean");
+      return NULL;
+    }
+  }
+  SecCSFlags flags = kSecCSCheckAllArchitectures | kSecCSStrictValidate;
+  if (enforce_revocation) flags |= kSecCSEnforceRevocationChecks;
   char* path = utf8_arg(env, argv[0]);
   if (path == NULL) return NULL;
   char* requirement_text = utf8_arg(env, argv[1]);
@@ -833,7 +858,7 @@ static napi_value check_code_signature(napi_env env, napi_callback_info info) {
   }
   status = SecRequirementCreateWithString(requirement_string, kSecCSDefaultFlags, &requirement);
   if (status != errSecSuccess) goto done;
-  status = SecStaticCodeCheckValidity(code, kSecCSCheckAllArchitectures | kSecCSStrictValidate, requirement);
+  status = SecStaticCodeCheckValidity(code, flags, requirement);
 
 done:
   if (requirement != NULL) CFRelease(requirement);
@@ -853,6 +878,95 @@ static napi_value product_version(napi_env env, napi_callback_info info) {
   if (sysctlbyname("kern.osproductversion", version, &length, NULL, 0) != 0) version[0] = '\0';
   version[sizeof version - 1] = '\0';
   return js_string(env, version);
+}
+
+/* The rights an extended ACL entry can grant that change a file or directory, what is in it, or
+ * who may: write data or add a file, append or add a subdirectory, delete, delete a child, write
+ * attributes or extended attributes, write the ACL and mode, change the owner. */
+static const acl_perm_t ACL_WRITE_RIGHTS[] = {
+  ACL_WRITE_DATA, ACL_APPEND_DATA, ACL_DELETE, ACL_DELETE_CHILD, ACL_WRITE_ATTRIBUTES, ACL_WRITE_EXTATTRIBUTES, ACL_WRITE_SECURITY,
+  ACL_CHANGE_OWNER,
+};
+
+/* aclWriteGrants(path): every principal an allow entry of path's own extended ACL (a symbolic link
+ * not followed) gives a write-type right, as [{ kind: 'user' | 'group' | 'unknown', id }] - unknown,
+ * id -1, when the entry's GUID maps to no local user or group; [] when it has no ACL. Deny entries
+ * and inherit-only ones (which don't apply to path itself) are left out. On failure, the errno as a
+ * number. Decided in TypeScript (src/macpolicy.ts). The mode bits don't show an ACL: chmod +a
+ * "user:someone allow write" leaves a 0755 directory 0755. */
+static napi_value acl_write_grants(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+  if (argc < 1) {
+    napi_throw_type_error(env, NULL, "aclWriteGrants(path)");
+    return NULL;
+  }
+  char* path = utf8_arg(env, argv[0]);
+  if (path == NULL) return NULL;
+  acl_t acl = acl_get_link_np(path, ACL_TYPE_EXTENDED);
+  int error = errno;
+  free(path);
+  if (acl == NULL) {
+    /* No ACL at all is ENOENT; so is a path that vanished, which the caller's lstat sees. */
+    if (error == ENOENT) {
+      napi_value empty;
+      CHECK(napi_create_array(env, &empty));
+      return empty;
+    }
+    return js_int(env, error);
+  }
+
+  napi_value grants;
+  if (napi_create_array(env, &grants) != napi_ok) goto napi_failed;
+  uint32_t count = 0;
+  acl_entry_t entry;
+  for (int which = ACL_FIRST_ENTRY; acl_get_entry(acl, which, &entry) == 0; which = ACL_NEXT_ENTRY) {
+    acl_tag_t tag;
+    acl_permset_t permset;
+    acl_flagset_t flagset;
+    if (acl_get_tag_type(entry, &tag) != 0 || acl_get_permset(entry, &permset) != 0 || acl_get_flagset_np(entry, &flagset) != 0) {
+      error = errno;
+      acl_free(acl);
+      return js_int(env, error == 0 ? EIO : error);
+    }
+    if (tag != ACL_EXTENDED_ALLOW || acl_get_flag_np(flagset, ACL_ENTRY_ONLY_INHERIT) == 1) continue;
+    bool writes = false;
+    for (size_t i = 0; i < sizeof ACL_WRITE_RIGHTS / sizeof ACL_WRITE_RIGHTS[0]; i++) {
+      if (acl_get_perm_np(permset, ACL_WRITE_RIGHTS[i]) == 1) writes = true;
+    }
+    if (!writes) continue;
+
+    const char* kind = "unknown";
+    int64_t id = -1;
+    void* qualifier = acl_get_qualifier(entry);
+    if (qualifier != NULL) {
+      uuid_t uuid;
+      id_t resolved = 0;
+      int type = 0;
+      memcpy(uuid, qualifier, sizeof uuid);
+      acl_free(qualifier);
+      if (mbr_uuid_to_id(uuid, &resolved, &type) == 0 && (type == ID_TYPE_UID || type == ID_TYPE_GID)) {
+        kind = type == ID_TYPE_UID ? "user" : "group";
+        id = (int64_t)resolved;
+      }
+    }
+    napi_value item;
+    napi_value value;
+    if (napi_create_object(env, &item) != napi_ok) goto napi_failed;
+    if (napi_create_string_utf8(env, kind, NAPI_AUTO_LENGTH, &value) != napi_ok) goto napi_failed;
+    if (napi_set_named_property(env, item, "kind", value) != napi_ok) goto napi_failed;
+    if (napi_create_int64(env, id, &value) != napi_ok) goto napi_failed;
+    if (napi_set_named_property(env, item, "id", value) != napi_ok) goto napi_failed;
+    if (napi_set_element(env, grants, count++, item) != napi_ok) goto napi_failed;
+  }
+  acl_free(acl);
+  return grants;
+
+napi_failed:
+  acl_free(acl);
+  napi_throw_error(env, NULL, "hkdfguard_native: aclWriteGrants failed");
+  return NULL;
 }
 
 /* accountHome(): the effective user's home folder from the account database (getpwuid_r), never
@@ -1206,6 +1320,7 @@ NAPI_MODULE_INIT() {
     { "checkCodeSignature", NULL, check_code_signature, NULL, NULL, NULL, napi_enumerable, NULL },
     { "productVersion", NULL, product_version, NULL, NULL, NULL, napi_enumerable, NULL },
     { "accountHome", NULL, account_home, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "aclWriteGrants", NULL, acl_write_grants, NULL, NULL, NULL, napi_enumerable, NULL },
 #endif
 #if defined(_WIN32)
     { "programFilesPath", NULL, program_files_path, NULL, NULL, NULL, napi_enumerable, NULL },

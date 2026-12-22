@@ -23,10 +23,13 @@ export interface NativeAddon {
   hardenProcess(library: LibraryHandle, flags: number): number;
   symbolImagePath?(library: LibraryHandle, symbol: string): string | null;
   loadedPath?(soname: string): string | null;
-  checkCodeSignature?(path: string, requirement: string): number;
+  /** macOS: SecStaticCodeCheckValidity's OSStatus; `enforceRevocation` adds kSecCSEnforceRevocationChecks. */
+  checkCodeSignature?(path: string, requirement: string, enforceRevocation?: boolean): number;
   productVersion?(): string;
   /** macOS: the effective user's home folder from the account database, never $HOME; null if none. */
   accountHome?(): string | null;
+  /** macOS: who an allow entry of the path's own extended ACL gives a write-type right; or the errno. */
+  aclWriteGrants?(path: string): { kind: 'user' | 'group' | 'unknown'; id: number }[] | number;
   programFilesPath?(): string;
   fileAttributes?(path: string): number;
   /** Windows: [major, minor, patch] from the file's version resource, or null if it has none. */

@@ -9,15 +9,18 @@ import { AeadAlgorithm, aeadValueLength, isZero } from '@runsecure/hkdfguard-abs
 import {
   directoryOutsideKeyRoots, KEY_FILE_ROOTS_VARIABLE, NATIVE_ACCESS_TIMEOUT_MS, pre094Payload, writeNativeKeyFile,
 } from '@runsecure/hkdfguard-test-support';
-import { unixProbe } from './darwin.js';
+import { lstatStatus, unixProbe } from './darwin.js';
 import { UntrustedError } from './errors.js';
 import { HkdfGuardNative } from './hkdfguardnative.js';
 import { hostLibrary } from './host.js';
 import { BoundNativeLibrary, NativeCapabilities, WRAPPED_MAX_LENGTH } from './library.js';
-import { MAC_FILE_NAME, MAC_MINIMUM_LIBRARY_VERSION, MAC_SYSTEM_DIRECTORY, MAC_TEAM_ID, macChoosePath, macFormatVersion, macVerifyLocation, macVerifySignature } from './macpolicy.js';
+import {
+  MAC_CODE_REQUIREMENT, MAC_FILE_NAME, MAC_MINIMUM_LIBRARY_VERSION, MAC_SYSTEM_DIRECTORY, MAC_TEAM_ID, macChoosePath, macFormatVersion, macRevocationRefuses,
+  macVerifyLocation, macVerifyNotRevoked, macVerifySignature,
+} from './macpolicy.js';
 import { nativeAddon } from './native.js';
 import { linuxStatusDescriptions, macStatusDescriptions, Status, windowsStatusDescriptions } from './status.js';
-import { ENOENT, statusFromMode } from './unixpath.js';
+import { ENOENT, FileType, statusFromMode } from './unixpath.js';
 import {
   accessibleOtherServiceName, defaultServiceProvisioned, installedLibrary, macProvisioningTool, newKeyFile, newPayload, provisionedKeyFiles,
   provisionedService,
@@ -322,15 +325,56 @@ describe('the macOS loader against the real system', { skip: process.platform !=
       return;
     }
     const { path, isSystem } = chosen;
-    assert.doesNotThrow(() => macVerifyLocation(path, (p) => { const s = lstatSync(p); return statusFromMode(s.uid, s.gid, s.mode); },
-      isSystem ? [0] : [0, process.geteuid!()]));
+    assert.doesNotThrow(() => macVerifyLocation(path, lstatStatus, isSystem ? [0] : [0, process.geteuid!()]));
     assert.doesNotThrow(() => macVerifySignature(path, nativeAddon().checkCodeSignature!));
+    // The real revocation pass: 0 online; offline a network or incomplete-check status, which is let through.
+    const status = nativeAddon().checkCodeSignature!(path, MAC_CODE_REQUIREMENT, true);
+    assert.ok(!macRevocationRefuses(status), `OSStatus ${status}`);
+    assert.doesNotThrow(() => macVerifyNotRevoked(path, (file, requirement) => nativeAddon().checkCodeSignature!(file, requirement, true)));
   });
 
   it('refuses the provisioning tool - signed by the team, but not the library', (t) => {
     const tool = join(MAC_SYSTEM_DIRECTORY, 'hkdfguard');
     if (!existsSync(tool)) { t.skip(`${tool} is not installed`); return; }
     assert.throws(() => macVerifySignature(tool, nativeAddon().checkCodeSignature!), (e: unknown) => e instanceof UntrustedError && e.message.includes(MAC_TEAM_ID));
+  });
+
+  it('reads the ACL entries that let someone else change a path, and the policy refuses them', () => {
+    const folder = realpathSync(mkdtempSync(join(tmpdir(), 'hkdfguard-acl-')));
+    const path = join(folder, MAC_FILE_NAME);
+    writeFileSync(path, new Uint8Array([0]));
+    const nobody = Number(execFileSync('id', ['-u', 'nobody'], { encoding: 'utf8' }).trim());
+    const owners = [0, process.geteuid!()];
+    const refusal = (target: string) => {
+      try {
+        // Above the test folder, a clean root-owned directory: only what's planted below is under test.
+        macVerifyLocation(path, (p) => (p.startsWith(folder) ? lstatStatus(p) : { uid: 0, gid: 0, perm: 0o755, type: FileType.Directory }), owners);
+        return undefined;
+      } catch (error) {
+        assert.ok(error instanceof UntrustedError);
+        return error.message.includes(`'${target}' has an access control list entry`) ? error.message : assert.fail(error.message);
+      }
+    };
+    try {
+      assert.deepEqual(lstatStatus(path).aclWriteGrants, []);
+      assert.equal(refusal(path), undefined);
+      for (const target of [path, folder]) {
+        execFileSync('chmod', ['+a', 'user:nobody allow write', target]);
+        assert.deepEqual(lstatStatus(target).aclWriteGrants, [{ kind: 'user', id: nobody }]);
+        assert.ok(refusal(target)?.includes(`uid ${nobody}`));
+        execFileSync('chmod', ['-N', target]);
+      }
+      // A deny entry, a read-only grant and an inherit-only entry change nothing about the path itself.
+      execFileSync('chmod', ['+a', 'user:nobody deny write', path]);
+      execFileSync('chmod', ['+a', 'user:nobody allow read', path]);
+      execFileSync('chmod', ['+a', 'user:nobody allow add_file,file_inherit,only_inherit', folder]);
+      assert.deepEqual(lstatStatus(path).aclWriteGrants, []);
+      assert.deepEqual(lstatStatus(folder).aclWriteGrants, []);
+      assert.equal(refusal(path), undefined);
+    } finally {
+      for (const target of [path, folder]) execFileSync('chmod', ['-N', target]);
+      rmSync(folder, { recursive: true, force: true });
+    }
   });
 
   it('refuses an unsigned file', () => {

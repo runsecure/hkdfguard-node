@@ -125,6 +125,33 @@ unchanged; the repository's compatibility corpora check it.
   entry that has no name (the listed library itself). The loader refused it as a line it couldn't
   read, so it refused the native library on every arm64 Linux host. That entry, exactly
   `(0x<hex>)`, is now skipped; every other line is read as before.
+- **The Linux native loader refuses a dynamic-linker variable it can't read.** `LD_LIBRARY_PATH`,
+  `LD_PRELOAD` and `LD_AUDIT` (and `GLIBC_TUNABLES` for the dependency listing), as the process
+  started with them, were decoded lossily, so a path that wasn't UTF-8 was checked as a different
+  path, which usually didn't exist and so passed. Such a value is now refused with
+  `UntrustedError`, naming the variable without quoting it. Other variables are never decoded.
+- **On macOS, an extended ACL counts as permissions in the native loader.** The loader checked only
+  owners and mode bits, so `chmod +a "everyone allow write"` on the library or a folder above it
+  went unseen. An ACL entry that lets anyone but the install's owners change a component (write,
+  append, add or delete entries, write attributes or the ACL, change the owner) now refuses it, as
+  the same grant in the mode bits would; administrators may hold one only on the system
+  directories above an install. Entries that deny, that only grant reading, or that only pass to
+  new children are ignored.
+- **The macOS native loader checks revocation.** After the code-signature check, a second pass asks
+  Apple's servers whether the signing certificate, or the notarization, has been revoked, and
+  refuses the library if so. As on Windows, a host that can't reach them still loads it.
+- **Remote cache secret bodies refuse a secret property in another case.** `SecretJsonBody`
+  matched `SecretString`, `SecretBinary` and path steps by exact case, and skipped a property that
+  differed only in case, which an SDK might still have read. Such a property is now refused with
+  `InvalidSecretDataError`; other properties are left alone, as before.
+- **AWS and Azure responses must be for the secret asked for.** The caches and pipeline writers
+  check the response's secret name (Secrets Manager's `Name`, exactly; Key Vault's `id`, ignoring
+  case as Key Vault does) and throw `InvalidSecretDataError` otherwise, keeping nothing from it.
+- **Vault errors keep secrets out of logs.** An environment variable the client can't parse
+  (`VAULT_ADDR` can hold credentials) is named, with what was expected, but not quoted, and its
+  parse error is no longer chained. A response body that isn't Vault's error list is no longer
+  quoted in `VaultResponseError`'s message; it's in `rawResponseBytes`. `requestUrl` and
+  `redirectLocation` on Vault's errors hold no query, fragment or user info.
 - **`ProtectedCache` values no longer expire with their key.** A value the application added was
   encrypted under the current ephemeral key and was reported missing once that key retired. Now the
   cache re-encrypts every value under the new key each time the ring rotates, while the old key
