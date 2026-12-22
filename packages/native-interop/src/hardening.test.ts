@@ -9,12 +9,15 @@ import { hostLibrary } from './host.js';
 import { hardenProcess } from './hardening.js';
 
 /*
- * hardenProcess against the real native library, hardening this very test process - so these tests
+ * hardenProcess against the real native library, hardening the test process itself - so these tests
  * run only when asked for, with HKDFGUARD_TEST_PROCESS_HARDENING=1, on their platform, with the
- * native library installed. node --test runs each test file in its own process, so the rest of the
- * suite is never hardened by them. To run only these:
+ * native library installed. Hardening can't be undone, and each test starts from an unhardened
+ * process, so each runs in a process of its own: the test as node --test runs it starts this file
+ * again in a fresh node with HKDFGUARD_TEST_HARDENING_ISOLATED naming it, where only that test's
+ * body runs (see hardeningTest). node --test runs each test file in its own process too, so the
+ * rest of the suite is never hardened by them. To run only these:
  *
- *   HKDFGUARD_TEST_PROCESS_HARDENING=1 node --test-name-pattern="<test name>" dist/hardening.test.js
+ *   HKDFGUARD_TEST_PROCESS_HARDENING=1 node --test dist/hardening.test.js
  *
  * The unit tests of the option handling, flags and error messages are in binding.test.ts.
  */
@@ -46,6 +49,60 @@ function shouldRun(t: TestContext, platform: NodeJS.Platform): boolean {
     throw error;
   }
   return true;
+}
+
+/** Set in the process a hardening test runs in: the name of the one test whose body runs there. */
+const ISOLATED_VARIABLE = 'HKDFGUARD_TEST_HARDENING_ISOLATED';
+
+const ISOLATED_TIMEOUT_MS = 100_000;
+
+/**
+ * A test that hardens the process it runs in, on `platform`. Run by node --test, it checks it
+ * should run (shouldRun), then runs this file again in a fresh node process with ISOLATED_VARIABLE
+ * naming it, and passes only if that process reports exactly this test, passed. There `body` runs,
+ * and every other hardening test skips - so each starts from an unhardened process, whatever ran
+ * before it.
+ */
+function hardeningTest(name: string, platform: NodeJS.Platform, body: (t: TestContext) => void | Promise<void>): void {
+  it(name, async (t) => {
+    const isolated = process.env[ISOLATED_VARIABLE];
+    if (isolated !== undefined && isolated !== name) {
+      t.skip(`only '${isolated}' runs in this process`);
+      return;
+    }
+    if (!shouldRun(t, platform)) return;
+    if (isolated === name) {
+      await body(t);
+      return;
+    }
+    await runIsolated(name);
+  });
+}
+
+/** Runs the hardening test `name` alone in a fresh node process, failing with its output unless it passed. */
+function runIsolated(name: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    // Without NODE_TEST_CONTEXT, which node --test sets for the processes it runs: with it, the child
+    // would report to a test runner in its binary protocol instead of in TAP.
+    const { NODE_TEST_CONTEXT: _runner, ...env } = process.env;
+    const child = spawn(process.execPath, ['--test-reporter=tap', __filename],
+      { env: { ...env, [ISOLATED_VARIABLE]: name }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let output = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => { output += chunk; });
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => { output += chunk; });
+    const timer = setTimeout(() => child.kill(), ISOLATED_TIMEOUT_MS);
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      // Exactly one test passes there - this one; the others skip, and nothing fails.
+      const passed = /^# pass 1$/m.test(output) && /^# fail 0$/m.test(output);
+      if (code === 0 && passed) resolve();
+      else reject(new Error(`'${name}', in a process of its own, ${signal !== null ? `was killed (${signal})` : `exited with ${code}`}:\n${output}`));
+    });
+  });
 }
 
 /*
@@ -149,9 +206,7 @@ describe('hardenProcess, hardening this test process (opt-in)', () => {
    * makes a non-dumpable process's /proc/<pid> files root's, which is how the dumpable flag shows
    * from inside the process without a prctl call.
    */
-  it('on Linux, disables core dumps and clears the dumpable flag', (t) => {
-    if (!shouldRun(t, 'linux')) return;
-
+  hardeningTest('on Linux, disables core dumps and clears the dumpable flag', 'linux', (t) => {
     hardenProcess();
 
     const core = readFileSync('/proc/self/limits', 'utf8').split('\n').find((line) => line.startsWith('Max core file size'));
@@ -175,8 +230,7 @@ describe('hardenProcess, hardening this test process (opt-in)', () => {
    * so another process of that account, asking without SeDebugPrivilege, can no longer open it to
    * read its memory, though it can still query it. Before the hardening it could do both.
    */
-  it('on Windows, closes the process to its own account', async (t) => {
-    if (!shouldRun(t, 'win32')) return;
+  hardeningTest('on Windows, closes the process to its own account', 'win32', async () => {
     const opener = await SameAccountOpener.start();
     try {
       assert.equal(await opener.open(PROCESS_VM_READ), 0, 'before hardening, this account may read the process');
@@ -198,8 +252,7 @@ describe('hardenProcess, hardening this test process (opt-in)', () => {
    * The strict form, on Windows: a console process sharing no named objects - this test process -
    * can meet requireProtectedSignature, and threads started afterwards are closed too.
    */
-  it('on Windows, with requireProtectedSignature, succeeds', async (t) => {
-    if (!shouldRun(t, 'win32')) return;
+  hardeningTest('on Windows, with requireProtectedSignature, succeeds', 'win32', async () => {
     const opener = await SameAccountOpener.start();
     try {
       assert.equal(await opener.open(PROCESS_VM_READ), 0, 'before hardening, this account may read the process');
