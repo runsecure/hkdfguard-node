@@ -576,10 +576,11 @@ static void free_call(napi_env env, async_call* call) {
   free(call);
 }
 
-/* A zero-filled copy of at least one byte (so never NULL), holding `length` bytes of `data`. */
+/* A zero-filled copy of at least one byte (so never NULL), holding `length` bytes of `data` - or, with
+ * no `data` (an output buffer), `length` zero bytes. */
 static uint8_t* copy_of(const uint8_t* data, size_t length) {
   uint8_t* copy = calloc(1, length == 0 ? 1 : length);
-  if (copy != NULL && length > 0) memcpy(copy, data, length);
+  if (copy != NULL && data != NULL && length > 0) memcpy(copy, data, length);
   return copy;
 }
 
