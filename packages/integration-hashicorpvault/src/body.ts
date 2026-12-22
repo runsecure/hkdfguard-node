@@ -4,7 +4,7 @@ import { STATUS_CODES } from 'node:http';
 import { wipe } from '@runsecure/hkdfguard-abstractions';
 import { VaultRequestError } from './errors.js';
 
-/** The largest refusal the transit key wrapper and the KV secret cache read, in bytes; Vault's are far smaller. */
+/** The largest refusal the KV secret cache and the pipeline writer read, in bytes; Vault's are far smaller. */
 export const MAX_ERROR_BODY_LENGTH = 64 * 1024;
 
 /**
@@ -127,7 +127,7 @@ export function quotedErrors(errors: readonly string[], separator: string): stri
 }
 
 /**
- * Vault's answer as the transit key wrapper and the KV secret cache describe it: its status, the
+ * Vault's answer as the KV secret cache and the pipeline writer describe it: its status, the
  * status's name as .NET's HttpStatusCode spells it, and the errors it listed - "400 BadRequest:
  * cipher: message authentication failed".
  */
@@ -139,7 +139,7 @@ export function describeAnswer(status: number, errors: readonly string[] | undef
 
 /**
  * Vault's refusal - `status`, and the `errors` its body listed ({@link readVaultErrors}) - as the
- * {@link VaultRequestError} the transit key wrapper and the KV secret cache report: "Vault answered
+ * {@link VaultRequestError} the KV secret cache and the pipeline writer report: "Vault answered
  * 403 Forbidden: permission denied", after `what` if given ("Couldn't read 'myapp/db': Vault
  * answered ..."). Transient (429, or a 5xx other than 501) as its status says.
  */

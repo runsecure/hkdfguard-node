@@ -1,6 +1,6 @@
 {
   "name": "@runsecure/hkdfguard-cryptoprovider-managed",
-  "version": "0.9.2",
+  "version": "0.9.4",
   "description": "Managed AES-256-GCM and ChaCha20-Poly1305 crypto provider and pipeline data protector for HkdfGuard, with no native library.",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
@@ -29,12 +29,12 @@
   },
   "devDependencies": {
     "@runsecure/hkdfguard-test-support": "0.0.0",
-    "@runsecure/hkdfguard-cache": "0.9.2",
-    "@runsecure/hkdfguard-dek": "0.9.2",
-    "@runsecure/hkdfguard-encryptedconfig": "0.9.2"
+    "@runsecure/hkdfguard-cache": "0.9.4",
+    "@runsecure/hkdfguard-dek": "0.9.4",
+    "@runsecure/hkdfguard-encryptedconfig": "0.9.4"
   },
   "dependencies": {
-    "@runsecure/hkdfguard-abstractions": "0.9.2",
-    "@runsecure/hkdfguard-diagnostics": "0.9.2"
+    "@runsecure/hkdfguard-abstractions": "0.9.4",
+    "@runsecure/hkdfguard-diagnostics": "0.9.4"
   }
 }

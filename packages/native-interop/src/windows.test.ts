@@ -48,7 +48,7 @@ function writeTemporary(name: string, contents: Uint8Array): string {
 function installedPath(t: TestContext): string | undefined {
   const path = winInstalledPath();
   if (!existsSync(path)) {
-    t.skip(`The native KMS library is not installed at ${path}.`);
+    t.skip(`The native library is not installed at ${path}.`);
     return undefined;
   }
   return path;

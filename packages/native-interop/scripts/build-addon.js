@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 //
-// The package's install script: compiles the add-on that loads and calls the native KMS library
+// The package's install script: compiles the add-on that loads and calls the native library
 // (native/hkdfguard_native.c), on every platform.
 //
 // It runs node-gyp rebuild with this Node.js, never through a shell or a PATH lookup - as the

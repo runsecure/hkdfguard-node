@@ -302,6 +302,31 @@ Tests (spec §14.2-§14.3, unit level):
 
 ### Step 5. Documentation and release (spec §15)
 
+**Status (2026-12-21): done, uncommitted.**
+- Full suite on macOS with native library 0.9.4: 2344 tests, 2327 pass, 0 fail, 17 skipped (as in
+  step 4). The main doc samples (delivery, host, ring, getting started, certificate password)
+  type-check against the packages.
+- New: `docs/how-to/deliver-a-dek.md`, `docs/how-to/protect-a-certificate-password.md` and
+  `docs/release-notes.md` (0.9.4, with an "Upgrading from 0.9.2" list).
+- Rewritten: `README.md` (key concepts, encryption budget, key rotation, packages, building a
+  ring; the four KMS sections removed; native testing updated), `docs/getting-started.md` (native
+  provider; Linux; key file roots per platform), `docs/README.md` and `docs/reference/cli.md`
+  (ported from .NET; Node errors in the status tables; the old macOS keychain-modes section kept).
+- Every required statement from spec §15 is in the README's key concepts and rotation sections,
+  and in the delivery how-to.
+- Stale-term sweep: done. What remains is deliberate: the migration notes, AWS's own
+  `kms:Decrypt`, the cross-port Linux script marker, the corpora and vectors, a test that feeds the
+  removed `KeyRefreshInterval`, and the CLI's `aesgcm256` algorithm name.
+- `node scripts/set-version.mjs 0.9.4` and `npm install`; `scripts/release-tag.sh v0.9.4` passes.
+- **Still to do at release:** the first staged publish of `@runsecure/hkdfguard-native` and
+  `scripts/configure-trusted-publishing.sh` for it (and for the renamed `native-interop` and
+  `cryptoprovider-managed` if npm treats them as new names); after publish, `npm deprecate` the
+  four `keywrapping-*` cloud packages, `keywrapping-native-v1` and `cryptoprovider-aesgcm256`,
+  pointing to `docs/how-to/deliver-a-dek.md` or the new name.
+- **Not done, and not on this branch:** §7 items 1-7 (step "S"). Item 1 is confirmed still present:
+  `linuxParseListing` refuses glibc's nameless arm64 entry, so the loader likely refuses the
+  native library on every arm64 Linux host. The release notes don't claim any of these fixes.
+
 - New how-tos: `deliver-a-dek.md` (plaintext and signed `seal-dek` delivery, the key-file roots,
   the envelope replay rule, and "Name the secrets" from names §4) and
   `protect-a-certificate-password.md`.

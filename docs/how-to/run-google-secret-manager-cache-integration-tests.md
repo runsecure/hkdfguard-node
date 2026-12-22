@@ -92,9 +92,7 @@ gcloud secrets add-iam-policy-binding $secret --member "user:$me" --role roles/s
 The tests read the secret's resource name as `HKDFGUARD_TEST_GOOGLE_SECRET_NAME` and, optionally,
 the JSON object it holds as `HKDFGUARD_TEST_GOOGLE_SECRET_JSON`. Rather than set them for every
 command, add them to `google.test.properties` in the repository root, next to `package-lock.json` -
-the file the Cloud KMS integration tests read too
-([Run the Google Cloud KMS integration tests](run-google-kms-integration-tests.md)), this
-repository's counterpart of hkdfguard-dotnet's `google.runsettings`, and the same file as
+this repository's counterpart of hkdfguard-dotnet's `google.runsettings`, and the same file as
 hkdfguard-java's and hkdfguard-python's, so you can copy either:
 
 ```properties

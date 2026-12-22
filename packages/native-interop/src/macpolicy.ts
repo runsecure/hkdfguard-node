@@ -102,14 +102,14 @@ export function macRequireSupportedPlatform(arch: string, osVersion: string): vo
     const detail = arch === 'x64'
       ? ' - an Intel Mac, or an x64 Node.js running under Rosetta; on Apple silicon, use the arm64 Node.js.'
       : '.';
-    throw new UnsupportedPlatformError(`The HkdfGuard native KMS library requires Apple silicon: an arm64 process on an arm64 Mac. This process is ${arch}${detail}`);
+    throw new UnsupportedPlatformError(`The HkdfGuard native library requires Apple silicon: an arm64 process on an arm64 Mac. This process is ${arch}${detail}`);
   }
   const major = Number.parseInt(osVersion.split('.')[0] ?? '', 10);
   if (!Number.isInteger(major)) {
-    throw new UnsupportedPlatformError(`Could not determine the macOS version (got '${osVersion}'); the HkdfGuard native KMS library requires macOS ${MAC_MINIMUM_MAJOR_VERSION} or later.`);
+    throw new UnsupportedPlatformError(`Could not determine the macOS version (got '${osVersion}'); the HkdfGuard native library requires macOS ${MAC_MINIMUM_MAJOR_VERSION} or later.`);
   }
   if (major < MAC_MINIMUM_MAJOR_VERSION) {
-    throw new UnsupportedPlatformError(`The HkdfGuard native KMS library requires macOS ${MAC_MINIMUM_MAJOR_VERSION} or later; this is macOS ${osVersion}.`);
+    throw new UnsupportedPlatformError(`The HkdfGuard native library requires macOS ${MAC_MINIMUM_MAJOR_VERSION} or later; this is macOS ${osVersion}.`);
   }
 }
 
@@ -141,7 +141,7 @@ export function macChoosePath(probe: (path: string) => number, homeDirectory: st
     }
     return { path: user, isSystem: false };
   }
-  throw new NotInstalledError(`The HkdfGuard native KMS library is not installed. Install it at '${MAC_SYSTEM_PATH}' (system-wide), or - on a `
+  throw new NotInstalledError(`The HkdfGuard native library is not installed. Install it at '${MAC_SYSTEM_PATH}' (system-wide), or - on a `
     + `developer machine, with allowMacUserInstall() - at '${user}' (this user); it is never loaded from anywhere else.`);
 }
 

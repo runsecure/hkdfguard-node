@@ -59,8 +59,7 @@ Don't run the tests as the root user, and don't create an access key for root. C
 that can read only the test folder:
 
 1. In the console, open **IAM**, then **Users**, then **Create user**. Name it, for example,
-   `hkdfguard-dev` (the user from the [AWS KMS integration tests](run-aws-kms-integration-tests.md)
-   will do).
+   `hkdfguard-dev`.
 2. Leave **Provide user access to the AWS Management Console** cleared. The tests need only an
    access key.
 3. Create the user without attaching any policies.
@@ -111,7 +110,7 @@ The tests take the access key from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KE
 `AWS_SESSION_TOKEN`, if set) when both are in the environment, and otherwise **only** from the
 credentials file - the profile named by `AWS_PROFILE`, or `default`, in `~/.aws/credentials` (or the
 file `AWS_SHARED_CREDENTIALS_FILE` names). They deliberately don't use the SDK's default credential
-chain, as the AWS KMS tests do: it merges the `config` file into the profile, and a `login_session`
+chain: it merges the `config` file into the profile, and a `login_session`
 there (left by `aws login`) would take precedence over the access key, running the tests as whoever
 signed in - perhaps root - rather than as the test user. The region still comes from the SDK's usual
 chain: `AWS_REGION`, or the profile's `region` in `config`.

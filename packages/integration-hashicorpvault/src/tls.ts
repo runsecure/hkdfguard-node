@@ -21,7 +21,7 @@ export const UNVERIFIED_WARNING_CODE = 'HKDFGUARD_VAULT_TLS_UNVERIFIED';
 const MAX_PEM_LENGTH = 1024 * 1024;
 
 /**
- * Which certificates a Vault client - or the HashiCorp Vault transit key wrapper or secret cache -
+ * Which certificates a Vault client - or the HashiCorp Vault secret cache or pipeline writer -
  * trusts Vault's to be signed by, and which it presents for the cert auth method or a Vault
  * requiring mutual TLS: the Node counterpart of the .NET, Java and Python VaultTlsOptions. All unset,
  * Node's trust store (plus NODE_EXTRA_CA_CERTS) decides. Files are read, and passwords decrypted,

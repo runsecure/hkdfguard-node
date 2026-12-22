@@ -13,7 +13,7 @@ export const TOKEN_PURPOSE = 'HkdfGuard.Integration.HashiCorpVault.Token';
 
 /**
  * Supplies the Vault token every request of an integration that runs before there is a key ring -
- * the transit key wrapper - is made with. Getting that token - logging in with AppRole, Kubernetes or
+ * the pipeline writer - is made with. Getting that token - logging in with AppRole, Kubernetes or
  * a certificate, renewing it, replacing it before it expires - is the source's job, not the
  * integration's, so any auth method can sit behind it. {@link StaticVaultTokenSource} is a token you
  * already hold.

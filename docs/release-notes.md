@@ -1,0 +1,168 @@
+# Release notes
+
+## 0.9.4 (pre-release)
+
+The native HkdfGuard libraries now do the encryption and decryption. On a host, every data
+encryption key (DEK) stays inside the native library, in protected memory, and Node never sees it
+or reads a key file. Every DEK, from any pipeline, reaches the host through the `hkdfguard` tool,
+and certificate passwords on Linux come from `hkdfguard protect`. Each key uses AES-256-GCM or
+ChaCha20-Poly1305. This release matches the .NET port's 0.9.4: values, key files and the
+`KeyFiles` configuration entry are interchangeable between them.
+
+### Host requirements
+
+- **The native library 0.9.4 or later** on every host: Linux, macOS and Windows. The loader
+  refuses anything older on Windows and macOS, and on Linux a package older than 0.9.4. A library
+  that reports 0.9.4 but lacks the encrypt and decrypt functions fails with
+  `UnsupportedPlatformError`.
+- **Key files wrapped by 0.9.4.** Its wrapped payload records when the DEK was created. A key file
+  or protected-secret file written by an earlier build fails with `KeyFileRefusedError`
+  (`ERR_HKDFGUARD_INVALID_KEY_FILE`, status -35, "must be wrapped again"). Deliver the DEK to
+  `hkdfguard wrap` again, or redeploy.
+- **Key files beneath a key file root.** The library opens a key file or protected-secret file only
+  beneath a folder its policy allows: on Linux `[key_files] roots`, by default `/etc/hkdfguard/keys`
+  and `/var/lib/hkdfguard/keys`; on macOS `KeyFileRoots`, by default
+  `/Library/Application Support/HkdfGuard/keys` (and `~/.hkdfguard` with no policy installed); on
+  Windows `KeyRootPaths`, by default `%SystemDrive%\HkdfGuardKeys`. Any other path fails with
+  `KeyFileRefusedError` (`EACCES`, status -40, `FileOutsideRoots`). Give each service its own
+  folder there, such as `/etc/hkdfguard/keys/com.company.orders/`, or add its folder to the roots.
+  Setting the roots replaces the defaults.
+
+### Packages
+
+| Package | Change |
+|---|---|
+| `@runsecure/hkdfguard-native` | **New.** `NativeCryptoProviderFactory` (key files and native ephemeral keys), `NativeCryptoProvider`, `NativeSecretSource` and `NativeKeyError` |
+| `@runsecure/hkdfguard-native-interop` | **Renamed** from `@runsecure/hkdfguard-keywrapping-native-v1`. Loads the native library, with its load protections, and binds its C API: `HkdfGuardNative`, `Status`, `NativeCapabilities`, `hardenProcess`, `allowMacUserInstall`. `NativeKeyWrapperV1` is gone |
+| `@runsecure/hkdfguard-cryptoprovider-managed` | **Renamed** from `@runsecure/hkdfguard-cryptoprovider-aesgcm256`. In-memory keys: `ManagedCryptoProviderFactory`, `InMemoryCryptoProvider`, and `PipelineDataProtector` (was `AesGcmPipelineDataProtector`) |
+| `@runsecure/hkdfguard-keywrapping-awskms`, `-azurekeyvault`, `-googlekms`, `-hashicorpvault` | **Removed.** A DEK from any secret store's pipeline is delivered to the host and wrapped there. See [Deliver a DEK from a pipeline to a host](how-to/deliver-a-dek.md) |
+
+The removed and renamed packages are deprecated on npm, each pointing to its replacement. For
+certificate passwords, see [Protect a certificate's password](how-to/protect-a-certificate-password.md).
+
+### Building a ring
+
+```ts
+import { buildKeyRing } from '@runsecure/hkdfguard-dek';
+import { NativeCryptoProviderFactory } from '@runsecure/hkdfguard-native';
+
+const ring = await buildKeyRing({
+  serviceName: 'com.company.orders',
+  cryptoProviderFactory: new NativeCryptoProviderFactory(),
+  keyFiles: { 1: '/etc/hkdfguard/keys/com.company.orders/v1.key' },   // AES-256-GCM by default
+  ephemeralKeys: [2],
+});
+```
+
+- `algorithm` sets the ring's default algorithm, which is `AeadAlgorithm.Aes256Gcm` if not set. A
+  key file can be `{ path, algorithm }` and an ephemeral key `{ version, algorithm }` to name their
+  own. `ephemeralKeyStorage` (`'Managed'` or `'Native'`) chooses managed or native ephemeral keys.
+  The JSON options have the same settings: `Algorithm`, `EphemeralKeyStorage`, and
+  `KeyFiles: [{ Version, Path, Algorithm }]`.
+- `serviceName` is required whenever the ring has a key file or a native ephemeral key.
+- `buildKeyRing` opens each key file in the native library straight away. A missing, untrusted or
+  unusable key file fails the build, not the first encrypt. It also refuses the same key file (by
+  full path) at two versions.
+- **Removed:** `keyWrapper`, `keyRefreshInterval`, `refreshFailurePolicy` and `keyFileMaxAgeDays`
+  (and `KeyRefreshInterval`, `KeyFileMaxAgeDays` in the JSON options, which are now ignored like any
+  unknown field). The native policy owns refresh and key age.
+- `CryptoProvider` and `DataEncryptionKey` work in value form (below), and `CryptoProviderFactory`
+  is `openKeyFile`, `createNativeEphemeral` and `createEphemeral`. A custom provider or factory
+  must be rewritten.
+
+### Set in the native policy, not in Node
+
+- **Refresh and fail-open.** The library refreshes each key's session itself, under the
+  `[session]` table: `refresh_seconds` (60 by default), `max_refresh_failures` (3),
+  `allow_fail_open` and `idle_seconds` (900). While a key is suspended, every encrypt and decrypt
+  throws `KeyAccessSuspendedError`, which says to see the native audit log.
+- **Key age.** The `[payloads]` limits measure the DEK's own authenticated creation time:
+
+  ```toml
+  [payloads]
+  encrypt_max_age_seconds = 31536000   # stop encrypting with a DEK after a year
+  ```
+
+  Past it, encrypt throws `EncryptionLimitReachedError`, and values still decrypt.
+  `max_age_seconds` stops decryption too. Neither limit is set by default. When a limit is
+  reached, the library writes audit event 2014. With native ephemeral keys, set the rotation
+  interval below `encrypt_max_age_seconds`.
+- **Session limits.** Each native ephemeral key is one wrapped-key session, and the policy's
+  `[session] max_wrapped_sessions` (16 by default) caps them per process: keep it above the
+  process's total, about `retention / interval + 1` per ring.
+
+### Values
+
+The stored format is unchanged: `enc::v<n>::<base64>`. Inside Node, a ciphertext is held as its
+value: the base64 of `nonce ‖ ciphertext ‖ tag` as ASCII bytes, exactly the text after
+`enc::v<n>::`, which the native library reads and writes directly. `DefaultFormatProvider.parse`
+now refuses base64 that isn't canonical (missing padding, other characters, or non-zero unused
+bits) with `InvalidFormatError`, as the native library does. Values written by 0.9.2 read back
+unchanged; the repository's compatibility corpora check it.
+
+### Features
+
+- **ChaCha20-Poly1305** alongside AES-256-GCM, chosen per key: native keys, managed keys and the
+  pipeline. A ChaCha20-Poly1305 value from the pipeline decrypts on the host, and in every port.
+  Every consumer of a key file must configure the algorithm that came with it: a wrong one fails
+  every value with `AuthenticationFailedError`, never wrong plaintext.
+- **Native ephemeral keys** (`ephemeralKeyStorage: 'Native'`): the library generates and wraps the
+  DEK, and the ring holds only the wrapped payload. A copy of that payload still opens for as long
+  as the KEK exists. Managed ephemeral keys remain the default, and are protected only by the
+  process's memory.
+- **Early rotation.** When the current ephemeral key can no longer encrypt, the ring rotates at
+  once instead of waiting for its schedule.
+- **Signed DEK delivery.** `PipelineDataProtector.writeDek` feeds `hkdfguard seal-dek`. The host's
+  `hkdfguard wrap --dek-envelope-file` accepts the envelope only from a signer its policy pins.
+- **`NativeSecretSource`** for certificate passwords, on Linux only (macOS and Windows keep the
+  certificate in the keychain or certificate store, which needs no password). Secret names are
+  1-64 lowercase `[a-z0-9._-]`.
+- **`HkdfGuardNative.capabilities`**, which reports what the installed library supports.
+
+### Fixes
+
+- **`ProtectedCache` values no longer expire with their key.** A value the application added was
+  encrypted under the current ephemeral key and was reported missing once that key retired. Now the
+  cache re-encrypts every value under the new key each time the ring rotates, while the old key
+  still decrypts. The ring tells it through the new `KeyRing.addRotationCallback`. The
+  re-encryption is recorded as the `hkdfguard.cache.re_encrypt` span and operation.
+- **Pipeline secret names can no longer make the same file name.** A pipeline file name is the
+  secret name with each `/` and `#` replaced by `__`, so `a/b`, `a#b` and `a__b` all wrote `a__b`,
+  and runs sharing a folder could replace each other's values. `SecretPipelineWriter` now refuses a
+  name that holds `__`, has `_` beside `/` or `#`, has an empty part (a leading or trailing `/`, or
+  `//`), or has `/` or `#` in its key. File names are unchanged for every other name. The one pair
+  left, `a/b` and `a#b`, is refused within one writer, and the new
+  `writeProtectedSecretFiles(folder, { replaceExisting: false })` writes nothing if any of its
+  files is already in the folder. See [Name the secrets](how-to/deliver-a-dek.md#name-the-secrets).
+- **An escaped item in a template now always reads as literal text.** In a template source,
+  `$${name}` reads as `${name}`. A value whose only items were escaped was returned with the `$$`
+  still in it, because it wasn't run through the resolver; now it is.
+
+### Telemetry and logging
+
+- The managed provider's source is `HkdfGuard.CryptoProvider.Managed` (was
+  `HkdfGuard.CryptoProvider.AesGcm256`), with spans `hkdfguard.crypto_provider_managed.encrypt`
+  and `.decrypt` (were `hkdfguard.crypto_provider_aes_gcm256.*`). The `HkdfGuard.KeyWrapping.V1`
+  source and the `background_refresh` span are gone. Update any
+  dashboards or filters that name them.
+- Each key's encrypt and decrypt carry an `hkdfguard.algorithm` attribute. Ephemeral rotation
+  carries `hkdfguard.trigger` (`schedule` or `limit`).
+- Log event 14 is `EphemeralKeyRotationStarted`. `NativeCryptoProvider` logs events 15-19: key
+  access suspended, key access resumed, encryption limit reached, DEK past
+  `encrypt_max_age_seconds`, and DEK past `max_age_seconds`. Give `NativeCryptoProviderFactory` a
+  logger to receive them. The refresh-loop events and the key file age events 11 and 12 are gone.
+- The native library writes session refreshes, suspensions and budget warnings to its own audit
+  log.
+
+### Upgrading from 0.9.2
+
+1. Install the native library 0.9.4 on every host, and re-wrap every key file (`hkdfguard wrap`)
+   into a folder beneath a key file root.
+2. Replace `@runsecure/hkdfguard-keywrapping-native-v1` with `@runsecure/hkdfguard-native` (and
+   `-native-interop` if you call `hardenProcess` or `allowMacUserInstall`), and
+   `@runsecure/hkdfguard-cryptoprovider-aesgcm256` with `-cryptoprovider-managed`.
+3. In `buildKeyRing`, drop `keyWrapper`, `keyRefreshInterval`, `refreshFailurePolicy` and
+   `keyFileMaxAgeDays`; pass `serviceName` and `cryptoProviderFactory: new NativeCryptoProviderFactory()`.
+4. In the pipeline, replace `AesGcmPipelineDataProtector` with `PipelineDataProtector`, and emit
+   the host's `KeyFiles` entry with the algorithm (see [Deliver a DEK](how-to/deliver-a-dek.md)).
+5. If you used a cloud KMS key wrapper, deliver the DEK to the host's `hkdfguard wrap` instead.

@@ -150,7 +150,7 @@ export function cacheMatchKey(name: string): string {
 }
 
 /**
- * Why `name` is not a valid service name - the identity of a KEK in the native KMS library: 1 to
+ * Why `name` is not a valid service name - the identity of a KEK in the native library: 1 to
  * {@link MAX_SERVICE_NAME_LENGTH} characters, each an ASCII letter, digit or '.', not starting with
  * '.' and never containing "..". Returns undefined for a valid name. The messages match every
  * other port's.

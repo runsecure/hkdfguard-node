@@ -2,8 +2,8 @@
  * HkdfGuard's integration with HashiCorp Vault - the Node port of the .NET, Java and Python
  * HkdfGuard.Integration.HashiCorpVault libraries: VaultClient, a port of vault-client-go - generic
  * reads and writes, and typed methods generated from Vault's OpenAPI spec - with tokens held only
- * protected by the key ring; and what every HkdfGuard Vault integration (the transit key wrapper,
- * the KV secret cache) shares, through Node's own http and https clients with no third-party
+ * protected by the key ring; and what every HkdfGuard Vault integration (the KV secret cache, the
+ * pipeline writer) shares, through Node's own http and https clients with no third-party
  * dependency:
  *
  *  - VaultTlsOptions: the CA certificates trusted and the client certificate presented - PEM, or

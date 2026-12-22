@@ -1,7 +1,7 @@
 {
   "name": "hkdfguard-node",
   "private": true,
-  "description": "HkdfGuard key wrapping and secrets protection libraries for Node.js",
+  "description": "HkdfGuard data and secrets protection libraries for Node.js, over the native HkdfGuard library",
   "license": "SEE LICENSE IN LICENSE",
   "workspaces": [
     "packages/test-support",

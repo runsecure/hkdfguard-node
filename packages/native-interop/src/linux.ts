@@ -121,7 +121,7 @@ export function linuxVerifyBeforeLoading(library: string, initialEnvironment: Ui
   linuxVerifyListing(library, linuxParseListing(library, output), linuxTrustedFile);
 }
 
-/** Verifies and loads the Linux native KMS library (see linuxpolicy.ts). */
+/** Verifies and loads the Linux native library (see linuxpolicy.ts). */
 export function loadLinuxLibrary(): BoundNativeLibrary {
   const native = nativeAddon();
   const found = linuxChoosePath(linuxCandidatePaths(process.arch), unixProbe);

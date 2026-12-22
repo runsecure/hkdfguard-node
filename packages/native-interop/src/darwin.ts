@@ -36,7 +36,7 @@ function lstatStatus(path: string): FileStatus {
 }
 
 /**
- * Verifies and loads the macOS native KMS library (see macpolicy.ts): the system install, or - only
+ * Verifies and loads the macOS native library (see macpolicy.ts): the system install, or - only
  * when `allowUserInstall` (allowMacUserInstall) - the per-user one.
  */
 export function loadDarwinLibrary(allowUserInstall: boolean): BoundNativeLibrary {

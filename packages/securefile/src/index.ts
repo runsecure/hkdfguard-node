@@ -17,7 +17,7 @@
  * (native/hkdfguard_securefile.c), compiled by node-gyp when the package is installed: it needs
  * Python 3 and a C compiler on every platform.
  *
- * This package is standalone: it does not depend on, or load, the native KMS library or its loader.
+ * This package is standalone: it does not depend on, or load, the native library or its loader.
  */
 export { readTrustedFile, readTrustedFileSync, readTrustedFileWith } from './trustedfile.js';
 export { KeyFileTrust, type KeyFileTrustOptions } from './trust.js';

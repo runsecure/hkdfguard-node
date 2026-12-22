@@ -32,8 +32,8 @@ const DEFAULT_KEY = 'value';
  * is retried as {@link HashiCorpVaultPipelineOptions} says, as every HkdfGuard Vault integration
  * retries.
  *
- * The token comes from a VaultTokenSource - plaintext, as the transit key wrapper's does, since a
- * pipeline has no key ring yet - asked once per secret read and copied into a buffer zeroed once the
+ * The token comes from a VaultTokenSource - plaintext, since a pipeline has no key ring
+ * yet - asked once per secret read and copied into a buffer zeroed once the
  * read is done. Node takes header values only as strings, which JavaScript can't erase: each request
  * leaves the token in the header's string and the request head Node builds from it. Requests go to
  * /v1/ under Vault's address, which must be https except on loopback; no redirect is ever followed.

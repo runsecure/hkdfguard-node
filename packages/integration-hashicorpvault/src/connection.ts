@@ -1,5 +1,5 @@
-// What every HkdfGuard Vault integration - the client, the transit key wrapper and the KV secret
-// cache - checks about Vault's address, the paths under it and how it is reached.
+// What every HkdfGuard Vault integration - the client, the KV secret cache and the pipeline
+// writer - checks about Vault's address, the paths under it and how it is reached.
 import { Agent as HttpAgent } from 'node:http';
 import { isIPv4 } from 'node:net';
 import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
@@ -137,7 +137,7 @@ export interface VaultConnectionSettings {
 }
 
 /**
- * How the transit key wrapper and the KV secret cache reach Vault: what their options share, checked
+ * How the KV secret cache and the pipeline writer reach Vault: what their options share, checked
  * by {@link checkConnectionOptions}. Every member is optional.
  */
 export interface VaultConnectionOptions {

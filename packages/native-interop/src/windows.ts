@@ -97,7 +97,7 @@ export function winLoadFrom(native: NativeAddon, path: string, expectedPublisher
     isFile = false;
   }
   if (!isFile) {
-    throw new NotInstalledError(`The HkdfGuard native KMS library is not installed at '${path}'. Install it there; it is never loaded from anywhere else.`);
+    throw new NotInstalledError(`The HkdfGuard native library is not installed at '${path}'. Install it there; it is never loaded from anywhere else.`);
   }
 
   winVerifyLocation(native, path);
@@ -124,7 +124,7 @@ export function winLoadFrom(native: NativeAddon, path: string, expectedPublisher
   }
 }
 
-/** Verifies and loads the Windows native KMS library from %ProgramFiles%\HkdfGuard\v1. */
+/** Verifies and loads the Windows native library from %ProgramFiles%\HkdfGuard\v1. */
 export function loadWindowsLibrary(): BoundNativeLibrary {
   const native = nativeAddon();
   return winLoadFrom(native, winInstalledPath(native), WIN_EXPECTED_PUBLISHER);

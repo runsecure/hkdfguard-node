@@ -1,7 +1,7 @@
 {
   "name": "@runsecure/hkdfguard-securefile",
-  "version": "0.9.2",
-  "description": "Reads a wrapped-key file only from where no untrusted account could have written or replaced it: the native library's key-file checks, in TypeScript, for key wrappers with no native library to read through.",
+  "version": "0.9.4",
+  "description": "Reads a file - a secret file, a certificate - only from where no untrusted account could have written or replaced it: the native library's key-file location checks, in TypeScript, for files that aren't key files.",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
@@ -30,7 +30,7 @@
     "test": "node --test --test-timeout=120000 \"dist/**/*.test.js\""
   },
   "dependencies": {
-    "@runsecure/hkdfguard-abstractions": "0.9.2"
+    "@runsecure/hkdfguard-abstractions": "0.9.4"
   },
   "engines": {
     "node": ">=22"

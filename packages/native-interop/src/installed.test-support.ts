@@ -16,7 +16,7 @@ import { Status } from './status.js';
 import { DEFAULT_TEST_SERVICE, TEST_OTHER_SERVICE_VARIABLE, TEST_SERVICE_VARIABLE, UNPROVISIONED_SERVICE_NAME } from './testservices.test-support.js';
 
 /*
- * How the tests against this platform's installed native KMS library are gated - shared by
+ * How the tests against this platform's installed native library are gated - shared by
  * native.test.ts, linux.test.ts and windows.test.ts. Not part of the package.
  *
  * - Without the library installed, a test needing it is skipped.

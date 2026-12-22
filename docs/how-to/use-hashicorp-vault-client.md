@@ -104,9 +104,6 @@ const encrypted = await vault.secrets.transitEncrypt('myapp-key', { plaintext: B
 const ciphertext = encrypted?.data?.ciphertext?.asString();
 ```
 
-To wrap HkdfGuard's data encryption keys with transit, use `HashiCorpVaultTransitKeyWrapper`
-(`@runsecure/hkdfguard-keywrapping-hashicorpvault`) instead.
-
 ## 6. Per-request settings
 
 Every method takes `VaultRequestOptions` last: `token`, `namespace`, `mfaCredentials`,

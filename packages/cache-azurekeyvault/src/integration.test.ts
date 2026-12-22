@@ -41,8 +41,8 @@ const HOW_TO = 'docs/how-to/run-azure-key-vault-secret-cache-integration-tests.m
 /**
  * The settings file at the repository root - the nearest directory above this file that holds
  * package-lock.json - as NAME=value lines, '#' and '!' starting a comment; empty if there is none.
- * The same local file, ignored by git, that the key wrapping integration tests and hkdfguard-java's
- * and hkdfguard-python's read: it names a secret only - DefaultAzureCredential signs in with az
+ * The same local file, ignored by git, that hkdfguard-java's and hkdfguard-python's tests
+ * read: it names a secret only - DefaultAzureCredential signs in with az
  * login, so no credential ever goes in it.
  */
 function settings(): Map<string, string> {

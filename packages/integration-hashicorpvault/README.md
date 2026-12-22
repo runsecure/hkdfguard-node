@@ -3,7 +3,7 @@
 HkdfGuard's integration with HashiCorp Vault - the Node port of the .NET, Java and Python
 `HkdfGuard.Integration.HashiCorpVault` libraries - through Node's own `node:http` and `node:https`,
 with no third-party dependency. It holds `VaultClient`, and what every HkdfGuard Vault integration
-shares: `@runsecure/hkdfguard-keywrapping-hashicorpvault` and `@runsecure/hkdfguard-cache-hashicorpvault`
+shares: `@runsecure/hkdfguard-cache-hashicorpvault` and `@runsecure/hkdfguard-pipeline-hashicorpvault`
 are built on it, and re-export what their callers use.
 
 ## Vault client
@@ -54,12 +54,12 @@ after changing `generator.json`, or after pulling a newer `openapi.json` from Va
   `KeyFileTrust`, administrators only by default) could have written it: whoever could replace the
   CA file could point the client at a server of their own.
 - **Tokens**: `VaultTokenSource` and `StaticVaultTokenSource` copy the token into a buffer the
-  integration zeroes, for one that runs before there is a key ring (the transit key wrapper);
+  integration zeroes, for one that runs before there is a key ring (the pipeline writer);
   `VaultTokenProvider` and `StaticVaultToken` hand it over protected by the key ring.
 - **`VaultRequestError`** (`ERR_HKDFGUARD_VAULT_REQUEST`): a request Vault refused, or that got no
   answer, with its status, never the token; `isTransient` for 429, a 5xx other than 501, or no answer.
-- **`VaultConnectionOptions`**: the mount, namespace, timeout, retries, agent and TLS the transit
-  key wrapper's and the KV secret cache's options extend, checked by one `checkConnectionOptions`,
+- **`VaultConnectionOptions`**: the mount, namespace, timeout, retries, agent and TLS the KV secret
+  cache's and the pipeline writer's options extend, checked by one `checkConnectionOptions`,
   with one set of limits (`MIN_RETRY_COUNT`, `MAX_RETRY_COUNT`, `MAX_RETRY_DELAY_MS`,
   `MAX_TIMEOUT_MS`) and defaults (`DEFAULT_TIMEOUT_MS`, `DEFAULT_RETRY_DELAY_MS`).
 - **The address, path and token checks** (`apiBase`, which `VaultClient` uses too), and the runner the

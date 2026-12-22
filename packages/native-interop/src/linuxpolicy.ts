@@ -153,7 +153,7 @@ export function linuxRequireMinimumVersion(path: string, packageVersion: string 
 export function linuxCandidatePaths(arch: string): string[] {
   const triplet = arch === 'x64' ? 'x86_64-linux-gnu' : arch === 'arm64' ? 'aarch64-linux-gnu' : undefined;
   if (triplet === undefined) {
-    throw new UnsupportedPlatformError(`The HkdfGuard native KMS library is built for x64 and arm64 Linux only; this process is ${arch}.`);
+    throw new UnsupportedPlatformError(`The HkdfGuard native library is built for x64 and arm64 Linux only; this process is ${arch}.`);
   }
   return [`/usr/lib/${triplet}/${LINUX_FILE_NAME}`, `${LINUX_LIB64_DIRECTORY}/${LINUX_FILE_NAME}`];
 }
@@ -167,7 +167,7 @@ export function linuxChoosePath(candidates: readonly string[], probe: (path: str
       throw new UntrustedError(`Could not tell whether the HkdfGuard native library '${candidate}' exists (statx failed with errno ${errno}); refusing to guess or to fall back to another location.`);
     }
   }
-  throw new NotInstalledError(`The HkdfGuard native KMS library is not installed. Install the libhkdfguard1 package (hkdfguard-libs on RPM distributions); it is loaded only from ${candidates.map((c) => `'${c}'`).join(' or ')}.`);
+  throw new NotInstalledError(`The HkdfGuard native library is not installed. Install the libhkdfguard1 package (hkdfguard-libs on RPM distributions); it is loaded only from ${candidates.map((c) => `'${c}'`).join(' or ')}.`);
 }
 
 /** lstat-style status of a path, or undefined when nothing is there; throws for any other failure. */

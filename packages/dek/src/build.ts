@@ -12,7 +12,7 @@ const HOUR_MS = 60 * 60 * 1000;
 
 /** How often a ring with ephemeral keys rotates them, unless configured otherwise. */
 export const DEFAULT_EPHEMERAL_KEY_ROTATION_HOURS = 24;
-/** The shortest rotation accepted - rotating faster loads the KMS for no security. */
+/** The shortest rotation accepted - rotating faster loads the KEK for no security. */
 export const MIN_EPHEMERAL_KEY_ROTATION_HOURS = 1;
 /**
  * The longest rotation accepted: 596 hours, the most whole hours a Node.js timer can wait. A delay
