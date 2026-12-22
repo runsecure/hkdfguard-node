@@ -223,6 +223,9 @@ describe('HashiCorpVaultSecretPipelineWriter', () => {
     [403, '{"errors":["permission denied"]}', "Couldn't read 'item': Vault answered 403 Forbidden: permission denied"],
     [404, '{"errors":["no handler for route \\"secret/data/item\\""]}', "Couldn't read 'item': Vault answered 404 NotFound: no handler for route"],
     [404, '<html>Not Found</html>', "Couldn't read 'item': Vault answered 404 NotFound"],
+    [404, '{"data":null,"warnings":["Invalid path for a versioned K/V secrets engine."]}',
+      "Couldn't read 'item': Vault answered 404 NotFound: Invalid path for a versioned K/V secrets engine."],
+    [404, '{"message":"no route"}', "Couldn't read 'item': Vault answered 404 NotFound"],
     [500, '', "Couldn't read 'item': Vault answered 500 InternalServerError"],
     [502, '<html>Bad Gateway</html>', "Couldn't read 'item': Vault answered 502 BadGateway"],
   ];

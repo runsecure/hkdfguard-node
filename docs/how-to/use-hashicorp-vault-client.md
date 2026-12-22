@@ -41,8 +41,10 @@ Or read the options from the `VAULT_*` environment variables vault-client-go rea
 `VAULT_TOKEN` (protected with the protector you pass), `VAULT_NAMESPACE`, `VAULT_CLIENT_TIMEOUT`,
 `VAULT_CACERT` and the other TLS variables, `VAULT_RATE_LIMIT`, the retry variables. TLS files are
 read only from where administrators, or the `KeyFileTrust` you set as `tls.fileTrust`, could have
-written them; `VAULT_SKIP_VERIFY` warns the process (code `HKDFGUARD_VAULT_TLS_UNVERIFIED`) each
-time it turns certificate checks off:
+written them. `VAULT_SKIP_VERIFY=true` is refused unless you pass
+`{ allowInsecureFromEnvironment: true }` as `fromEnvironment`'s third argument - for development
+only - and then warns the process (code `HKDFGUARD_VAULT_TLS_UNVERIFIED`) each time it turns
+certificate checks off:
 
 ```ts
 const vault = new VaultClient(tokenProtector, VaultClientOptions.fromEnvironment(tokenProtector));
@@ -143,7 +145,9 @@ const unwrapped = await vault.unwrap(wrapped!.wrapInfo!.token!, KvV2ReadResponse
   an error's properties doesn't write the body. `requestUrl` has no query, fragment or user info. `VaultClient.isErrorStatus(error, 404)` finds it among an error's
   causes.
 - `VaultRedirectError`: a redirect the client wouldn't follow. Redirects are off unless
-  `followRedirects` is set, since they'd carry the token wherever they point. A 3xx other than 301,
+  `followRedirects` is set, since they'd carry the token wherever they point; even then a redirect
+  is followed only to the address's own host or one `redirectHosts` names (a cluster's other nodes,
+  as their `api_addr` names them). A 3xx other than 301,
   302 or 307 is never followed, and never read as Vault's answer. `redirectLocation` and
   `requestUrl` have no query, fragment or user info.
 - `VaultClientOptions.fromEnvironment` refuses a variable it can't read with a `RangeError` that

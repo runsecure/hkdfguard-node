@@ -3,7 +3,7 @@ import { ClosedError, InvalidArgumentError, wipe, type PipelineDataProtector } f
 import { JsonReader, JsonToken, MalformedJsonError } from '@runsecure/hkdfguard-abstractions/internal';
 import {
   apiBase, checkConnectionOptions, chunksOf, copyTokenWithin, isValidPath, MAX_ERROR_BODY_LENGTH, MAX_TOKEN_LENGTH, putToken, readBody,
-  readVaultErrors, sendAttempt, vaultHeaders, VaultConnector, vaultRefusal, withRetries, type VaultTokenSource,
+  readKvRefusal, sendAttempt, vaultHeaders, VaultConnector, vaultRefusal, withRetries, type KvReadRefusal, type VaultTokenSource,
 } from '@runsecure/hkdfguard-integration-hashicorpvault';
 import { InvalidSecretDataError, PinnedBody, SecretPipelineWriter, type SecretRequest } from '@runsecure/hkdfguard-pipeline';
 import { VaultKvVersion, type HashiCorpVaultPipelineOptions } from './options.js';
@@ -177,18 +177,19 @@ export class HashiCorpVaultSecretPipelineWriter extends SecretPipelineWriter {
 
     // A refusal holds no secret; one over the limit isn't Vault's, and is read as no errors.
     const refusal = await readBody(chunksOf(response), MAX_ERROR_BODY_LENGTH);
-    let errors: string[] | undefined;
+    let answer: KvReadRefusal | undefined;
     try {
-      errors = refusal === undefined ? undefined : readVaultErrors(refusal.view());
+      answer = refusal === undefined ? undefined : readKvRefusal(refusal.view());
     } finally {
       refusal?.close();
     }
 
     // Nothing at the path: Vault answers 404 with an empty error list - or, for a KV version 2
-    // secret whose latest version is deleted, with its metadata and none. A 404 naming an error (no
-    // such mount) or that isn't Vault's JSON (a proxy's page) is a failure.
-    if (status === 404 && errors !== undefined && errors.length === 0) return new Map();
-    throw vaultRefusal(status, errors, `Couldn't read '${path}'`);
+    // secret whose latest version is deleted, with its metadata and none - and no warning. A 404
+    // naming an error (no such mount), with a warning (a KV version 2 mount read at a version 1
+    // path), or that isn't Vault's (a proxy's page) is a failure.
+    if (status === 404 && answer?.notFound === true) return new Map();
+    throw vaultRefusal(status, answer?.errors, `Couldn't read '${path}'`);
   }
 
   // Encrypts the value of each requested key in the secret's data object, by file name.

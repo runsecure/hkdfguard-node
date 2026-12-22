@@ -76,8 +76,8 @@ describe('ComponentTelemetry', () => {
     });
   }
 
-  for (const failAt of ['start', 'span', 'after'] as const) {
-    it(`a tracer that throws (${failAt}) changes neither what an operation returns nor what it throws, and it runs once`, async () => {
+  for (const failAt of ['start', 'span', 'after', 'drop', 'skip'] as const) {
+    it(`a tracer that throws or misbehaves (${failAt}) changes neither what an operation returns nor what it throws, and it runs once`, async () => {
       const component = HkdfGuardTelemetry.root;
       const restore = withSensitiveLogging(component, true);
       const failing = useFailingTracer(failAt);

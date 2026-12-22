@@ -215,6 +215,19 @@ describe('GoogleSecretManagerSecretPipelineWriter', () => {
     assertTheOneResponseWasZeroed(parsed);
   });
 
+  it('refuses a payload without its checksum, and zeroes it', async (t) => {
+    const { google, create } = await setUp(t);
+    const parsed = recordParsed(t);
+    google.set('item', 's3cret');
+    google.tamper = (r) => ({ name: r.name, payload: { data: r.payload!.data } });
+    const writer = create(['item']);
+
+    await assert.rejects(writer.pullSecrets(), (e: unknown) => e instanceof InvalidSecretDataError && /came without its CRC32C/.test((e as Error).message));
+
+    assert.equal(writer.protectedSecrets.size, 0);
+    assertTheOneResponseWasZeroed(parsed);
+  });
+
   it('refuses a payload not matching its checksum, and zeroes it', async (t) => {
     const { google, create } = await setUp(t);
     const parsed = recordParsed(t);
@@ -238,16 +251,16 @@ describe('GoogleSecretManagerSecretPipelineWriter', () => {
     });
   }
 
-  it('finds nothing in a response without a payload, and accepts one without a checksum', async (t) => {
+  it('finds nothing in a response without a payload', async (t) => {
     const { google, create, decrypt } = await setUp(t);
     google.set('none', 'x');
-    google.set('unchecked', 's3cret');
-    google.tamper = (r) => (r.name!.includes('/none/') ? { name: r.name } : { name: r.name, payload: { data: r.payload!.data } });
-    const writer = create(['none', 'unchecked']);
+    google.set('checked', 's3cret');
+    google.tamper = (r) => (r.name!.includes('/none/') ? { name: r.name } : r);
+    const writer = create(['none', 'checked']);
 
     await assert.rejects(writer.pullSecrets(), (error: unknown) => error instanceof SecretsNotFoundError && error.secretNames.join() === 'none');
 
-    assert.equal(decrypt(writer.protectedSecrets.get('unchecked'), 'unchecked'), 's3cret');
+    assert.equal(decrypt(writer.protectedSecrets.get('checked'), 'checked'), 's3cret');
   });
 
   it('retries UNAVAILABLE, as the client does', async (t) => {

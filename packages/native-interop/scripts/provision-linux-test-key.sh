@@ -75,6 +75,8 @@ readonly KEY_FILE_ROOT="/var/lib/hkdfguard/keys"
 readonly MINIMUM_VERSION="0.9.4"
 # Written by builds before 0.9.4, which derived TPM keys from it. 0.9.4 never reads it.
 readonly OLD_SECRET="${ETC_DIR}/tpm.derivation-secret"
+# The script's old path, kept as it is: it is an identifier, not a path - every port's copy of this
+# script lists it among KNOWN_MARKERS to recognise a policy this one wrote.
 readonly MARKER="# Written by hkdfguard-node packages/keywrapping-native-v1/scripts/provision-linux-test-key.sh - test hosts only."
 # Every port's copy of this script writes its policy under its own marker; any of them counts as
 # ours.
@@ -140,6 +142,57 @@ read_pin() {
     sed -n "s/^${key} = \"\\([0-9a-f]\\{1,\\}\\)\"\$/\\1/p" -- "${POLICY}" | head -n 1
 }
 
+# The tool runs as root below and the library reads the policy written here, so both must be the
+# files the packages installed - checked before anything is run or changed, in every mode.
+verify_packages() {
+    local version changed lib_package candidate
+    if command -v dpkg-query >/dev/null; then
+        version="$(dpkg-query -W -f='${Version}' libhkdfguard1 2>/dev/null || true)"
+        [[ -n ${version} ]] || die "the libhkdfguard1 package is not installed"
+        dpkg --compare-versions "${version}" ge "${MINIMUM_VERSION}" \
+            || die "libhkdfguard1 ${version} is installed; this script needs ${MINIMUM_VERSION} or later"
+        # The tool runs below and the library reads the policy written here, so make sure both are the
+        # files the packages installed. dpkg --verify prints nothing when every checksum matches.
+        changed="$(dpkg --verify hkdfguard libhkdfguard1 2>&1 || true)"
+        [[ -z ${changed} ]] || die "the installed hkdfguard packages don't match their checksums:"$'\n'"${changed}"
+    elif command -v rpm >/dev/null; then
+        # The library package is hkdfguard-libs on Fedora and RHEL, libhkdfguard1 on SUSE.
+        lib_package=""
+        for candidate in hkdfguard-libs libhkdfguard1; do
+            if rpm -q --quiet "${candidate}"; then lib_package="${candidate}"; break; fi
+        done
+        [[ -n ${lib_package} ]] || die "neither hkdfguard-libs nor libhkdfguard1 is installed"
+        rpm -q --quiet hkdfguard || die "the hkdfguard package is not installed"
+        version="$(rpm -q --qf '%{VERSION}' "${lib_package}")"
+        [[ "$(printf '%s\n%s\n' "${MINIMUM_VERSION}" "${version}" | sort -V | head -n 1)" == "${MINIMUM_VERSION}" ]] \
+            || die "${lib_package} ${version} is installed; this script needs ${MINIMUM_VERSION} or later"
+        # rpm -V prints a line for each file that differs from what the package installed; the policy
+        # and other configuration files (%config) are expected to change, so they are left out.
+        changed="$(rpm -V --noconfig hkdfguard "${lib_package}" 2>&1 || true)"
+        [[ -z ${changed} ]] || die "the installed hkdfguard packages don't match their checksums:"$'\n'"${changed}"
+    else
+        die "neither dpkg nor rpm is here, so the installed hkdfguard packages can't be checked"
+    fi
+}
+
+# ${KEY_DIR} holds the KEKs' files, which root shreds, deletes and chgrps below: it must be
+# root's, a folder itself, and writable by root alone - else a member of its group could plant a
+# link there and have root act on whatever it points at.
+check_key_dir() {
+    [[ ! -L ${KEY_DIR} ]] || die "${KEY_DIR} is a symbolic link; the hkdfguard package creates it as a folder - fix it by hand"
+    [[ -d ${KEY_DIR} ]] || die "${KEY_DIR} is missing; the hkdfguard package creates it - reinstall the package"
+    local owner mode
+    read -r owner mode < <(stat -c '%U %a' -- "${KEY_DIR}")
+    [[ ${owner} == root ]] && (( (8#${mode} & 8#022) == 0 )) \
+        || die "${KEY_DIR} is ${owner} ${mode}; it must be root-owned and writable by root alone (the package installs it root:hkdfguard 0750)"
+}
+
+# A KEK file root acts on: refused if it is a symbolic link, or anything but a file.
+check_key_file() {
+    [[ ! -L $1 ]] || die "$1 is a symbolic link; a key file is never one - remove it by hand after checking where it points"
+    [[ ! -e $1 || -f $1 ]] || die "$1 isn't a file; remove it by hand"
+}
+
 # Retires a test service's KEK. With its key loading under the current policy, through hkdfguard
 # retire, which confirms the fingerprint and audits it. Otherwise (a stale pin, a missing
 # authValue file) the key can't be loaded to confirm anything; a TPM KEK exists only as its two
@@ -156,16 +209,30 @@ retire() {
         note "${svc}: retired KEK ${fingerprint}"
         return
     fi
-    [[ -e ${KEY_DIR}/${svc}.tpmauth ]] && shred -u -- "${KEY_DIR}/${svc}.tpmauth"
+    check_key_file "${KEY_DIR}/${svc}.tpmauth"
+    check_key_file "${KEY_DIR}/${svc}.tpmkey"
+    if [[ -e ${KEY_DIR}/${svc}.tpmauth ]]; then shred -u -- "${KEY_DIR}/${svc}.tpmauth"; fi
     rm -f -- "${KEY_DIR}/${svc}.tpmkey"
     note "${svc}: its key wouldn't load to be retired, so its key file and authValue file were deleted"
 }
 
 if [[ ${mode} == remove ]]; then
+    # As before provisioning: the packages are checked before the tool runs as root, and the folders
+    # before root deletes anything in them.
+    verify_packages
+    check_key_dir
     for svc in "${SERVICES[@]}"; do retire "${svc}"; done
-    # Holds nothing but the tests' own key files, which are useless once the KEKs are gone.
+    # Holds nothing but the tests' own key files, which are useless once the KEKs are gone. Deleted
+    # only where provisioning made it: in a root-owned key file root, owned by the account that ran
+    # sudo.
     tests_dir="${KEY_FILE_ROOT}/${SUDO_USER-}-tests"
-    if [[ -n ${SUDO_USER-} && -d ${tests_dir} && ! -L ${tests_dir} ]]; then
+    if [[ -n ${SUDO_USER-} && ${SUDO_USER} != root && -d ${tests_dir} && ! -L ${tests_dir} ]]; then
+        [[ ! -L ${KEY_FILE_ROOT} ]] || die "${KEY_FILE_ROOT} is a symbolic link; remove ${tests_dir} by hand"
+        read -r root_owner root_mode < <(stat -c '%U %a' -- "${KEY_FILE_ROOT}")
+        [[ ${root_owner} == root ]] && (( (8#${root_mode} & 8#022) == 0 )) \
+            || die "${KEY_FILE_ROOT} is ${root_owner} ${root_mode}, not root's alone; remove ${tests_dir} by hand"
+        [[ $(stat -c '%U' -- "${tests_dir}") == "${SUDO_USER}" ]] \
+            || die "${tests_dir} isn't owned by ${SUDO_USER}, as provisioning made it; remove it by hand"
         rm -rf --one-file-system -- "${tests_dir}"
         note "removed ${tests_dir}"
     fi
@@ -186,33 +253,7 @@ TEST_USER="${SUDO_USER-}"
 
 # --- Preflight ---------------------------------------------------------------------------------
 
-if command -v dpkg-query >/dev/null; then
-    version="$(dpkg-query -W -f='${Version}' libhkdfguard1 2>/dev/null || true)"
-    [[ -n ${version} ]] || die "the libhkdfguard1 package is not installed"
-    dpkg --compare-versions "${version}" ge "${MINIMUM_VERSION}" \
-        || die "libhkdfguard1 ${version} is installed; this script needs ${MINIMUM_VERSION} or later"
-    # The tool runs below and the library reads the policy written here, so make sure both are the
-    # files the packages installed. dpkg --verify prints nothing when every checksum matches.
-    changed="$(dpkg --verify hkdfguard libhkdfguard1 2>&1 || true)"
-    [[ -z ${changed} ]] || die "the installed hkdfguard packages don't match their checksums:"$'\n'"${changed}"
-elif command -v rpm >/dev/null; then
-    # The library package is hkdfguard-libs on Fedora and RHEL, libhkdfguard1 on SUSE.
-    lib_package=""
-    for candidate in hkdfguard-libs libhkdfguard1; do
-        if rpm -q --quiet "${candidate}"; then lib_package="${candidate}"; break; fi
-    done
-    [[ -n ${lib_package} ]] || die "neither hkdfguard-libs nor libhkdfguard1 is installed"
-    rpm -q --quiet hkdfguard || die "the hkdfguard package is not installed"
-    version="$(rpm -q --qf '%{VERSION}' "${lib_package}")"
-    [[ "$(printf '%s\n%s\n' "${MINIMUM_VERSION}" "${version}" | sort -V | head -n 1)" == "${MINIMUM_VERSION}" ]] \
-        || die "${lib_package} ${version} is installed; this script needs ${MINIMUM_VERSION} or later"
-    # rpm -V prints a line for each file that differs from what the package installed; the policy
-    # and other configuration files (%config) are expected to change, so they are left out.
-    changed="$(rpm -V --noconfig hkdfguard "${lib_package}" 2>&1 || true)"
-    [[ -z ${changed} ]] || die "the installed hkdfguard packages don't match their checksums:"$'\n'"${changed}"
-else
-    die "neither dpkg nor rpm is here, so the installed hkdfguard packages can't be checked"
-fi
+verify_packages
 
 in_group() { id -nG -- "$1" | tr ' ' '\n' | grep -qx -- "$2"; }
 
@@ -220,7 +261,7 @@ in_group() { id -nG -- "$1" | tr ' ' '\n' | grep -qx -- "$2"; }
 in_group "${TEST_USER}" tss \
     || die "${TEST_USER} is not in the tss group, so it can't open ${TPM_DEVICE}: sudo usermod -aG tss ${TEST_USER}, then sign out and in"
 
-[[ -d ${KEY_DIR} ]] || die "${KEY_DIR} is missing; the hkdfguard package creates it - reinstall the package"
+check_key_dir
 key_group="$(stat -c '%G' -- "${KEY_DIR}")"
 in_group "${TEST_USER}" "${key_group}" \
     || die "${TEST_USER} is not in ${key_group}, the group that may read ${KEY_DIR}: sudo usermod -aG ${key_group} ${TEST_USER}, then sign out and in"
@@ -314,8 +355,9 @@ echo "         the library, not only the tests. Keep this host for development; 
 # unless that is the group policy names.
 for svc in "${SERVICES[@]}"; do
     auth="${KEY_DIR}/${svc}.tpmauth"
+    check_key_file "${auth}"
     if [[ -e ${auth} && $(stat -c '%G' -- "${auth}") != "${GROUP}" ]]; then
-        chgrp -- "${GROUP}" "${auth}"
+        chgrp -h -- "${GROUP}" "${auth}"
         note "${svc}: its authValue file is now readable by ${GROUP}"
     fi
 done

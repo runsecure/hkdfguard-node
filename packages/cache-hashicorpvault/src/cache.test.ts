@@ -864,6 +864,9 @@ describe('HashiCorpVaultSecretCache: what Vault answers', () => {
   const otherAnswers: [Answer, string][] = [
     [{ status: 404, body: '{"errors":["no handler for route \\"nope/data/item\\". route entry not found."]}' }, 'no handler for route'],
     [{ status: 404, body: '<html>Not Found</html>' }, 'Vault answered 404'],
+    // A KV version 2 mount read at a version 1 path (kvVersion wrong), and a gateway's JSON: neither is a missing secret.
+    [{ status: 404, body: '{"data":null,"warnings":["Invalid path for a versioned K/V secrets engine."]}' }, '404 NotFound: Invalid path for a versioned K/V'],
+    [{ status: 404, body: '{"message":"no route"}' }, 'Vault answered 404 NotFound'],
     [{ status: 503, body: '{"errors":["Vault is sealed"]}' }, 'Vault is sealed'],
     [{ status: 500, body: '["internal"]' }, 'Vault answered 500'],
     [{ status: 500, body: '{"errors":"internal"}' }, 'Vault answered 500'],

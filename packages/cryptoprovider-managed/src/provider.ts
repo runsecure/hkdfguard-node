@@ -98,8 +98,14 @@ export class InMemoryCryptoProvider implements CryptoProvider {
    */
   decrypt(value: Uint8Array, result: Uint8Array, aad?: Uint8Array): number {
     const session = this.#session;
-    if (session === undefined || session.closed) throw new ClosedError('This crypto provider has been closed.');
-    return openValue(session, value, result, aad);
+    try {
+      if (session === undefined || session.closed) throw new ClosedError('This crypto provider has been closed.');
+      return openValue(session, value, result, aad);
+    } catch (error) {
+      // CryptoProvider's contract: result is zeroed whenever decrypt fails, whatever it held before.
+      wipe(result);
+      throw error;
+    }
   }
 
   valueBufferLength(plaintextLength: number): number {

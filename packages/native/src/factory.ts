@@ -1,4 +1,4 @@
-import { isAbsolute } from 'node:path';
+import { isAbsolute, posix, win32 } from 'node:path';
 import {
   aeadAlgorithmName, InvalidArgumentError, UnsupportedPlatformError, validateServiceName, wipe,
   type AeadAlgorithm, type CryptoProvider, type CryptoProviderFactory,
@@ -14,18 +14,23 @@ import { keyFileProvider, openProvider, wrappedKeyProvider, type NativeCryptoPro
 // one DEK, one algorithm (spec §7.2). Compared ignoring case on Windows only.
 const algorithmByKeyFile = new Map<string, AeadAlgorithm>();
 
+// Normalised - "C:\keys\.\a.key", "C:/keys/a.key" and "/keys//a.key" are the files they name - so
+// that another spelling of one key file can't open it under the other algorithm.
 function mapKey(serviceName: string, keyFilePath: string, platform: NodeJS.Platform): string {
-  const key = `${serviceName}\0${keyFilePath}`;
+  const key = `${serviceName}\0${platform === 'win32' ? win32.normalize(keyFilePath) : posix.normalize(keyFilePath)}`;
   return platform === 'win32' ? key.toUpperCase() : key;
 }
 
 /**
  * Whether `path` is fully qualified: absolute, and on Windows also naming its drive or share - so
  * neither `\keys\a.key` (relative to the current drive) nor `C:keys\a.key` (relative to that
- * drive's current folder) is.
+ * drive's current folder) is. A Windows device path (`\\?\C:\keys\a.key`, `\\.\C:\...`) isn't
+ * taken either: it is another spelling of a file a drive path names, which would get past the
+ * one-algorithm-per-key-file check.
  */
 export function isFullyQualified(path: string, platform: NodeJS.Platform = process.platform): boolean {
   if (platform !== 'win32') return isAbsolute(path);
+  if (/^[\\/]{2}[?.][\\/]/.test(path)) return false;
   return /^[A-Za-z]:[\\/]/.test(path) || /^[\\/]{2}[^\\/]/.test(path);
 }
 

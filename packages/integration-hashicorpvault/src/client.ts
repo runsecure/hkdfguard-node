@@ -117,6 +117,7 @@ interface Shared {
   readonly options: VaultClientOptions;
   readonly tokenProtector: DataProtector;
   readonly logger: Logger | undefined;
+  readonly redirectHosts: ReadonlySet<string>; // lower case, without brackets: the address's host and redirectHosts
   readonly requestTimeoutMs: number;
   readonly maxResponseBytes: number;
   readonly retryWaitMinMs: number;
@@ -266,17 +267,28 @@ export class VaultClient extends VaultApis {
     if (!(retryWaitMinMs >= 0 && retryWaitMinMs <= MAX_TIMEOUT_MS) || !(retryWaitMaxMs >= 0 && retryWaitMaxMs <= MAX_TIMEOUT_MS)) {
       throw new InvalidArgumentError(`The retry waits must be 0 to ${MAX_TIMEOUT_MS} ms.`);
     }
+    const retryMax = retry.retryMax ?? VaultRetryOptions.DEFAULT_RETRY_MAX;
+    // Bounded, so that a NaN or huge VAULT_MAX_RETRIES - with requestTimeoutMs 0, no deadline - can't retry forever.
+    if (typeof retryMax !== 'number' || !Number.isInteger(retryMax) || retryMax > VaultRetryOptions.MAX_RETRY_MAX) {
+      throw new InvalidArgumentError(`The retry count must be a whole number up to ${VaultRetryOptions.MAX_RETRY_MAX} (0 or less for none); it is ${String(retryMax)}.`);
+    }
     const namespace = options.namespace;
     if (namespace !== undefined && namespace !== '' && !isValidNamespace(namespace)) {
       throw new InvalidArgumentError(`The namespace '${String(namespace)}' contains non-printable characters.`);
     }
+    const redirectHosts = options.redirectHosts ?? [];
+    if (!Array.isArray(redirectHosts) || redirectHosts.some((host) => typeof host !== 'string' || !/^[A-Za-z0-9.:\[\]_-]+$/.test(host))) {
+      throw new InvalidArgumentError('redirectHosts must be an array of host names or IP addresses.');
+    }
+    const hostKey = (host: string) => (host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host).toLowerCase();
+    const redirectHostSet = new Set([hostKey(base.hostname), ...redirectHosts.map(hostKey)]);
     // The TLS settings read once, here: a certificate that can't be read fails the constructor.
     const https = httpsAgentFor(options.agent, options.tls);
 
     this.#shared = {
       https: base.https, hostname: base.hostname, port: base.port, prefix: base.prefix,
-      options, tokenProtector, logger, requestTimeoutMs, maxResponseBytes, retryWaitMinMs, retryWaitMaxMs,
-      retryMax: retry.retryMax ?? VaultRetryOptions.DEFAULT_RETRY_MAX,
+      options, tokenProtector, logger, redirectHosts: redirectHostSet, requestTimeoutMs, maxResponseBytes, retryWaitMinMs, retryWaitMaxMs,
+      retryMax: Math.max(0, retryMax),
       checkRetry: retry.checkRetry ?? defaultRetryPolicy,
       backoff: retry.backoff ?? linearJitterBackoff,
       httpsAgent: https.agent, ownHttpsAgent: https.own, httpAgent: new HttpAgent({ keepAlive: true }), closed: false,
@@ -722,6 +734,9 @@ export class VaultClient extends VaultApis {
     if (scheme !== 'https:' && !(scheme === 'http:' && (isLoopback(location.hostname) || this.#shared.options.allowUnencryptedHttp === true))) {
       throw new VaultRedirectError(status, 'the redirect would send the token over unencrypted http', text, request.method, request.url);
     }
+    if (!this.#shared.redirectHosts.has(hostname.toLowerCase())) {
+      throw new VaultRedirectError(status, 'the redirect is to a host neither the address nor redirectHosts names', text, request.method, request.url);
+    }
     return { https: scheme === 'https:', hostname, port: location.port === '' ? undefined : Number(location.port), path: location.pathname + location.search };
   }
 
@@ -894,12 +909,13 @@ function snapshot(options: VaultClientOptions): Readonly<VaultClientOptions> {
     if (value !== undefined) (copy as Record<string, unknown>)[key] = value;
   }
   if (copy.retry !== undefined && copy.retry !== null && typeof copy.retry === 'object') copy.retry = Object.freeze({ ...copy.retry });
+  if (Array.isArray(copy.redirectHosts)) copy.redirectHosts = Object.freeze([...copy.redirectHosts]);
   return Object.freeze(copy);
 }
 
 const OPTION_KEYS: readonly (keyof VaultClientOptions)[] = [
   'address', 'allowUnencryptedHttp', 'agent', 'tls', 'requestTimeoutMs', 'maxResponseBytes', 'retry', 'rateLimiter',
-  'enforceReadYourWritesConsistency', 'followRedirects', 'token', 'namespace',
+  'enforceReadYourWritesConsistency', 'followRedirects', 'redirectHosts', 'token', 'namespace',
 ];
 
 function checkTtl(ttlMs: unknown): void {

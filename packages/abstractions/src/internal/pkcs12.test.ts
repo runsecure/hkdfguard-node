@@ -7,7 +7,7 @@ import { createHash, createPublicKey, generateKeyPairSync } from 'node:crypto';
 import { describe, it } from 'node:test';
 import * as der from './der.js';
 import { DerError } from './der.js';
-import { bmpPassword, IterationBudget, MAX_ITERATIONS, MAX_TOTAL_ITERATIONS, Pkcs12Error, pkcs12Kdf, readPkcs12 } from './pkcs12.js';
+import { bmpPassword, IterationBudget, MAX_ITERATIONS, MAX_TOTAL_ITERATIONS, MIN_ITERATIONS, Pkcs12Error, pkcs12Kdf, readPkcs12 } from './pkcs12.js';
 
 const utf8 = (text: string) => Buffer.from(text, 'utf8');
 const kind = (expected: string) => (error: unknown) => error instanceof Pkcs12Error && error.kind === expected;
@@ -47,11 +47,25 @@ describe('password-based encryption', () => {
     assert.deepEqual(pkcs12Kdf('sha1', bmp, salt, iterations, 1, 24), out.subarray(0, 24));
   });
 
-  it("bounds an iteration count, and every file's total", () => {
+  it("bounds an iteration count, and every file's total in hash blocks", () => {
     const budget = new IterationBudget();
     for (const bad of [0, -1, MAX_ITERATIONS + 1, 1.5]) assert.throws(() => budget.spend(bad), kind('malformed'));
     for (let spent = 0; spent < MAX_TOTAL_ITERATIONS; spent += MAX_ITERATIONS) budget.spend(MAX_ITERATIONS);
-    assert.throws(() => budget.spend(1), (error: unknown) => kind('malformed')(error) && /iteration count/.test((error as Error).message));
+    assert.throws(() => budget.spend(MIN_ITERATIONS), (error: unknown) => kind('malformed')(error) && /iteration count/.test((error as Error).message));
+    // Two blocks a derivation cost twice: half the derivations fit.
+    const blocks = new IterationBudget();
+    for (let spent = 0; spent < MAX_TOTAL_ITERATIONS; spent += 2 * MAX_ITERATIONS) blocks.spend(MAX_ITERATIONS, 2);
+    assert.equal(blocks.spent, MAX_TOTAL_ITERATIONS);
+    assert.throws(() => blocks.spend(MIN_ITERATIONS, 1), kind('malformed'));
+  });
+
+  it('refuses a count below the floor, a MAC count of 1 among them', () => {
+    const budget = new IterationBudget();
+    for (const low of [1, MIN_ITERATIONS - 1]) {
+      assert.throws(() => budget.spend(low), (error: unknown) => kind('unsupported')(error) && /below the 1000 required/.test((error as Error).message));
+    }
+    budget.spend(MIN_ITERATIONS);
+    assert.equal(budget.spent, MIN_ITERATIONS);
   });
 });
 
@@ -109,6 +123,19 @@ describe('key bags with malformed attributes', () => {
 });
 
 describe('the DER reader', () => {
+  it('refuses a container of too many elements quickly, before reading them all', () => {
+    // 1 MiB of empty NULLs (05 00) in one SEQUENCE: over half a million elements.
+    const nulls = Buffer.alloc(1024 * 1024);
+    for (let i = 0; i < nulls.length; i += 2) nulls[i] = der.NULL;
+    const element = der.read(der.encode(der.SEQUENCE, nulls));
+    const started = performance.now();
+    assert.throws(() => der.children(element), (error: unknown) => error instanceof DerError && /more than 4096 elements/.test((error as Error).message));
+    assert.throws(() => der.sequence(element, 'A list', 0, 3), (error: unknown) => error instanceof DerError && /A list has more than 3 elements/.test((error as Error).message));
+    assert.throws(() => der.only(der.read(der.encode(der.CONTEXT_0, nulls)), der.CONTEXT_0, 'A value'), /A value isn't one element/);
+    assert.ok(performance.now() - started < 1000);
+    assert.equal(der.children(der.read(der.encode(der.SEQUENCE, nulls.subarray(0, 2 * der.MAX_CHILDREN)))).length, der.MAX_CHILDREN);
+  });
+
   it("refuses what isn't DER", () => {
     for (const data of [[0x30], [0x30, 0x05, 0x02, 0x01], [0x04, 0x80, 0x00, 0x00], [0x30, 0x80, 0x02, 0x01, 0x01], [0x30, 0x85, 0xff, 0xff, 0xff, 0xff, 0xff],
       [0x02, 0x01, 0x01, 0x00], [0x1f, 0x81, 0x00, 0x00]]) {

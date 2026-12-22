@@ -11,12 +11,27 @@ Phase 1 is committed (`42186ba`): W2 (M1, L6), W3's LM1 in both places, W4's LM2
 Phase 0, the GitHub and npm settings, is still yours, and M2 rests on it. The new release workflow
 is untested on GitHub: try it with a pre-release before 0.9.4.
 
-Phase 2 is done, not yet committed: W4's L1-L4, W5's L5 and L8, W3's L7, W7's L11, and W6's L13,
+Phase 2 is committed (`d0aba79`): W4's L1-L4, W5's L5 and L8, W3's L7, W7's L11, and W6's L13,
 L14, L9 and L10, and W8's L12. What couldn't run here:
 - L13 compiles for Linux, but a zero-size ACL can't be produced on mainline filesystems.
 - L9 and L10's C compiles for Windows with mingw-w64, and their TypeScript wiring is tested with a
   fake add-on; neither has run on Windows.
 - L12's script parses and its C# compiles as C# 5; it hasn't run on Windows.
+
+Phase 3 is done, not yet committed: W3 (H1, H2, H8, the D7 pins, H3's README, and the certificate
+items of H14), W4 (H4, H5, H6, H7, and the Vault items of H14), W5 (H13), W7 (H10, the flags,
+`SharedArrayBuffer`, `queue_call`, the `/proc/self/environ` note and the stale comments), W6 (the
+securefile items of H14) and W8 (H12). Departures from the plan, and what couldn't run here:
+- H4: "missing" also accepts a deleted KV v2 version's answer, which has no `errors` member (checked
+  against a Vault 1.19 dev server); requiring `errors` alone would have broken it.
+- H13's CRC32C: required with a non-empty payload. A version added without a checksum by an old
+  client now fails to read; the integration-test how-to says so. Revisit if that bites.
+- The provisioning script's marker keeps its old path: the other ports match it.
+- Windows: the NCrypt algorithm-group check, the new `NEVER_TRUSTED` entries and the MSVC flags
+  (`/Qspectre`, `/sdl`, `/CETCOMPAT`) compile with mingw or are tested with fakes, but haven't run on
+  Windows. H12 ran in a Debian container, not on a TPM host.
+- The OpenSSL interposition and `tctildr` questions were reasoned about, not tested; see H14.
+- D6 (revocation) is recorded, not built. H9 (release job privileges) wasn't in phase 3.
 
 ## 1. Summary
 

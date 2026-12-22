@@ -715,8 +715,12 @@ function model(name, schema, sentBy, returnedBy) {
   code += '  },\n\n';
   const valueName = properties.length === 0 ? '_value' : 'value';
   code += `  write(writer: JsonWriter, ${valueName}: ${typeName}): void {\n`;
+  // A field every object inherits a value for - constructor, toString... - is read as the value's own
+  // property only: `value.constructor` is never undefined, so it would always be written (Object
+  // itself) and never be missing.
+  const own = (p) => (p.field in Object.prototype ? `(Object.hasOwn(value, ${literal(p.field)}) ? value.${p.field} : undefined)` : `value.${p.field}`);
   for (const p of properties.filter((p) => p.required)) {
-    code += `    if (value.${p.field} === undefined || value.${p.field} === null) throw new TypeError(${literal(`${typeName} needs its ${p.jsonName}.`)});\n`;
+    code += `    if (${own(p)} === undefined || ${own(p)} === null) throw new TypeError(${literal(`${typeName} needs its ${p.jsonName}.`)});\n`;
   }
   code += '    writer.beginObject();\n';
   for (const p of properties) {
@@ -724,8 +728,8 @@ function model(name, schema, sentBy, returnedBy) {
     const name = `writer.name(${literal(p.jsonName)})`;
     // A write through the writer chains onto its name; a model's own write follows it.
     code += write.startsWith('writer.')
-      ? `    if (value.${p.field} !== undefined) ${name}${write.slice('writer'.length)};\n`
-      : `    if (value.${p.field} !== undefined) {\n      ${name};\n      ${write};\n    }\n`;
+      ? `    if (${own(p)} !== undefined) ${name}${write.slice('writer'.length)};\n`
+      : `    if (${own(p)} !== undefined) {\n      ${name};\n      ${write};\n    }\n`;
   }
   code += '    writer.endObject();\n  },\n};\n';
   return { name: typeName, code };

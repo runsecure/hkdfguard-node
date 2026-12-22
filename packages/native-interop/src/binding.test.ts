@@ -204,6 +204,18 @@ describe('NativeBinding', () => {
     assert.deepEqual(library.calls, []);
   });
 
+  it('refuses a view of a SharedArrayBuffer, which another thread could change during the call', () => {
+    const library = new FakeLibrary();
+    const binding = new NativeBinding(library);
+    const shared = () => new Uint8Array(new SharedArrayBuffer(64));
+    assert.throws(() => binding.encrypt(SERVICE, PATH, 1, undefined, shared().subarray(0, 1), bytes(41)),
+      { message: 'plaintext must not be a view of a SharedArrayBuffer: copy it into a Uint8Array of its own.' });
+    assert.throws(() => binding.encrypt(SERVICE, PATH, 1, shared().subarray(0, 3), bytes(1), bytes(41)), { message: /^aad must not be a view of a SharedArrayBuffer/ });
+    assert.throws(() => binding.decrypt(SERVICE, PATH, 1, undefined, bytes(40), shared()), { message: /^plaintext must not be a view of a SharedArrayBuffer/ });
+    assert.throws(() => binding.unwrapSecret(SERVICE, 'name', shared(), bytes(10)), { message: /^wrapped must not be a view of a SharedArrayBuffer/ });
+    assert.deepEqual(library.calls, []);
+  });
+
   it('refuses an output that shares memory with an input, and allows views of one buffer that do not', () => {
     const library = new FakeLibrary();
     const binding = new NativeBinding(library);

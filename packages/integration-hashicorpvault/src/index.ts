@@ -19,7 +19,7 @@
  *    withRetries, sendAttempt, readBody, readVaultErrors...).
  */
 export {
-  describeAnswer, MAX_ERROR_BODY_LENGTH, readBody, readVaultErrors, SecureBuffer, vaultRefusal,
+  describeAnswer, MAX_ERROR_BODY_LENGTH, readBody, readKvRefusal, readVaultErrors, SecureBuffer, vaultRefusal, type KvReadRefusal,
 } from './body.js';
 export {
   apiBase, checkConnectionOptions, checkConnectionSettings, checkTlsOptions, DEFAULT_RETRY_DELAY_MS, DEFAULT_TIMEOUT_MS, isValidPath, isValidSegment,

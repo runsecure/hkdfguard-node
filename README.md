@@ -414,6 +414,13 @@ nothing in a real service stays that disciplined: any dependency's first `fs.pro
 call, a `worker_threads` worker, or a later key file open starts threads that plain mode leaves open. So
 **use `requireProtectedSignature: true` for a Windows service**: it closes later threads too.
 
+**Node on Linux, `worker_threads`:** clearing the dumpable flag - as `hardenProcess` does, and as
+the kernel does at a privilege drop - makes the process's `/proc/self` files root's, so its own
+account can no longer read `/proc/self/environ`. The library's load-time policy reads it, to check
+the environment the process started with; a Worker that first uses the library after either step
+fails with `UntrustedError`. Use the library from the main thread, or open each Worker's keys
+before hardening or dropping privileges.
+
 ## Reading secrets from a folder, one file per secret
 
 `FilePerSecretCache` (package `@runsecure/hkdfguard-cache`) is a `ProtectedReadOnlyCache` over a

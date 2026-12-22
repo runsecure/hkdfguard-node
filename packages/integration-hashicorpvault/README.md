@@ -47,7 +47,8 @@ after changing `generator.json`, or after pulling a newer `openapi.json` from Va
   password-protected PKCS#12 key stores whose passwords are protected by a key ring
   (`VaultTlsOptions.protectPassword(keyRing.createProtector(VaultTlsOptions.PASSWORD_PURPOSE), password)`).
   Also `serverName` (`VAULT_TLS_SERVER_NAME`) and `insecureSkipVerify` (`VAULT_SKIP_VERIFY`, for
-  development only; each time it takes effect the process is warned, code
+  development only, and taken from the environment only with `fromEnvironment`'s
+  `allowInsecureFromEnvironment`; each time it takes effect the process is warned, code
   `HKDFGUARD_VAULT_TLS_UNVERIFIED`). Read once, into one TLS secure context every connection
   shares; refused together with an `agent` of your own. Every file is read through
   `readTrustedFile` (`securefile`) and refused unless only administrators and `fileTrust` (a
@@ -92,8 +93,8 @@ Node's own `pfx` option takes a store's password only as a string, which JavaScr
 and presents only the first key a store holds, so stores are read by the PKCS#12 reader HkdfGuard's
 packages share (in `abstractions`, the same one the certificate package reads files with), over
 `node:crypto`, with the password decrypted into a buffer only while the store is read. Key
-derivations are capped at 1,000,000 iterations each and 4,000,000 per store, so a store can't stall
-the process while it is read.
+derivations must use 1,000 to 600,000 iterations each, and at most 2,400,000 hash blocks per store,
+so a store can't stall the process for long while it is read.
 It reads what OpenSSL 3 and keytool (Java 11.0.12 or later) write - PBES2 (PBKDF2 with AES-CBC) or
 PKCS#12's triple-DES encryption, under an HMAC - including a Java trust store of certificates only.
 It refuses legacy RC2 and RC4 (`openssl pkcs12 -legacy`, older Java), JKS and JCEKS, and PBMAC1,

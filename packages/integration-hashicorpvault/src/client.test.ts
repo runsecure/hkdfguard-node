@@ -309,6 +309,12 @@ describe('VaultClient requests', () => {
       }
     }
     assert.equal(h.vault.requests.length, 0);
+    // The path isn't quoted: a caller's path may hold a credential.
+    const secret = 'hvs.CAESIs3cret';
+    for (const path of [`${secret}?x`, `${secret}/../a`]) {
+      await assert.rejects(client.read(path), (e: Error) => !e.message.includes(secret) && /The path \(\d+ characters\)/.test(e.message), path);
+    }
+    await assert.rejects(client.secrets.kvV2Read(`${secret}/..`), (e: Error) => !e.message.includes(secret) && /A path parameter \(\d+ characters\)/.test(e.message));
     // A dot inside a name is a name.
     await client.read('secret/data/app.v2/..config');
     assert.equal(h.vault.single().target, '/v1/secret/data/app.v2/..config');

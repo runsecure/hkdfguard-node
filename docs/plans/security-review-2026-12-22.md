@@ -256,7 +256,7 @@ the client must be validated.
 
 ### L1. The Vault client's default retry policy replays non-idempotent writes
 
-- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed): a write is retried only if the connection was never made or on 412, 429 or 503; unwrap never. `RetryPolicy` gets the attempt's method, path and `mayHaveReachedVault`.
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan, `d0aba79`): a write is retried only if the connection was never made or on 412, 429 or 503; unwrap never. `RetryPolicy` gets the attempt's method, path and `mayHaveReachedVault`.
 
 **Where:** `packages/integration-hashicorpvault/src/retry.ts:27-30`, `src/client.ts:707-733`.
 
@@ -285,7 +285,7 @@ parity is kept, document the replay explicitly.
 
 ### L2. `VaultResponseError.rawResponseBytes` is an enumerable, unzeroed copy of the response body
 
-- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed): not enumerable, at most 64 KiB, and `toJSON()` leaves it out and quotes the errors as the message does.
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan, `d0aba79`): not enumerable, at most 64 KiB, and `toJSON()` leaves it out and quotes the errors as the message does.
 
 **Where:** `packages/integration-hashicorpvault/src/response.ts:228-229`, `src/client-errors.ts:15,28`.
 
@@ -306,7 +306,7 @@ omits it, and consider capping its size.
 
 ### L3. Security-relevant Vault options are read live from the caller's mutable object
 
-- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed): the options (and `retry`) are copied once and frozen; `options` returns the copy.
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan, `d0aba79`): the options (and `retry`) are copied once and frozen; `options` returns the copy.
 
 **Where:** `packages/integration-hashicorpvault/src/client.ts`. The options object is stored by
 reference (line 273) and exposed by `get options()` (288–290). Three settings are read per request:
@@ -325,7 +325,7 @@ snapshotted; these three are not.
 
 ### L4. `X-Vault-Index` from any response is stored and echoed back unvalidated
 
-- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed): recorded only from a 2xx of the configured address, only if it parses; a request still answered 412 after its retries drops the states.
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan, `d0aba79`): recorded only from a 2xx of the configured address, only if it parses; a request still answered 412 after its retries drops the states.
 
 **Where:** `packages/integration-hashicorpvault/src/replication.ts:150-154` (`record`) and 100–118;
 recorded at `src/client.ts:648`, sent at 813. Only with `enforceReadYourWritesConsistency`.
@@ -345,7 +345,7 @@ responses of the configured origin, and drop cached states after repeated 412s.
 
 ### L5. A superseded ephemeral key can stay decryptable for about twice the retention
 
-- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed): the rotation records when it supersedes a key, and an unref'd timer retires it when its retention runs out (also with rotation disabled). The README sizing rule is now `ceil(retention / interval) + 2`.
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan, `d0aba79`): the rotation records when it supersedes a key, and an unref'd timer retires it when its retention runs out (also with rotation disabled). The README sizing rule is now `ceil(retention / interval) + 2`.
 
 **Where:** `packages/dek/src/keyring.ts`: `Rotation.retire` (372–389), called from `#rotateOnce`
 (352), driven by `setInterval` (246).
@@ -411,7 +411,7 @@ spellings per folded name as `FilePerSecretCache` does.
 
 ### L7. A decrypted PKCS#12 private key is left unwiped when the bag's attributes are malformed
 
-- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed): a bag's attributes are read before its key is copied or decrypted.
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan, `d0aba79`): a bag's attributes are read before its key is copied or decrypted.
 
 **Where:** `packages/abstractions/src/internal/pkcs12.ts:493` (shrouded key bag) and 488–490 (plain
 key bag).
@@ -433,7 +433,7 @@ a `Buffer` zeroed once used"). Not exploitable without access to process memory.
 
 ### L8. One error message echoes a value that may be a secret
 
-- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed): a refused path, or a refused secret name, is described by its type and length.
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan, `d0aba79`): a refused path, or a refused secret name, is described by its type and length.
 
 **Where:** `packages/native/src/secretsource.ts:121`.
 
@@ -450,7 +450,7 @@ exception and in any log. Every other message in scope avoids echoing values.
 
 ### L9. Windows: any account that can read a trusted file can stall the event loop
 
-- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed; not yet run on Windows): the async API opens on a worker thread (`openFileAsync`, `napi_async_work`); a path whose open timed out is refused at once with `EBUSY` for 30 seconds, in securefile itself, so both caches and every other caller get it. The README says to limit who may read the folder. The wiring is tested with a fake add-on on every platform; the C compiles with mingw-w64 (`-Wall -Wextra -Werror`).
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan, `d0aba79`; not yet run on Windows): the async API opens on a worker thread (`openFileAsync`, `napi_async_work`); a path whose open timed out is refused at once with `EBUSY` for 30 seconds, in securefile itself, so both caches and every other caller get it. The README says to limit who may read the folder. The wiring is tested with a fake add-on on every platform; the C compiles with mingw-w64 (`-Wall -Wextra -Werror`).
 
 **Where:** `packages/securefile/native/hkdfguard_securefile.c:346-400` (`OPEN_TIMEOUT_MS 5000`,
 `open_for_reading`, run synchronously on the JS thread); `packages/securefile/src/trustedfile.ts:315-323`;
@@ -474,7 +474,7 @@ be limited to the service and deployers.
 
 ### L10. Windows: the trusted file is opened, following reparse points, before any trust check
 
-- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed; not yet run on Windows): every folder is checked from the drive root down (attributes before permissions) before the open; the open uses `FILE_FLAG_OPEN_REPARSE_POINT` and `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, and a handle that is a reparse point or not a disk file is refused. The post-open checks stay. `windows.ts`'s claim is corrected. Any reparse point on the file is refused, including deduplicated and cloud-placeholder files, as folders already were.
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan, `d0aba79`; not yet run on Windows): every folder is checked from the drive root down (attributes before permissions) before the open; the open uses `FILE_FLAG_OPEN_REPARSE_POINT` and `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, and a handle that is a reparse point or not a disk file is refused. The post-open checks stay. `windows.ts`'s claim is corrected. Any reparse point on the file is refused, including deduplicated and cloud-placeholder files, as folders already were.
 
 **Where:** `packages/securefile/src/trustedfile.ts:228-248`. `open(addon, full)` at line 234 runs
 before `verifyFinalPath` (243), `verifyTrustedOnly` (247) and `verifyFolders` (248). The open itself
@@ -504,7 +504,7 @@ Developer Mode), or a junction plus object-manager symlink, or a link to a named
 
 ### L11. Linux: a bare-name `LD_AUDIT` entry is never verified
 
-- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed): a bare-name `LD_AUDIT` entry is refused; a full path is checked as before.
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan, `d0aba79`): a bare-name `LD_AUDIT` entry is refused; a full path is checked as before.
 
 **Where:** `packages/native-interop/src/linuxpolicy.ts:363-371` (`linuxVerifyEnvironment`) and
 459–476 (`linuxVerifyPreloaded`).
@@ -530,7 +530,7 @@ see audit modules, which live in their own namespace.
 
 ### L12. Windows test provisioning: the elevated recursive delete can be raced through a junction
 
-- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed; not yet run on Windows): the delete is by handle (C# through `Add-Type`): each folder opened as itself, checked and listed through its handle, each entry opened relative to it with `FILE_OPEN_REPARSE_POINT` and deleted through its own handle. The script parses in PowerShell, and the C# compiles as C# 5; neither has run on Windows.
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan, `d0aba79`; not yet run on Windows): the delete is by handle (C# through `Add-Type`): each folder opened as itself, checked and listed through its handle, each entry opened relative to it with `FILE_OPEN_REPARSE_POINT` and deleted through its own handle. The script parses in PowerShell, and the C# compiles as C# 5; neither has run on Windows.
 
 **Where:** `packages/native-interop/scripts/provision-windows-test-key.ps1:320-338`
 (`Remove-TreeWithoutFollowingLinks`), called at 380–388 under `-Remove`.
@@ -563,7 +563,7 @@ test account's access is gone.
 
 ### L13. Latent heap over-read in `posix_acl`
 
-- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed): a zero-size attribute returns an empty buffer (which the decoder refuses) without a second read, and `got > size` is asked again. Compiled for Linux (gcc 14, `-Wall -Wextra`, no warnings); not run on a Linux host.
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan, `d0aba79`): a zero-size attribute returns an empty buffer (which the decoder refuses) without a second read, and `got > size` is asked again. Compiled for Linux (gcc 14, `-Wall -Wextra`, no warnings); not run on a Linux host.
 
 **Where:** `packages/securefile/native/hkdfguard_securefile.c:623-645`.
 
@@ -578,7 +578,7 @@ writing anything. `napi_create_buffer_copy(env, (size_t)got, data, ...)` then co
 
 ### L14. Network-filesystem deny-list is incomplete
 
-- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed): 9P, vboxsf and kAFS added. FUSE is still allowed.
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan, `d0aba79`): 9P, vboxsf and kAFS added. FUSE is still allowed.
 
 **Where:** `packages/securefile/src/unix.ts:278-280` (`NETWORK_FILESYSTEMS`).
 
@@ -601,7 +601,7 @@ FUSE.
 
 Not vulnerabilities on their own. Listed roughly by value.
 
-- [ ] **H1. PKCS#12 key derivation blocks the event loop.** `pkcs12Kdf`
+- [x] **H1. PKCS#12 key derivation blocks the event loop.** Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed): the budget charges hash blocks (`ceil(keyLength / hashLength) × iterations`), at most 600,000 iterations per derivation and 2,400,000 blocks per file, checked before any hashing; the comment no longer claims reading can't take long. `pkcs12Kdf`
   (`packages/abstractions/src/internal/pkcs12.ts:291-341`) is a synchronous JS loop of `createHash`
   calls.
   - Measured: 1,000,000 SHA-1 iterations for a 24-byte 3DES key took about 10 s; 1,000,000 SHA-512
@@ -612,15 +612,15 @@ Not vulnerabilities on their own. Listed roughly by value.
     minutes".
   - Fix: charge `ceil(length / u) × iterations`, lower the caps (600k per derivation is plenty), or
     derive off-thread.
-- [ ] **H2. DER memory amplification before any MAC check.** `der.children`
+- [x] **H2. DER memory amplification before any MAC check.** Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed): `children` stops at 4,096 elements per container (`MAX_CHILDREN`), and `sequence()` and `only()` at their maximum; 1 MiB of NULs is refused in well under a second. `der.children`
   (`packages/abstractions/src/internal/der.ts:80-89`). A 4 MiB file of two-byte elements built about
   2.1 million elements: 2.2 s, 564 MiB heap. A 1 MiB file (the Vault limit): 630 ms, 139 MiB. Fix:
   cap the element count per container, or have `sequence()` stop at `maximum + 1`.
-- [ ] **H3. Trust-only PKCS#12 with no password is read with no MAC.** `validator.ts:111` requires a
+- [x] **H3. Trust-only PKCS#12 with no password is read with no MAC.** Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed): decision D5: the README now says a file given without a password is read without an integrity check, and that a password makes the MAC required. `validator.ts:111` requires a
   password only when `requirePrivateKey`; `pkcs12.ts:55-58` derives `requireIntegrity` from the
   password. `packages/options-certificate/README.md:105-106` says the password "is still needed, for
   its integrity check". Either require it or correct the README.
-- [ ] **H4. A wrong `kvVersion` or a JSON-speaking proxy can look like "secret missing".**
+- [x] **H4. A wrong `kvVersion` or a JSON-speaking proxy can look like "secret missing".** Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed): checked against Vault 1.19 in a dev container: a KV v2 mount read at a v1 path answers 404 with only a warning and no `errors` member. `readKvRefusal` takes "missing" only from Vault's two answers for it - `{"errors":[]}`, or a deleted KV v2 version's `data` with `metadata` and null `data` (which has no `errors` member, so "require `errors`" alone would have broken it) - with no warning; the warnings are quoted otherwise.
   `packages/cache-hashicorpvault/src/cache.ts:209` and `packages/pipeline-hashicorpvault/src/writer.ts:190`:
   `if (status === 404 && errors !== undefined && errors.length === 0) return;`. Any 404 whose JSON
   body has no `errors` member counts as missing, including a gateway's `{"message":"no route"}`.
@@ -628,19 +628,19 @@ Not vulnerabilities on their own. Listed roughly by value.
   `errors: []` and a warning. The pipeline fails closed; the cache depends on what the application
   does with a missing secret. Fix: treat a 404 carrying `warnings` as a failure, and require
   `errors` to be present before calling it missing.
-- [ ] **H5. `VAULT_SKIP_VERIFY` and `VAULT_CACERT_BYTES` work from the environment alone.**
+- [x] **H5. `VAULT_SKIP_VERIFY` and `VAULT_CACERT_BYTES` work from the environment alone.** Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed): decision D4: `VAULT_SKIP_VERIFY=true` is refused unless `fromEnvironment`'s third argument has `allowInsecureFromEnvironment: true`; `VAULT_CACERT_BYTES` is left as it is.
   `packages/integration-hashicorpvault/src/client-options.ts:186-187, 194-195`, through
   `fromEnvironment()`. This matches vault-client-go and emits `HKDFGUARD_VAULT_TLS_UNVERIFIED`
   (`tls.ts:167-172`). Consider requiring an explicit `allowInsecureFromEnvironment` opt-in. Redirects
   and unencrypted http can't be enabled from the environment.
-- [ ] **H6. Unbounded Vault retry settings.** `client.ts:251, 274`: `retryMax` isn't validated (a
+- [x] **H6. Unbounded Vault retry settings.** Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed): `retryMax` must be a whole number up to `VaultRetryOptions.MAX_RETRY_MAX` (100), from options and `VAULT_MAX_RETRIES` alike; with retries bounded, a zero timeout is no longer an endless loop. `client.ts:251, 274`: `retryMax` isn't validated (a
   `NaN` or huge `VAULT_MAX_RETRIES` retries without limit), and `requestTimeoutMs: 0` or
   `VAULT_CLIENT_TIMEOUT=0` removes the deadline. Together that is an endless loop. Clamp `retryMax`.
-- [ ] **H7. Opt-in Vault redirects have no host restriction.** `client.ts:663-699`. With
+- [x] **H7. Opt-in Vault redirects have no host restriction.** Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed): a new `redirectHosts` option; a redirect is followed only to the address's own host or one it names. `client.ts:663-699`. With
   `followRedirects`, the token, namespace, MFA credentials and body go to whatever https host the
   `Location` names. Documented and off by default; downgrades and non-loopback http are blocked; at
   most one redirect. Consider an allow-list or a same-host option.
-- [ ] **H8. DN matching folds more than ASCII and tolerates bad encodings.**
+- [x] **H8. DN matching folds more than ASCII and tolerates bad encodings.** Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed): a character is upper-cased only when the result is one character and stays on the same side of ASCII (so `ı` and `ſ` never match `I` and `S`, as .NET's OrdinalIgnoreCase would have them, while `é` still matches `É`); UTF-8 is decoded with `fatal: true`; a UniversalString code point above 0x10FFFF or a surrogate is a `DerError`.
   `packages/options-certificate/src/dn.ts:57-65, 149, 162-166`.
   - A certificate CN `apı.example.com` (dotless ı, U+0131) matches a configured `CN=api.example.com`.
   - Invalid UTF-8 decodes to U+FFFD and matches a configured U+FFFD.
@@ -655,7 +655,7 @@ Not vulnerabilities on their own. Listed roughly by value.
   - `release.yml:249-283`: verify each tarball's `.sha256` before `npm publish`.
   - `release.yml:266`: `npm install --global "npm@$NPM_VERSION"` has no integrity pin. Install from
     the registry tarball URL and check its hash.
-- [ ] **H10. Untagged N-API externals in all three add-ons.**
+- [x] **H10. Untagged N-API externals in all three add-ons.** Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed): every external is tagged (`napi_type_tag_object`) and checked before it is cast: the library, the open file, and the certificate add-on's key, Windows certificate and macOS identity. Checked on macOS: a keychain identity handle given where a key handle belongs, or to native-interop's `unload`, is refused with a `TypeError`.
   - `native-interop/native/hkdfguard_native.c:177-184`
   - `securefile/native/hkdfguard_securefile.c:330-344, 540-555`
   - `options-certificate/native/hkdfguard_certificate.c:202-209, 531-538, 794-801`
@@ -666,7 +666,7 @@ Not vulnerabilities on their own. Listed roughly by value.
   `"files"` includes `"scripts"`, so the provisioning scripts (run with `sudo` or elevated) land in
   every consumer's `node_modules`. Narrow it to `"scripts/build-addon.js"`, or move the provisioning
   scripts out of the package.
-- [ ] **H12. Linux provisioning script trusts the TPM key directory without checking it.**
+- [x] **H12. Linux provisioning script trusts the TPM key directory without checking it.** Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed): `check_key_dir` requires `${KEY_DIR}` root-owned, not a link and not group- or other-writable; `check_key_file` refuses a link or non-file before `shred`, `rm` or `chgrp -h`; `--remove` runs the package checks and these before retiring, and deletes `${tests_dir}` only in a root-only key file root and when the sudo user owns it. Exercised in a Debian container; not run on a TPM host.
   `scripts/provision-linux-test-key.sh:159-160` (`shred -u` / `rm -f`) and 316–318 (`stat` /
   `chgrp`) run as root on `${KEY_DIR}/${svc}.tpmauth` and follow symlinks.
   - Safe with the packaged `root:hkdfguard 0750`. If the directory were ever group-writable, a member
@@ -675,7 +675,7 @@ Not vulnerabilities on their own. Listed roughly by value.
     root), use `chgrp -h`, and refuse symlinks.
   - Also: `--remove` deletes `${tests_dir}` before the package-checksum preflight, and without the
     ownership check the provisioning path has.
-- [ ] **H13. Smaller items in the crypto core and caches.**
+- [x] **H13. Smaller items in the crypto core and caches.** Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed), each with a test: keyVersion is an int32 in both places; `withSpan` returns the operation's own outcome whatever the tracer returns (a test tracer that drops or skips the callback); key-file paths are normalised before the algorithm map, and `\\?\` and `\\.\` refused; `decrypt` wipes `result` in a catch in both providers; native `encrypt` has the overlap check; `keyFiles` keys must match `/^-?\d+$/`; `ProtectedCache.#write` wipes in `finally`; `prepareFolder` refuses group-writable folders and checks every folder above; Google's CRC32C is required with a non-empty payload; `COM0`, `LPT0` and the superscript forms are refused.
   - `PipelineDataProtector` never validates `keyVersion`
     (`packages/cryptoprovider-managed/src/pipeline.ts:87-91`, `packages/dek/src/format.ts:42`).
     2³¹, 1.5 or `NaN` write values no reader accepts. That fails closed, but only after the DEK has
@@ -708,45 +708,45 @@ Not vulnerabilities on their own. Listed roughly by value.
     - macOS: no `-D_FORTIFY_SOURCE` (securefile, and probably all three).
     - All platforms: no `-Wformat -Wformat-security`.
     - native-interop forces `_FORTIFY_SOURCE=2`, which lowers a distro default of 3 and can clash
-      with `-Werror`.
+      with `-Werror`. **Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed):** all three add-ons take every flag above; `_FORTIFY_SOURCE` is set in the C source only when the toolchain hasn't set it and the build is optimised. Compiled here for Linux arm64 (gcc -O2, -O0 and with `_FORTIFY_SOURCE=3`), mingw x64, and built on macOS; MSVC not run.
   - A `SharedArrayBuffer`-backed input can change under a synchronous native call
-    (`hkdfguard_native.c:372-380`, `binding.ts` `checkCall`). Reject or copy shared views.
+    (`hkdfguard_native.c:372-380`, `binding.ts` `checkCall`). Reject or copy shared views. **Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed):** `checkCall` refuses any view of a `SharedArrayBuffer`.
   - macOS: volumes mounted with ownership ignored (`MNT_IGNORE_OWNERSHIP`) aren't refused
-    (`hkdfguard_securefile.c:744-762`, `unix.ts:320-330`). Unconfirmed; refuse that flag.
+    (`hkdfguard_securefile.c:744-762`, `unix.ts:320-330`). Unconfirmed; refuse that flag. **Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed):** the add-on reports `MNT_IGNORE_OWNERSHIP` and `verifyLocalMount` refuses it at the file or any folder above; this Mac's own volumes read as keeping owners.
   - Windows `NEVER_TRUSTED` (`packages/securefile/src/windows.ts:62-81`) omits some class-wide SIDs:
     S-1-5-64-10/14/21, S-1-5-80-0, S-1-5-13, S-1-5-32-555, S-1-5-32-547, S-1-5-19/20, S-1-5-1000.
-    These matter only if an administrator lists one.
+    These matter only if an administrator lists one. **Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed):** all ten added to `NEVER_TRUSTED`.
   - Windows RSA store key could be signed with no padding if the key type is mis-derived
     (`options-certificate/src/windows.ts:64-67`, `hkdfguard_certificate.c:278-289`). Fixing LM1
-    removes the known way in; also check `NCRYPT_ALGORITHM_GROUP_PROPERTY` against the padding.
+    removes the known way in; also check `NCRYPT_ALGORITHM_GROUP_PROPERTY` against the padding. **Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed):** before each NCrypt call the key's `AlgorithmGroup` must be RSA for a padded signature or decryption, and not RSA for ECDSA. Compiled with mingw; not run on Windows.
   - macOS keychain code in `hkdfguard_certificate.c` has never run on a Mac. Check that
     `kSecMatchSearchList` confines the identity search, and that toggling the process-wide
-    `SecKeychainSetUserInteractionAllowed` is acceptable.
+    `SecKeychainSetUserInteractionAllowed` is acceptable. **Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed):** reviewed and run on macOS: each keychain's read (login, System) gives exactly the certificates `security find-certificate -a` lists for that file, none from the other, so `kSecMatchSearchList` confines the search. The interaction toggle is process-wide but serialised under a mutex and restored after each call; another add-on using the keychain at that moment would see interaction off for its duration, which is accepted. The opt-in identity round trip (`HKDFGUARD_TEST_MACOS_KEYCHAIN=1`) changes the login keychain and wasn't run.
   - `wide_arg` (`hkdfguard_securefile.c:101`) doesn't check the second conversion's status, and
-    `extended_acl` leaks `acl_t` on error paths. OOM only.
+    `extended_acl` leaks `acl_t` on error paths. OOM only. **Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed):** `wide_arg` checks the second conversion and its length; `extended_acl` frees the ACL on every N-API failure.
   - Unchecked N-API statuses in `queue_call` (`hkdfguard_certificate.c:486-499`) on failure paths;
-    OOM only.
+    OOM only. **Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed):** `queue_call` settles the promise on every failure after creating it, and deletes the async work; `complete_call` and the value helpers check their statuses.
   - Linux: after `hardenProcess()` or a privilege drop, `/proc/self/environ` becomes root-owned, so a
     Worker that first uses the library afterwards gets `UntrustedError`. Document it in
-    `hardening.ts` and the README.
+    `hardening.ts` and the README. **Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed):** documented in both.
   - Node's exported OpenSSL may interpose on `libtss2-esys`'s libcrypto symbols
     (`dlopen(path, RTLD_NOW | RTLD_LOCAL)`, `hkdfguard_native.c:238`). Unverified. TCTI modules that
-    `tctildr` opens later aren't in the post-load closure walk.
+    `tctildr` opens later aren't in the post-load closure walk. **Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed):** not run (needs a Linux TPM host). By reading: Node exports its bundled OpenSSL's symbols unversioned, and glibc binds a versioned reference to an unversioned definition found first in the global scope, so `libtss2-esys` loaded `RTLD_LOCAL` likely does resolve libcrypto calls to Node's copy; `RTLD_DEEPBIND` would avoid that. Unverified; the TCTI question is open.
   - Revocation checks fail open by design (`macpolicy.ts:261-266`, `windowspolicy.ts:127-131`).
-    Consider a policy switch to require a successful check.
+    Consider a policy switch to require a successful check. **Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed):** decision D6: recorded, not built.
   - Certificate store selection is by subject only (`loader.ts:157-205`): no issuer or thumbprint pin
-    and no chain, EKU or revocation check. Consider optional `Issuer` and `Thumbprint` options.
-  - No minimum PKCS#12 iteration count (a MAC count of 1 is accepted).
+    and no chain, EKU or revocation check. Consider optional `Issuer` and `Thumbprint` options. **Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed):** decision D7: optional store `Issuer` and top-level `Thumbprint` (SHA-1 or SHA-256, as .NET's), every pin given must match; a file or Linux certificate is checked against `Thumbprint` after loading. Chain, EKU and revocation checks remain out of scope.
+  - No minimum PKCS#12 iteration count (a MAC count of 1 is accepted). **Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed):** a count under 1,000 is refused as unsupported, for the MAC and every derivation.
   - `checkProviderKeyFile` (`options-certificate/src/provider.ts:22, 40-49`) is a deny-list of four
-    PEM labels; an allow-list would be tighter.
+    PEM labels; an allow-list would be tighter. **Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed):** only `TSS2 PRIVATE KEY` and `PKCS#11 PROVIDER URI` blocks are accepted.
   - Vault argument errors quote caller input in full (`sender.ts:56, 95, 98`).
-    `StaticVaultToken.protect` has no length cap (`token.ts:132-137`).
+    `StaticVaultToken.protect` has no length cap (`token.ts:132-137`). **Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed):** paths are described by their length; `protect` refuses a token over `MAX_TOKEN_LENGTH`.
   - `scripts/check.sh:51-75` hard-codes the packages whose tarballs it checks, while
     `release.yml:207` publishes every non-private workspace. Derive both lists the same way. **Fixed (2026-12-22, phase 1 of the remediation plan, `42186ba`).**
   - The generator emits `value.constructor !== undefined` for a spec property named `constructor`,
-    which is always true.
+    which is always true. **Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed):** a property every object inherits is read with `Object.hasOwn`; the generated client is unchanged (it has none).
   - Stale names in comments: `src/trustedkeyfile.ts` in the securefile C header;
-    `packages/keywrapping-native-v1/...` in `provision-linux-test-key.sh:78`.
+    `packages/keywrapping-native-v1/...` in `provision-linux-test-key.sh:78`. **Fixed (2026-12-22, phase 3 of the remediation plan; not yet committed):** the C header names `src/trustedfile.ts`; the script's marker keeps the old path, now commented as an identifier every port's copy matches, since changing it would make the other ports' scripts treat a Node-written policy as foreign.
 
 ---
 

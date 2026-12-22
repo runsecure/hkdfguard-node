@@ -1,5 +1,5 @@
 import {
-  AlreadyExistsError, cacheMatchKey, type KeyRing, type KeyTrackingValue, type ProtectedCache as ProtectedCacheContract,
+  AlreadyExistsError, cacheMatchKey, wipe, type KeyRing, type KeyTrackingValue, type ProtectedCache as ProtectedCacheContract,
   type ProtectedReadOnlyCache,
 } from '@runsecure/hkdfguard-abstractions';
 import {
@@ -101,6 +101,8 @@ export class ProtectedCache implements ProtectedCacheContract {
       HkdfGuardLog.operationFailed(this.#logger, operation, error);
       throw error;
     } finally {
+      // Zeroed on every path, not only once encrypted: a name that isn't one fails before the store sees the plaintext.
+      if (plaintext instanceof Uint8Array) wipe(plaintext);
       CacheMetrics.operations.add(1, { [AttributeNames.operationName]: operation, [AttributeNames.result]: result });
     }
   }

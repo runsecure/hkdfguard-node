@@ -8,6 +8,12 @@ import { mapNativeStatus, NativeKeyIdentity, type NativePhase } from './errors.j
 import type { NativeAead } from './nativeaead.js';
 
 /** The probe's AAD: matches no purpose a protector or cache produces. */
+
+/** Whether two views share any byte of memory. */
+function overlaps(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.buffer !== b.buffer || a.byteLength === 0 || b.byteLength === 0) return false;
+  return a.byteOffset < b.byteOffset + b.byteLength && b.byteOffset < a.byteOffset + a.byteLength;
+}
 export const OPEN_AAD: Uint8Array = new TextEncoder().encode('HkdfGuard.Native:open');
 
 /** The shortest value: an empty plaintext's nonce and tag, in base64. */
@@ -147,6 +153,11 @@ export class NativeCryptoProvider implements CryptoProvider {
         if (value.length < expected + 1) {
           throw new InvalidArgumentError(`The value buffer holds ${value.length} bytes; encrypting ${plaintext.length} bytes needs ${expected + 1}, with the NUL.`);
         }
+        // As the managed provider: the library would read plaintext it is overwriting, and the
+        // plaintext is zeroed afterwards - which would zero the value too.
+        if (overlaps(plaintext, value.subarray(0, expected + 1))) {
+          throw new InvalidArgumentError('The plaintext and the value buffer overlap: encrypt from a buffer of its own, as the plaintext is zeroed once encrypted.');
+        }
 
         const [status, written] = this.#payload === undefined
           ? this.#native.encrypt(this.serviceName, this.keyFilePath!, this.algorithm, aad, plaintext, value)
@@ -177,6 +188,16 @@ export class NativeCryptoProvider implements CryptoProvider {
    * @throws NativeKeyError the library refused for any other reason (spec §11)
    */
   decrypt(value: Uint8Array, result: Uint8Array, aad?: Uint8Array): number {
+    try {
+      return this.#decrypt(value, result, aad);
+    } catch (error) {
+      // result is zeroed whenever decrypt fails - whatever the library wrote, or it held before.
+      if (result instanceof Uint8Array) wipe(result);
+      throw error;
+    }
+  }
+
+  #decrypt(value: Uint8Array, result: Uint8Array, aad?: Uint8Array): number {
     if (!this.#enter()) throw new ClosedError('This crypto provider has been closed.');
     try {
       // The format provider has already refused anything that isn't canonical: a backstop.

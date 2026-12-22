@@ -67,9 +67,10 @@ gcloud secrets create $secret --replication-policy automatic --data-file secret.
 rm secret.json
 ```
 
-Secret Manager returns a payload's CRC32C with every read when the payload was added with one (recent
-`gcloud` releases add one), and the cache then checks it; a payload added without one is accepted
-unchecked. Use made-up values: the tests compare the secret with a copy you put in a local file.
+The cache refuses a payload that comes back without its CRC32C, and checks the one it gets. Secret
+Manager returns the checksum with a read when the version was added with one (recent `gcloud`
+releases add one, and the service now computes one when a client doesn't); a version added
+without one by an older client must be added again before the cache will read it. Use made-up values: the tests compare the secret with a copy you put in a local file.
 
 ## 4. Give yourself access
 

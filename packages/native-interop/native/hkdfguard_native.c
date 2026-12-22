@@ -28,6 +28,11 @@
 #endif
 
 #define NAPI_VERSION 8
+/* FORTIFY_SOURCE: level 2 unless the toolchain already sets one (a distribution's default of 3 is
+ * kept, not lowered), and only in an optimised build, where glibc applies it - before any include. */
+#if !defined(_FORTIFY_SOURCE) && defined(__OPTIMIZE__) && !defined(_MSC_VER)
+#define _FORTIFY_SOURCE 2
+#endif
 #include <node_api.h>
 
 #include <stdint.h>
@@ -174,9 +179,15 @@ static void free_library(napi_env env, void* data, void* hint) {
   free(data);
 }
 
+/* Marks this add-on's library externals: any other external - another add-on's, or one a test made -
+ * is refused before its data is cast, rather than read as a library. */
+static const napi_type_tag LIBRARY_TAG = { 0x6b5d0f3c9e2a4817ULL, 0xa1c4e7f20b39d856ULL };
+
 static hkdfguard_library* library_arg(napi_env env, napi_value value) {
   void* data = NULL;
-  if (napi_get_value_external(env, value, &data) != napi_ok || data == NULL || ((hkdfguard_library*)data)->handle == NULL) {
+  bool tagged = false;
+  if (napi_check_object_type_tag(env, value, &LIBRARY_TAG, &tagged) != napi_ok || !tagged
+      || napi_get_value_external(env, value, &data) != napi_ok || data == NULL || ((hkdfguard_library*)data)->handle == NULL) {
     napi_throw_type_error(env, NULL, "hkdfguard_native: expected a loaded library");
     return NULL;
   }
@@ -255,6 +266,7 @@ static napi_value load(napi_env env, napi_callback_info info) {
   library->handle = handle;
   napi_value result;
   CHECK(napi_create_external(env, library, free_library, NULL, &result));
+  CHECK(napi_type_tag_object(env, result, &LIBRARY_TAG));
   return result;
 }
 

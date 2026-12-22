@@ -50,6 +50,11 @@ const HARDENING_OPTIONS: ReadonlySet<string> = new Set(['requireProtectedSignatu
  * kernel, and it does not keep memory out of swap, the page file or hibernation files; those are
  * host settings.
  *
+ * On Linux, a cleared dumpable flag (this call, or the kernel at a privilege drop) makes the
+ * process's /proc/self files root's, so its own account can't read /proc/self/environ, which the
+ * library's load-time policy reads: a Worker thread that first uses the library afterwards fails
+ * with UntrustedError. Use the library from the main thread, or open each Worker's keys first.
+ *
  * @throws InvalidArgumentError if `options` is not an object, has an option this library doesn't
  *   define, or a value that isn't a boolean - before the native library is loaded or called.
  * @throws StatusError if the hardening failed, or the process can't meet

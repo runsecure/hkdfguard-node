@@ -24,6 +24,12 @@ describe('certificateOptionsFromJson', () => {
     assert.deepEqual(certificateOptionsFromJson('{"windows": {"subject": "CN=a"}}', ''), { windows: { subject: 'CN=a' } });
   });
 
+  it('binds Thumbprint and a store Issuer', () => {
+    assert.deepEqual(certificateOptionsFromJson('{"Certificate": {"Thumbprint": "AB CD", "Windows": {"Subject": "CN=a", "Issuer": "CN=CA"}}}'),
+      { windows: { subject: 'CN=a', issuer: 'CN=CA' }, thumbprint: 'AB CD' });
+    assert.deepEqual(certificateOptionsFromObject({ macOS: { issuer: 'CN=CA' }, thumbprint: 'ab' }), { macOS: { issuer: 'CN=CA' }, thumbprint: 'ab' });
+  });
+
   it('takes camelCase as well as .NET keys', () => {
     assert.deepEqual(certificateOptionsFromObject({ macOS: { storeLocation: 'currentuser', subject: 'CN=a' } }),
       { macOS: { storeLocation: 'CurrentUser', subject: 'CN=a' } });

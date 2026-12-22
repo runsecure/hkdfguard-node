@@ -47,7 +47,17 @@ protocol settings it has (`ca`, `minVersion`, `ciphers` and the like) unless the
 
 > **Security:** Matching by subject trusts whoever can add a certificate to the store to choose it.
 > Keep the certificate in a store only administrators can write, such as LocalMachine's My, or the
-> System keychain.
+> System keychain. To narrow the choice further, add a store's optional `Issuer` (the issuing CA's
+> distinguished name) or the optional top-level `Thumbprint` (the certificate's SHA-1 or SHA-256
+> thumbprint; `Subject` may then be left out). A certificate must meet every pin given; a thumbprint
+> pin means each renewal needs a configuration change.
+>
+> ```json
+> "Certificate": {
+>   "Windows": { "StoreLocation": "LocalMachine", "Subject": "CN=api.example.com", "Issuer": "CN=Contoso Issuing CA, O=Contoso" },
+>   "Thumbprint": "3F6A...9C"
+> }
+> ```
 
 ## 3. Choose the source
 

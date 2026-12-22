@@ -147,6 +147,27 @@ for (const algorithm of algorithms) {
       assert.ok(isZero(result));
       assert.throws(() => writer.decrypt(value, new Uint8Array(4)), InvalidArgumentError);
     });
+
+    it('zeroes the result on every failure, whatever it held before', () => {
+      const writer = InMemoryCryptoProvider.create(algorithm);
+      const value = new Uint8Array(writer.valueBufferLength(5));
+      writer.encrypt(utf8('hello'), value);
+      const failures: [Uint8Array, Uint8Array, () => void][] = [
+        [value, new Uint8Array(5), () => undefined], // another provider's key
+        [utf8('not a value'), new Uint8Array(5), () => undefined],
+        [value, new Uint8Array(4), () => undefined], // too small
+      ];
+      const reader = InMemoryCryptoProvider.create(algorithm);
+      for (const [input, result] of failures) {
+        result.fill(0x41);
+        assert.throws(() => (result.length === 4 ? writer : reader).decrypt(input, result));
+        assert.ok(isZero(result));
+      }
+      writer.close();
+      const result = new Uint8Array(5).fill(0x41);
+      assert.throws(() => writer.decrypt(value, result), ClosedError);
+      assert.ok(isZero(result));
+    });
   });
 }
 

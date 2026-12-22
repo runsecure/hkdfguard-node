@@ -56,6 +56,27 @@ describe('CertificateOptionsValidator', () => {
     }
   });
 
+  it('takes an optional Thumbprint of 40 or 64 hex digits, and an optional Issuer that is a distinguished name', () => {
+    const validator = new CertificateOptionsValidator('windows');
+    for (const thumbprint of ['ab'.repeat(20), 'AB'.repeat(32), 'ab:'.repeat(31) + 'ab', ' \u200eAB-cd\tEF'.repeat(1) + '0'.repeat(34), '\ufeff' + 'a'.repeat(64) + '\u200f']) {
+      assert.deepEqual(validator.validate({ windows: { subject: 'CN=a' }, thumbprint }), [], thumbprint);
+    }
+    for (const thumbprint of ['', 'ab'.repeat(19), 'a'.repeat(63), 'g'.repeat(40), 'ab_'.repeat(20), 'a'.repeat(40) + ' '.repeat(217)]) {
+      assert.ok(validator.validate({ windows: { subject: 'CN=a' }, thumbprint }).some((f) => f.startsWith("Thumbprint must be a certificate's SHA-1 (40 hex digits)")),
+        JSON.stringify(thumbprint));
+    }
+    assert.ok(validator.validate({ file: { path: abs('a.pfx'), passwordSecretName: 'pw' }, thumbprint: 42 as unknown as string })
+      .includes("Thumbprint must be a certificate's SHA-1 (40 hex digits) or SHA-256 (64 hex digits) thumbprint, not a value of type number."));
+    // Subject is optional only with a Thumbprint.
+    assert.deepEqual(validator.validate({ windows: {}, thumbprint: 'ab'.repeat(20) }), []);
+    assert.ok(validator.validate({ windows: {} }).includes(
+      'Windows.Subject is required unless Thumbprint is set: the certificate\'s subject distinguished name, e.g. "CN=api.example.com".'));
+    assert.deepEqual(validator.validate({ windows: { subject: 'CN=a', issuer: 'CN=Contoso CA, O=Contoso' } }), []);
+    for (const issuer of ['', 'Contoso CA', 'XX=a']) {
+      assert.ok(validator.validate({ windows: { subject: 'CN=a', issuer } }).some((f) => f.startsWith('Windows.Issuer must be a distinguished name')), issuer);
+    }
+  });
+
   it('refuses a store location or name that is not one', () => {
     const failures = new CertificateOptionsValidator('windows').validate({ windows: { storeLocation: 'Nowhere', storeName: 'Mine', subject: 'CN=a' } });
     assert.ok(failures.includes('Windows.StoreLocation must be CurrentUser or LocalMachine, not Nowhere.'));

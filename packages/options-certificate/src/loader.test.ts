@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { constants, publicEncrypt, verify, X509Certificate } from 'node:crypto';
+import { constants, createHash, publicEncrypt, verify, X509Certificate } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -119,6 +119,31 @@ describe('CertificateOptionsLoader from a store', () => {
       (error: Error) => error instanceof CertificateNotFoundError && /2 certificate\(s\) .* are all expired, not yet valid, or without a private key/.test(error.message));
     await assert.rejects(loader({ platform, store: new FakeStore([entry(-30, -1)]) }).load(storeOptions(SUBJECT, false)),
       /are all expired or not yet valid\.$/);
+  });
+
+  it('chooses a store certificate only by every pin given - Issuer and Thumbprint - and by the subject alone without them', async () => {
+    const caKey = rsaKey();
+    const ours = entry(-1, 30, { issuer: { key: caKey, name: 'CN=Contoso Issuing CA, O=Contoso' } });
+    const theirs = entry(-1, 400, { issuer: { key: rsaKey(), name: 'CN=Other CA' } }); // expires later: chosen without a pin
+    const sha256 = createHash('sha256').update(ours.der).digest('hex');
+    const sha1 = createHash('sha1').update(ours.der).digest('hex');
+    const pick = async (options: CertificateOptions) => {
+      const loaded = await loader({ platform, store: new FakeStore([theirs, ours]) }).load(options);
+      await loaded.close();
+      return loaded.certificate.raw;
+    };
+    assert.ok((await pick(storeOptions())).equals(theirs.der));
+    assert.ok((await pick({ windows: { subject: SUBJECT, issuer: 'cn=contoso issuing ca, o=CONTOSO' } })).equals(ours.der));
+    // Upper case, with separators and the mark a certificate viewer's copy brings, SHA-256 or SHA-1; no subject needed.
+    const spaced = '\u200e' + sha256.toUpperCase().match(/../g)!.join(' ');
+    assert.ok((await pick({ windows: { subject: SUBJECT }, thumbprint: spaced })).equals(ours.der));
+    assert.ok((await pick({ windows: {}, thumbprint: sha1.match(/../g)!.join(':') })).equals(ours.der));
+    // A pin no certificate meets finds none, whatever else matches - and the message names every pin.
+    await assert.rejects(pick({ windows: { subject: SUBJECT, issuer: 'CN=Contoso Issuing CA' } }), (error: Error) => error instanceof CertificateNotFoundError
+      && error.message === `The LocalMachine My store holds no certificate whose subject is '${SUBJECT}' and issuer is 'CN=Contoso Issuing CA'.`);
+    await assert.rejects(pick({ windows: { subject: 'CN=other' }, thumbprint: sha256 }), (error: Error) => error instanceof CertificateNotFoundError
+      && error.message === `The LocalMachine My store holds no certificate whose subject is 'CN=other' and thumbprint is ${sha256.toUpperCase()}.`);
+    await assert.rejects(pick({ windows: {}, thumbprint: '00'.repeat(32) }), /holds no certificate whose thumbprint is 0{64}\.$/);
   });
 
   it('reads a macOS keychain as a store', async () => {
@@ -331,6 +356,17 @@ describe('CertificateOptionsLoader from a file', { skip }, () => {
       assert.ok(loaded.certificate.raw.equals(der));
       await loaded.close();
     }
+  });
+
+  it("refuses a file certificate that isn't the one Thumbprint pins", async () => {
+    const der = certificate(rsaKey());
+    const path = write('pinned.crt', pem(der));
+    const options = pemOptions(path, undefined, null, { requirePrivateKey: false });
+    const loaded = await loader().load({ ...options, thumbprint: createHash('sha256').update(der).digest('hex') });
+    await loaded.close();
+    const other = 'ab'.repeat(20);
+    await assert.rejects(loader().load({ ...options, thumbprint: other }), (error: Error) => error instanceof CertificateNotFoundError
+      && error.message === `The certificate '${SUBJECT}' (thumbprint ${createHash('sha1').update(der).digest('hex').toUpperCase()}) isn't the one Thumbprint pins (${other}).`);
   });
 
   it('refuses a file certificate not valid now, or without its key', async () => {

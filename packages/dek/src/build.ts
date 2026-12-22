@@ -122,7 +122,13 @@ interface ResolvedKeyFile {
 function resolveKeyFiles(config: KeyRingConfig, algorithm: AeadAlgorithm): ResolvedKeyFile[] {
   const keyFiles = config.keyFiles;
   if (keyFiles === undefined) return [];
-  const list = keyFiles instanceof Map ? [...keyFiles] : Object.entries(keyFiles).map(([v, p]) => [Number(v), p] as const);
+  // An object's keys are strings: only one spelling a whole number is a version - Number() would take
+  // "", " 7 ", "0x10" and "1e2" as 0, 7, 16 and 100.
+  const version = (key: string) => {
+    if (!/^-?\d+$/.test(key)) throw invalid(`Key file version '${key.slice(0, 32)}' isn't a whole number.`);
+    return Number(key);
+  };
+  const list = keyFiles instanceof Map ? [...keyFiles] : Object.entries(keyFiles).map(([v, p]) => [version(v), p] as const);
   // Version order, so a failure is reported for the same file every time.
   const sorted = [...list].sort(([a], [b]) => a - b);
   const versionsByPath = new Map<string, number>();

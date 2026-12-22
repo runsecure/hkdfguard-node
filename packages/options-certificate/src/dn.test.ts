@@ -60,6 +60,25 @@ describe('DistinguishedName', () => {
     assert.ok(!subjectOf(nameDer('CN=straße')).matches(DistinguishedName.parse('CN=STRASSE')));
   });
 
+  it('never folds a non-ASCII character onto an ASCII one', () => {
+    // The dotless i (U+0131) and the long s (U+017F) upper-case to I and S.
+    assert.ok(!subjectOf(nameDer('CN=apı.example.com')).matches(DistinguishedName.parse('CN=api.example.com')));
+    assert.ok(!subjectOf(nameDer('CN=api.example.com')).matches(DistinguishedName.parse('CN=apı.example.com')));
+    assert.ok(!subjectOf(nameDer('CN=ſecure')).matches(DistinguishedName.parse('CN=secure')));
+    assert.ok(subjectOf(nameDer('CN=élan')).matches(DistinguishedName.parse('CN=ÉLAN')));
+  });
+
+  it('refuses malformed UTF-8 and a UniversalString value that is no character', () => {
+    const name = (tag: number, contents: Buffer) => der.read(der.encode(der.SEQUENCE,
+      der.encode(der.SET, der.encode(der.SEQUENCE, der.encodeOid('2.5.4.3'), der.encode(tag, contents)))));
+    assert.throws(() => DistinguishedName.fromDer(name(der.UTF8_STRING, Buffer.from([0x61, 0xff, 0x62]))), (error: unknown) => error instanceof der.DerError);
+    for (const point of [0x110000, 0xd800]) {
+      const contents = Buffer.alloc(4);
+      contents.writeUInt32BE(point);
+      assert.throws(() => DistinguishedName.fromDer(name(0x1c, contents)), (error: unknown) => error instanceof der.DerError, point.toString(16));
+    }
+  });
+
   it('reads a quoted or escaped value', () => {
     const subject = subjectOf(nameDer('CN=a, O=Contoso'));
     for (const text of ['CN="a", O="Contoso"', 'CN=\\61, O=Contoso', 'CN = a ,  O = Contoso ']) {

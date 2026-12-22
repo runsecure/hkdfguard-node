@@ -327,6 +327,12 @@ export function verifyLocalMount(path: string, resolved: string, filesystemOf: (
       throw untrusted(path, `'${item}' is on ${mounted.type === '' ? 'a filesystem that isn\'t local' : mounted.type}, a network filesystem whose `
         + "own access control the checks can't see; trusted files are only read from a local filesystem");
     }
+    // Ownership ignored, every file and folder reads as the caller's own, whoever wrote it: the
+    // ownership checks would pass for anything on it.
+    if (mounted.ownershipIgnored === true) {
+      throw untrusted(path, `'${item}' is on a volume mounted with ownership ignored, where every file reads as this account's own; `
+        + "trusted files are only read from a volume that keeps owners (turn off 'Ignore ownership on this volume' in its Get Info)");
+    }
     if (item === '/') return;
   }
 }

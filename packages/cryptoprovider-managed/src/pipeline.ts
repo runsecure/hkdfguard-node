@@ -95,6 +95,10 @@ export class PipelineDataProtector implements PipelineDataProtectorContract {
     if (formatProvider === undefined || formatProvider === null) {
       throw new InvalidArgumentError('A format provider is required.');
     }
+    // Checked before any key exists: a version no reader accepts would only fail once the DEK is delivered.
+    if (typeof keyVersion !== 'number' || !Number.isInteger(keyVersion) || keyVersion < -(2 ** 31) || keyVersion > 2 ** 31 - 1) {
+      throw new InvalidArgumentError(`The key version must be a 32-bit integer, not ${String(keyVersion)}.`);
+    }
     this.#key = internals.key ?? randomFillSync(new Uint8Array(KEY_SIZE));
     // The session takes a copy: it zeroes what it is given (or derives K_chacha from it), while the
     // DEK itself stays here for keyBase64 and writeDek until close.

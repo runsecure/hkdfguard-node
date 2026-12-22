@@ -67,6 +67,20 @@ valid now (and with its private key, when one is required) that expires last is 
 under the same subject is picked up with no configuration change. Matching by subject trusts whoever
 can write the store: use one only administrators can, such as LocalMachine's My.
 
+Two optional pins narrow the choice. A store's `Issuer` (a distinguished name, compared as `Subject`
+is) takes only certificates that CA issued. A top-level `Thumbprint` - the certificate's SHA-1 (40
+hex digits) or SHA-256 (64) thumbprint, case, spaces, `:` and `-` ignored - takes only that one
+certificate: from a store it chooses it, and `Subject` may then be left out; from a file or a Linux
+provider, a certificate that isn't the one pinned is refused with `CertificateNotFoundError`. A
+certificate must meet every pin given. A thumbprint pin means a renewal needs a configuration change.
+
+```json
+"Certificate": {
+  "Windows": { "StoreLocation": "LocalMachine", "Subject": "CN=api.example.com", "Issuer": "CN=Contoso Issuing CA, O=Contoso" },
+  "Thumbprint": "3F:6A:...:9C"
+}
+```
+
 ```ts
 import { constants } from 'node:crypto';
 import { createServer } from 'node:https';
@@ -102,8 +116,11 @@ once; the loader validates first and rejects with `InvalidCertificateOptionsErro
 
 Without its private key (`requirePrivateKey` false), any source's certificate gives a
 `createSecureContext()` that trusts it - and its chain - alone (`ca`), in place of the system's roots.
-A PKCS#12 file's keys are then never decrypted, whatever it holds (its password is still needed, for
-its integrity check and its certificates).
+A PKCS#12 file's keys are then never decrypted, whatever it holds. Its password is still needed when
+its certificates are encrypted, as most tools write them; a file given without a password is read
+without an integrity check - its MAC, if any, can't be verified without the password - so trust only
+one whose location only administrators can write, or give the password, whereupon its MAC is
+required and checked.
 
 `LoadedCertificate` has `certificate` (a `node:crypto` `X509Certificate`), `chain` (the other
 certificates a PKCS#12 or PEM file held, in file order), `subject`, `notBefore`, `notAfter`,
@@ -139,8 +156,10 @@ the Vault client's key stores (it lives in `abstractions`): PBES2 (PBKDF2
 with HMAC-SHA-1/224/256/384/512, AES-128/192/256-CBC or 3DES-CBC), PKCS#12's own 3DES, HMAC-SHA-1/2
 integrity MACs, BER as well as DER. Legacy RC2 and RC4 files (`openssl pkcs12 -legacy`) are refused
 with a hint to re-export with AES, as are PBMAC1 and public-key-protected files, and legacy
-OpenSSL-encrypted PEM keys (`Proc-Type`); key derivations are capped at 1,000,000 iterations each and
-4,000,000 per file. Node's own `pfx` option isn't used: it takes the password only as a string, reads
+OpenSSL-encrypted PEM keys (`Proc-Type`). Each key derivation (and the MAC's) must use at least 1,000
+iterations and at most 600,000, and a file's derivations at most 2,400,000 hash blocks in all (a
+derivation of a key longer than its hash's output costs one per block), so a file can't stall the
+process for long. Node's own `pfx` option isn't used: it takes the password only as a string, reads
 whichever key it finds first, and reads what OpenSSL's legacy provider would.
 
 A file read with a password must carry its integrity MAC, and every private key in it must be
@@ -282,11 +301,13 @@ whose location isn't trusted - the message says what).
   store's calls running on libuv's thread pool.
 - **Legacy files.** RC2/RC4 PKCS#12 files, PBMAC1 and public-key-protected PKCS#12 contents, and
   legacy OpenSSL-encrypted PEM keys (`Proc-Type`) are refused; .NET on Windows reads RC2/RC4.
-  Iteration counts are capped (1,000,000 per derivation, 4,000,000 per file).
+  Iteration counts must be 1,000 to 600,000 per derivation, and 2,400,000 hash blocks per file.
 - **Subject matching.** Compared attribute by attribute, decoded, each multi-valued RDN's attributes
   as a set (as the Java and Python ports do) rather than .NET's comparison of the rendered strings;
-  case is ignored character by character, as `OrdinalIgnoreCase` does. A store certificate this
-  package can't parse is skipped.
+  case is ignored character by character, as `OrdinalIgnoreCase` does, except that a non-ASCII
+  character never matches an ASCII one (`ı` isn't `I`, as .NET would have it), and a name that isn't
+  valid UTF-8 or UCS-4 matches nothing. A store certificate this package can't parse is skipped.
+  .NET has `Thumbprint` but no `Issuer` pin.
 - **Store keys' algorithms.** SHA-1, SHA-256, SHA-384 and SHA-512 with CNG (SHA-224 too on macOS);
   PSS and OAEP with MGF1 over the same hash; on macOS a PSS salt of the hash's length only and OAEP
   with no label. A Windows key CNG can't open silently - a third-party CSP without a KSP, or one that

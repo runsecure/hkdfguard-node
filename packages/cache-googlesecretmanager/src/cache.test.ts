@@ -348,12 +348,15 @@ describe('GoogleSecretManagerSecretCache: fetching', () => {
     assert.deepEqual(result.subarray(0, written), Uint8Array.of(0, 1, 254, 255));
   });
 
-  it('accepts a payload without a checksum', async (t) => {
+  it('refuses and zeroes a payload without its checksum, caching nothing', async (t) => {
     const { google, cache } = await fixture(t);
+    const parsed = recordParsed(t);
     google.set('item', 'value');
     google.tamper = (r) => ({ name: r.name, payload: { data: r.payload!.data } });
 
-    assert.equal(await decryptString(cache, 'item'), 'value');
+    await assert.rejects(cache.decrypt('item', new Uint8Array(16)), (e: unknown) =>
+      e instanceof InvalidSecretDataError && e.message === "The payload of secret 'item' came without its CRC32C, so it can't be checked.");
+    assertTheOneResponseWasZeroed(parsed);
   });
 
   it('refuses and zeroes a payload that doesn\'t match its checksum, caching nothing', async (t) => {

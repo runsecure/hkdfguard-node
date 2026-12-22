@@ -1,7 +1,8 @@
 // The macOS keychains themselves: read-only always, and - with HKDFGUARD_TEST_MACOS_KEYCHAIN=1 - a
 // round trip through a throwaway identity imported into the login keychain, deleted afterwards.
 //
-// Not yet run on a Mac: written to the Go port's test of the same, which was.
+// The read-only tests run on every Mac; the opt-in round trip was written to the Go port's test of
+// the same.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { constants, createHash, publicEncrypt, randomBytes, verify } from 'node:crypto';
@@ -13,6 +14,7 @@ import { certificate, ecKey, pkcs12, rsaKey, type KeyPair } from './certificates
 import { CertificateNotFoundError, CertificateOptionsLoader, NativeProviderRequiredError, UnsupportedCertificateError } from './index.js';
 import { call, ERR_SEC_INTERACTION_NOT_ALLOWED, readMacKeychain } from './macos.js';
 import { CertificateStoreError, NoPrivateKeyError } from './errors.js';
+import { certificateAddon } from './native.js';
 
 const onMac = process.platform === 'darwin';
 const optedIn = process.env.HKDFGUARD_TEST_MACOS_KEYCHAIN === '1';
@@ -62,6 +64,23 @@ describe('the macOS keychains', { skip: onMac ? false : 'the macOS keychains' },
       await assert.rejects(new CertificateOptionsLoader().load({ macOS: { storeLocation, subject: `CN=hkdfguard-node-test-${randomBytes(8).toString('hex')}` } }),
         (error: Error) => error instanceof CertificateNotFoundError && /holds no certificate/.test(error.message));
     }
+  });
+
+  it("refuse an external of another kind where a key handle belongs, before casting it", (t) => {
+    // An identity handle from the keychain is this add-on's own external, but not a key: read as one,
+    // its memory would be taken for an os_key. Needs an identity in the login keychain to borrow.
+    const addon = certificateAddon();
+    const read = addon.macReadKeychain!(1);
+    const identity = read?.identities[0];
+    if (identity === undefined) {
+      t.skip('the login keychain holds no identity');
+      return;
+    }
+    assert.throws(() => addon.releaseKey(identity.handle), (error: Error) => error instanceof TypeError && /expected a key handle/.test(error.message));
+    assert.throws(() => addon.macSign!(identity.handle, new Uint8Array(32), 13), (error: Error) => error instanceof TypeError && /expected a key handle/.test(error.message));
+    // And the identity handle still works as one.
+    const key = addon.macOpenKey!(identity.handle);
+    if (!('error' in key)) addon.releaseKey(key);
   });
 
   it('read only the My store', () => {

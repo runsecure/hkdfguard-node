@@ -127,12 +127,15 @@ export class StaticVaultToken implements VaultTokenProvider {
    * the result. A string can't be erased: read the token from the environment once, here, and keep
    * no other reference to it - or hand over its bytes, and zero them once this returns.
    * @throws TypeError tokenProtector or token is missing
-   * @throws InvalidArgumentError token is empty, or isn't printable ASCII without spaces
+   * @throws InvalidArgumentError token is empty, longer than MAX_TOKEN_LENGTH, or isn't printable ASCII without spaces
    */
   static protect(tokenProtector: DataProtector, token: string | Uint8Array): StaticVaultToken {
     if (tokenProtector === undefined || tokenProtector === null) throw new TypeError('tokenProtector must not be undefined.');
     if (typeof token !== 'string' && !(token instanceof Uint8Array)) throw new TypeError('token must be a string or a Uint8Array.');
-    if (!isValidToken(token)) throw new InvalidArgumentError('A Vault token is printable ASCII, with no spaces.');
+    // Capped as every token sent is (copyTokenWithin), so one too long is refused here, not at its first use.
+    if (token.length > MAX_TOKEN_LENGTH || !isValidToken(token)) {
+      throw new InvalidArgumentError(`A Vault token is 1-${MAX_TOKEN_LENGTH} printable ASCII characters, with no spaces.`);
+    }
     return new StaticVaultToken(tokenProtector.encrypt(token));
   }
 

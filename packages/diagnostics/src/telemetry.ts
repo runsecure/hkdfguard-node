@@ -68,7 +68,8 @@ export class ComponentTelemetry {
    *
    * The tracer is the application's code, and nothing it throws changes the outcome: `operation`
    * runs exactly once, and what it returned or threw is what the caller gets, whether the tracer
-   * failed to start the span, to record on it or to end it. Otherwise a tracing fault could fail an
+   * failed to start the span, to record on it or to end it, and whatever its startActiveSpan returns
+   * (a wrapper that drops the callback's result, or never calls it). Otherwise a tracing fault could fail an
    * operation that had already taken effect - a key added to a ring, say - or hide its real error.
    */
   withSpan<T>(spanName: string, operation: (span: Span) => T): T {
@@ -106,15 +107,18 @@ export class ComponentTelemetry {
     };
 
     try {
-      return this.tracer.startActiveSpan(spanName, traced);
+      // What the tracer returns is ignored: a wrapper that drops the callback's result would otherwise
+      // make encrypt and decrypt return undefined.
+      this.tracer.startActiveSpan(spanName, traced);
     } catch {
-      const { outcome } = ran;
-      // The tracer threw before running the operation: run it untraced.
-      if (outcome === undefined) return operation(trace.wrapSpanContext(INVALID_SPAN_CONTEXT));
-      // The operation ran: its own error, or its result, stands - not whatever the tracer threw after it.
-      if ('error' in outcome) throw outcome.error;
-      return outcome.value;
+      // Whatever the tracer threw is ignored as well: the operation's own outcome, below, stands.
     }
+    const { outcome } = ran;
+    // The tracer threw before running the operation, or never ran it: run it untraced.
+    if (outcome === undefined) return operation(trace.wrapSpanContext(INVALID_SPAN_CONTEXT));
+    // The operation ran: its own error (even one the tracer swallowed), or its result, stands.
+    if ('error' in outcome) throw outcome.error;
+    return outcome.value;
   }
 
   /**

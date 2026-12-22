@@ -1,7 +1,7 @@
 // What the loader reads from a certificate beyond node:crypto's X509Certificate: its subject as a
 // structured name, compared attribute by attribute, and its validity period as dates (X509Certificate's
 // validFromDate and validToDate arrived only in Node 22.10). Never exported from the package index.
-import { X509Certificate, type KeyObject } from 'node:crypto';
+import { createHash, X509Certificate, type KeyObject } from 'node:crypto';
 import * as der from './der.js';
 import { DerError, type Element } from './der.js';
 import { DistinguishedName } from './dn.js';
@@ -13,6 +13,7 @@ export interface ParsedCertificate {
   readonly x509: X509Certificate;
   readonly der: Buffer;
   readonly subject: DistinguishedName;
+  readonly issuer: DistinguishedName;
   readonly notBefore: Date;
   readonly notAfter: Date;
 }
@@ -45,6 +46,7 @@ export function parseCertificate(data: Uint8Array, what: string): ParsedCertific
       x509,
       der: copy,
       subject: DistinguishedName.fromDer(fields[offset + 4]!),
+      issuer: DistinguishedName.fromDer(fields[offset + 2]!),
       notBefore: time(validity[0]!),
       notAfter: time(validity[1]!),
     };
@@ -52,6 +54,27 @@ export function parseCertificate(data: Uint8Array, what: string): ParsedCertific
     if (error instanceof DerError) throw new InvalidCertificateFileError(`${what} isn't a certificate: ${error.message}`);
     throw error;
   }
+}
+
+/** The longest Thumbprint accepted, separators included - as .NET's port. */
+export const MAX_THUMBPRINT_LENGTH = 256;
+
+/**
+ * A Thumbprint option as hex digits in lower case, its separators (space, tab, ':', '-') and the
+ * invisible marks a copy from a certificate viewer brings (U+200E, U+200F, U+FEFF) removed; undefined
+ * for one that isn't a SHA-1 (40 hex digits) or SHA-256 (64) thumbprint, or is longer than
+ * {@link MAX_THUMBPRINT_LENGTH}.
+ */
+export function normalizeThumbprint(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > MAX_THUMBPRINT_LENGTH) return undefined;
+  const digits = value.replace(/[ \t:\-\u200e\u200f\ufeff]/g, '');
+  if (!/^[0-9A-Fa-f]*$/.test(digits) || (digits.length !== 40 && digits.length !== 64)) return undefined;
+  return digits.toLowerCase();
+}
+
+/** A certificate's thumbprint of the length `pin` has - SHA-1 for 40 hex digits, SHA-256 for 64 - in lower-case hex. */
+export function thumbprintOf(certificateDer: Uint8Array, pin: string): string {
+  return createHash(pin.length === 40 ? 'sha1' : 'sha256').update(certificateDer).digest('hex');
 }
 
 function time(element: Element): Date {

@@ -119,6 +119,11 @@ unchanged; the repository's compatibility corpora check it.
   certificate in the keychain or certificate store, which needs no password). Secret names are
   1-64 lowercase `[a-z0-9._-]`.
 - **`HkdfGuardNative.capabilities`**, which reports what the installed library supports.
+- **Certificate pins.** An optional store `Issuer` (a distinguished name, compared as `Subject` is)
+  and an optional top-level `Thumbprint` (SHA-1 or SHA-256; case, spaces, `:` and `-` ignored).
+  A store certificate must meet every pin given; with a `Thumbprint`, a store's `Subject` may be
+  left out, and a file or Linux certificate that isn't the one pinned is refused. .NET has
+  `Thumbprint` too, but no `Issuer`.
 
 ### Fixes
 
@@ -247,6 +252,65 @@ unchanged; the repository's compatibility corpora check it.
   was stored and sent with every later request; a far-future one made every request fail with 412.
   Now only a 2xx answer from the configured address is recorded, only if it parses as a state, and
   a request still answered 412 after its retries drops the states.
+- **Reading a PKCS#12 file can't stall the process.** Key derivation is JavaScript on the event
+  loop, and its budget counted iterations, not hash blocks: a crafted file could block for about
+  30 s. Each derivation (and the MAC's) is now 1,000 to 600,000 iterations, and a file's are capped
+  at 2,400,000 hash blocks in all. A count under 1,000 - `openssl pkcs12 -nomaciter` or `-noiter` -
+  is refused as unsupported; export the file again with the tool's defaults.
+- **A DER element count is capped.** A container holding millions of two-byte elements built them
+  all before any MAC was checked (564 MiB for a 4 MiB file). A container may hold at most 4,096.
+- **Subject matching folds ASCII case only.** A certificate whose CN was `apı.example.com` (a
+  dotless ı) matched `CN=api.example.com`. Non-ASCII letters now never match ASCII ones, a name
+  that isn't valid UTF-8 matches nothing, and an out-of-range UniversalString is a `DerError`.
+- **A Linux provider key file holds only a provider's keys.** The check refused four PEM labels
+  OpenSSL would read into the process; it now accepts only `TSS2 PRIVATE KEY` and
+  `PKCS#11 PROVIDER URI` blocks.
+- **A Windows store key signs only with the padding its algorithm takes.** Before an RSA signature
+  or decryption, the add-on checks the key's `AlgorithmGroup` is RSA, and before an ECDSA one that
+  it isn't, so a key whose type was mis-derived is never asked to sign with no padding.
+- **A wrong `kvVersion` no longer reads as a missing secret.** A 404 counted as "nothing there"
+  unless its JSON named an error, so a KV version 2 mount read at a version 1 path (Vault answers
+  with only a warning), or a gateway's `{"message":"no route"}`, made the Vault cache and pipeline
+  report the secret missing. Only Vault's own two answers for "nothing there" count now.
+- **`VAULT_SKIP_VERIFY` from the environment needs an opt-in.** `fromEnvironment` refuses
+  `VAULT_SKIP_VERIFY=true` unless its new third argument is `{ allowInsecureFromEnvironment: true }`.
+- **Vault redirects go only to known hosts.** With `followRedirects`, a redirect is followed only to
+  the address's own host or one the new `redirectHosts` option names.
+- **The Vault retry count is bounded.** `retryMax` (and `VAULT_MAX_RETRIES`) must be a whole number
+  up to 100: a `NaN` or huge value with no request timeout retried forever.
+- **Vault argument errors don't quote the path**, which may hold a credential, and
+  `StaticVaultToken.protect` refuses a token over 2,048 characters, as every request already did.
+- **The Vault client generator writes a property named `constructor` only when it is set.**
+- **A key version must be a 32-bit integer.** `PipelineDataProtector` and
+  `DefaultFormatProvider.format` refused nothing, so a version of 2³¹, 1.5 or `NaN` produced values
+  no reader accepts - after the DEK was delivered.
+- **A tracer can't change what an operation returns.** A tracer wrapper that dropped the callback's
+  result made `encrypt` and `decrypt` return `undefined`; one that never called it skipped them.
+- **Another spelling of a key file is the same key file.** The one-algorithm-per-key-file check
+  compared paths as given; it now normalises them, and a Windows device path (`\\?\`, `\\.\`) is
+  refused. A `keyFiles` version must be spelt as a whole number: `""`, `"0x10"` and `"1e2"` were read
+  as 0, 16 and 100.
+- **`decrypt` zeroes its result on every failure**, in the managed and native providers, as
+  `CryptoProvider` says; the native provider also refuses a plaintext that overlaps its value
+  buffer. `ProtectedCache` zeroes the plaintext when the name isn't a string.
+- **The pipeline writes only into a folder no group can write, under folders that are too.**
+- **Google Secret Manager payloads must carry their CRC32C.** A payload without one was taken
+  unchecked; it is now refused. A version added by a client that sent no checksum must be added again.
+- **`COM0`, `LPT0` and the superscript `COM¹`-`LPT³` are refused** as `FilePerSecretCache` names.
+- **The add-ons check the type of every handle they are given** (N-API type tags), so another
+  add-on's external, or one of another kind, is refused instead of being cast.
+- **The native library refuses a `SharedArrayBuffer` view**, which another thread could change
+  during the call.
+- **Hardened builds.** All three add-ons build with `-Wformat -Wformat-security`, branch protection
+  on Linux arm64, and `/Qspectre`, `/sdl` and (x64) `/CETCOMPAT` on Windows; `_FORTIFY_SOURCE` is
+  set in the source, so a distribution's level 3 is kept and macOS gets it too.
+- **macOS: a volume mounted with ownership ignored is never trusted**, since every file on it reads
+  as the caller's own. Windows: more class-wide principals (All Services, Local Service, Network
+  Service, Remote Desktop Users, Power Users, NTLM, SChannel and Digest Authentication, Terminal
+  Server User, Other Organization) are refused as a `KeyFileTrust`.
+- **Test-host provisioning checks the TPM key folder.** The Linux script refuses a `${KEY_DIR}` that
+  isn't root's alone or is a link, refuses a key file that is a link, uses `chgrp -h`, and on
+  `--remove` checks the packages and folders before deleting anything.
 
 ### Telemetry and logging
 
@@ -281,3 +345,8 @@ unchanged; the repository's compatibility corpora check it.
 7. If a Vault client's `retry.checkRetry` calls `defaultRetryPolicy`, pass it the third argument
    (the attempt) as well. Without it, every request is treated as a write, which is retried only
    when Vault provably didn't act on it.
+8. If you rely on `VAULT_SKIP_VERIFY` from the environment, pass
+   `{ allowInsecureFromEnvironment: true }` to `fromEnvironment`; if you follow Vault redirects to
+   other nodes, list them in `redirectHosts`.
+9. Re-export any PKCS#12 file made with fewer than 1,000 iterations, and re-add any Google Secret
+   Manager version that comes back without a CRC32C.

@@ -55,7 +55,8 @@ export function mountPathOr(options: VaultRequestOptions | undefined, defaultMou
 export function escapePathSegment(value: string | number | boolean): string {
   if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') throw new TypeError('A path parameter must be a string.');
   // Escaped, a '/' is %2F - which Vault decodes back, so "../sys" would still climb out of the mount.
-  if (hasDotSegment(String(value))) throw new InvalidArgumentError(`The path parameter '${String(value)}' holds a '.' or '..' segment.`);
+  // Not quoted: a path or name passed in may be a credential, and the message reaches logs.
+  if (hasDotSegment(String(value))) throw new InvalidArgumentError(`A path parameter (${String(value).length} characters) holds a '.' or '..' segment.`);
   let escaped = '';
   for (const b of encoder.encode(String(value))) {
     const c = String.fromCharCode(b);
@@ -112,10 +113,10 @@ export function queryString(query: Query | undefined): string {
 export function v1Path(path: string): string {
   if (typeof path !== 'string') throw new TypeError('path must be a string.');
   if (path.includes('?') || path.includes('#')) {
-    throw new InvalidArgumentError(`The path '${path}' holds a '?' or '#': give query parameters as VaultRequestOptions.queryParameters.`);
+    throw new InvalidArgumentError(`The path (${path.length} characters) holds a '?' or '#': give query parameters as VaultRequestOptions.queryParameters.`);
   }
   if (hasDotSegment(path.replace(/%2e/gi, '.').replace(/%2f/gi, '/'))) {
-    throw new InvalidArgumentError(`The path '${path}' holds a '.' or '..' segment.`);
+    throw new InvalidArgumentError(`The path (${path.length} characters) holds a '.' or '..' segment.`);
   }
   if (path.startsWith('/v1/')) return path;
   if (path.startsWith('v1/')) return `/${path}`;

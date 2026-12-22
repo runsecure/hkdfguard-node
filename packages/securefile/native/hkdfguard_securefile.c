@@ -2,7 +2,7 @@
  * The native half of @runsecure/hkdfguard-securefile: the Win32 calls a Windows key-file read needs
  * and Node.js doesn't expose. It returns facts only; every decision - what is trusted, what is
  * refused, and how each failure is reported - is made in TypeScript (src/windows.ts and
- * src/trustedkeyfile.ts), where it is tested on every platform.
+ * src/trustedfile.ts), where it is tested on every platform.
  *
  *   - fullPath / longPath: GetFullPathNameW (a relative path resolved against the working directory)
  *     and GetLongPathNameW (an 8.3 short name expanded).
@@ -30,6 +30,11 @@
  * Neither ACL read follows a symbolic link: the walk in src/unix.ts reads each component itself.
  */
 #define NAPI_VERSION 8
+/* FORTIFY_SOURCE: level 2 unless the toolchain already sets one (a distribution's default of 3 is
+ * kept, not lowered), and only in an optimised build, where glibc applies it - before any include. */
+#if !defined(_FORTIFY_SOURCE) && defined(__OPTIMIZE__) && !defined(_MSC_VER)
+#define _FORTIFY_SOURCE 2
+#endif
 #include <node_api.h>
 
 #if defined(_WIN32)
@@ -98,7 +103,13 @@ static wchar_t* wide_arg(napi_env env, napi_value value) {
     napi_throw_error(env, NULL, "hkdfguard_securefile: out of memory");
     return NULL;
   }
-  napi_get_value_string_utf16(env, value, (char16_t*)w, length + 1, &length);
+  size_t copied = 0;
+  if (napi_get_value_string_utf16(env, value, (char16_t*)w, length + 1, &copied) != napi_ok || copied != length) {
+    /* Unread, w holds nothing to measure: wcslen would run past it. */
+    free(w);
+    napi_throw_error(env, NULL, "hkdfguard_securefile: could not read a string argument");
+    return NULL;
+  }
   if (wcslen(w) != length) {
     free(w);
     napi_throw_type_error(env, NULL, "hkdfguard_securefile: a string argument contains NUL");
@@ -326,12 +337,22 @@ static void free_open_file(napi_env env, void* data, void* hint) {
   free(file);
 }
 
+/* Marks this add-on's open-file externals: any other external - another add-on's - is refused
+ * before its data is cast to an open_file. */
+static const napi_type_tag OPEN_FILE_TAG = { 0x2f8e61d4a7b3c095ULL, 0xd30b5a9c1e6f4728ULL };
+
+/* Whether value is one of this add-on's open-file externals. */
+static int is_open_file(napi_env env, napi_value value) {
+  napi_valuetype type;
+  bool tagged = false;
+  return napi_typeof(env, value, &type) == napi_ok && type == napi_external
+         && napi_check_object_type_tag(env, value, &OPEN_FILE_TAG, &tagged) == napi_ok && tagged;
+}
+
 /* The open file a handle argument names; NULL with an exception pending if it isn't one or is closed. */
 static open_file* file_arg(napi_env env, napi_value value) {
-  napi_valuetype type;
   void* data = NULL;
-  if (napi_typeof(env, value, &type) != napi_ok || type != napi_external || napi_get_value_external(env, value, &data) != napi_ok
-      || data == NULL) {
+  if (!is_open_file(env, value) || napi_get_value_external(env, value, &data) != napi_ok || data == NULL) {
     napi_throw_type_error(env, NULL, "hkdfguard_securefile: expected an open key file");
     return NULL;
   }
@@ -460,6 +481,13 @@ static napi_value open_result(napi_env env, HANDLE handle, DWORD error) {
     CloseHandle(handle);
     free(file);
     napi_throw_error(env, NULL, "hkdfguard_securefile: napi_create_external failed");
+    return NULL;
+  }
+  if (napi_type_tag_object(env, result, &OPEN_FILE_TAG) != napi_ok) {
+    /* The external's finalizer frees file; the handle is closed here, at once. */
+    CloseHandle(file->handle);
+    file->handle = INVALID_HANDLE_VALUE;
+    napi_throw_error(env, NULL, "hkdfguard_securefile: napi_type_tag_object failed");
     return NULL;
   }
   return result;
@@ -658,9 +686,7 @@ static napi_value close_file(napi_env env, napi_callback_info info) {
   napi_value argv[1];
   CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
   void* data = NULL;
-  napi_valuetype type;
-  if (argc >= 1 && napi_typeof(env, argv[0], &type) == napi_ok && type == napi_external
-      && napi_get_value_external(env, argv[0], &data) == napi_ok && data != NULL) {
+  if (argc >= 1 && is_open_file(env, argv[0]) && napi_get_value_external(env, argv[0], &data) == napi_ok && data != NULL) {
     open_file* file = data;
     if (file->handle != INVALID_HANDLE_VALUE) {
       CloseHandle(file->handle);
@@ -805,6 +831,16 @@ static const acl_perm_t WRITE_RIGHTS[] = {
  * { allow, inheritOnly, kind: 'user' | 'group' | 'unknown', id, rights } - rights the WRITE_RIGHTS it
  * grants or denies, one bit each; [] when it has none; otherwise the errno, as a number. Decided in
  * TypeScript (src/unix.ts). */
+/* UNIX_CHECK, freeing the ACL first. */
+#define ACL_CHECK(call)                                                   \
+  do {                                                                    \
+    if ((call) != napi_ok) {                                              \
+      acl_free(acl);                                                      \
+      napi_throw_error(env, NULL, "hkdfguard_securefile: " #call " failed"); \
+      return NULL;                                                        \
+    }                                                                     \
+  } while (0)
+
 static napi_value extended_acl(napi_env env, napi_callback_info info) {
   char* path = unix_path_arg(env, info);
   if (path == NULL) return NULL;
@@ -812,7 +848,11 @@ static napi_value extended_acl(napi_env env, napi_callback_info info) {
   int error = errno;
   free(path);
   napi_value entries;
-  UNIX_CHECK(napi_create_array(env, &entries));
+  if (napi_create_array(env, &entries) != napi_ok) {
+    if (acl != NULL) acl_free(acl);
+    napi_throw_error(env, NULL, "hkdfguard_securefile: napi_create_array failed");
+    return NULL;
+  }
   if (acl == NULL) {
     /* ENOENT is "no ACL" here; the path itself was found by lstat first. */
     return error == ENOENT ? entries : unix_number(env, (double)error);
@@ -851,26 +891,29 @@ static napi_value extended_acl(napi_env env, napi_callback_info info) {
 
     napi_value item;
     napi_value value;
-    UNIX_CHECK(napi_create_object(env, &item));
-    UNIX_CHECK(napi_get_boolean(env, tag == ACL_EXTENDED_ALLOW, &value));
-    UNIX_CHECK(napi_set_named_property(env, item, "allow", value));
-    UNIX_CHECK(napi_get_boolean(env, acl_get_flag_np(flagset, ACL_ENTRY_ONLY_INHERIT) == 1, &value));
-    UNIX_CHECK(napi_set_named_property(env, item, "inheritOnly", value));
-    UNIX_CHECK(napi_create_string_utf8(env, kind, NAPI_AUTO_LENGTH, &value));
-    UNIX_CHECK(napi_set_named_property(env, item, "kind", value));
-    UNIX_CHECK(napi_create_double(env, id, &value));
-    UNIX_CHECK(napi_set_named_property(env, item, "id", value));
-    UNIX_CHECK(napi_create_uint32(env, rights, &value));
-    UNIX_CHECK(napi_set_named_property(env, item, "rights", value));
-    UNIX_CHECK(napi_set_element(env, entries, count++, item));
+    ACL_CHECK(napi_create_object(env, &item));
+    ACL_CHECK(napi_get_boolean(env, tag == ACL_EXTENDED_ALLOW, &value));
+    ACL_CHECK(napi_set_named_property(env, item, "allow", value));
+    ACL_CHECK(napi_get_boolean(env, acl_get_flag_np(flagset, ACL_ENTRY_ONLY_INHERIT) == 1, &value));
+    ACL_CHECK(napi_set_named_property(env, item, "inheritOnly", value));
+    ACL_CHECK(napi_create_string_utf8(env, kind, NAPI_AUTO_LENGTH, &value));
+    ACL_CHECK(napi_set_named_property(env, item, "kind", value));
+    ACL_CHECK(napi_create_double(env, id, &value));
+    ACL_CHECK(napi_set_named_property(env, item, "id", value));
+    ACL_CHECK(napi_create_uint32(env, rights, &value));
+    ACL_CHECK(napi_set_named_property(env, item, "rights", value));
+    ACL_CHECK(napi_set_element(env, entries, count++, item));
   }
   acl_free(acl);
   return entries;
 }
+#undef ACL_CHECK
 
-/* filesystem(path): the filesystem path is on (statfs), as { local, type } - local whether the
- * kernel counts it a local one (MNT_LOCAL: not NFS, SMB, AFP or WebDAV), type its name ("apfs",
- * "nfs", "smbfs"); otherwise the errno, as a number. Node's own statfs gives neither on macOS,
+/* filesystem(path): the filesystem path is on (statfs), as { local, type, ownershipIgnored } - local
+ * whether the kernel counts it a local one (MNT_LOCAL: not NFS, SMB, AFP or WebDAV), type its name
+ * ("apfs", "nfs", "smbfs"), ownershipIgnored whether it is mounted with owners ignored
+ * (MNT_IGNORE_OWNERSHIP, as removable volumes often are: every file then reads as the caller's own);
+ * otherwise the errno, as a number. Node's own statfs gives neither on macOS,
  * where a filesystem's type number isn't fixed. Decided in TypeScript (src/unix.ts). */
 static napi_value filesystem(napi_env env, napi_callback_info info) {
   char* path = unix_path_arg(env, info);
@@ -889,6 +932,8 @@ static napi_value filesystem(napi_env env, napi_callback_info info) {
   UNIX_CHECK(napi_set_named_property(env, result, "local", value));
   UNIX_CHECK(napi_create_string_utf8(env, mounted.f_fstypename, NAPI_AUTO_LENGTH, &value));
   UNIX_CHECK(napi_set_named_property(env, result, "type", value));
+  UNIX_CHECK(napi_get_boolean(env, (mounted.f_flags & MNT_IGNORE_OWNERSHIP) != 0, &value));
+  UNIX_CHECK(napi_set_named_property(env, result, "ownershipIgnored", value));
   return result;
 }
 #endif

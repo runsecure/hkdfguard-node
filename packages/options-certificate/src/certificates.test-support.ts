@@ -413,9 +413,11 @@ export class FakeStore {
   };
 }
 
-export function entry(notBeforeDays: number, notAfterDays: number, options: { withKey?: boolean; subject?: string; key?: KeyPair } = {}): FakeStoreCertificate {
+export function entry(notBeforeDays: number, notAfterDays: number,
+  options: { withKey?: boolean; subject?: string; key?: KeyPair; issuer?: { key: KeyPair; name: string } } = {}): FakeStoreCertificate {
   const key = options.key ?? rsaKey();
-  return new FakeStoreCertificate(certificate(key, { subject: options.subject ?? SUBJECT, notBeforeDays, notAfterDays }), options.withKey === false ? undefined : key);
+  const der = certificate(key, { subject: options.subject ?? SUBJECT, notBeforeDays, notAfterDays, ...(options.issuer ? { issuer: options.issuer } : {}) });
+  return new FakeStoreCertificate(der, options.withKey === false ? undefined : key);
 }
 
 export function loader(

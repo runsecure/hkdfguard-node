@@ -143,6 +143,13 @@ describe('PipelineDataProtector', () => {
     assert.equal(newPipeline().algorithm, AeadAlgorithm.Aes256Gcm);
   });
 
+  it('requires a 32-bit integer key version, before any key is made', () => {
+    for (const version of [2 ** 31, -(2 ** 31) - 1, 1.5, Number.NaN, '1' as never]) {
+      assert.throws(() => new PipelineDataProtector(new TestFormatProvider(), version), (e: Error) => e instanceof InvalidArgumentError && /32-bit integer/.test(e.message), String(version));
+    }
+    new PipelineDataProtector(new TestFormatProvider(), 2 ** 31 - 1).close();
+  });
+
   it('requires a format provider', () => {
     assert.throws(() => new PipelineDataProtector(undefined as unknown as EncryptedFormatProvider, 1), InvalidArgumentError);
   });

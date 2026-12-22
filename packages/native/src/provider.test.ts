@@ -142,6 +142,29 @@ for (const kind of KINDS) {
       assert.throws(() => provider.decrypt(changed, result, bytes('purpose')), AuthenticationFailedError);
     });
 
+    it('zeroes the result on every failure, whatever it held before', async () => {
+      const native = new FakeNative();
+      const provider = await open(kind, native);
+      const result = new Uint8Array(8).fill(0x41);
+      assert.throws(() => provider.decrypt(new Uint8Array(36), result), InvalidArgumentError);
+      assert.ok(isZero(result));
+      native.answer(decryptKind, Status.kekAccessDenied);
+      result.fill(0x41);
+      assert.throws(() => provider.decrypt(new Uint8Array(48).fill(0x41), result), NativeKeyError);
+      assert.ok(isZero(result));
+    });
+
+    it('refuses a plaintext that overlaps the value buffer, before calling the library', async () => {
+      const native = new FakeNative();
+      const provider = await open(kind, native);
+      const buffer = new Uint8Array(200).fill(0x41);
+      const plaintext = buffer.subarray(0, 6);
+      assert.throws(() => provider.encrypt(plaintext, buffer.subarray(3)), { message: /plaintext and the value buffer overlap/ });
+      assert.deepEqual(native.calls, []);
+      // Past every byte the value takes: no overlap.
+      provider.encrypt(buffer.subarray(150, 156), buffer.subarray(0, provider.valueBufferLength(6)));
+    });
+
     it('zeroes the result and throws when the library reports more plaintext than the value holds', async () => {
       const native = new FakeNative().answer(decryptKind, [Status.ok, 9]);
       const provider = await open(kind, native);

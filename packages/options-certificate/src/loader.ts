@@ -18,7 +18,7 @@ import { checkProviderKeyFile, openProviderKey, pkcs11UriPem } from './provider.
 import type { StoreCertificate, StoreReader } from './store.js';
 import { CertificateOptionsValidator } from './validator.js';
 import { readWindowsStore } from './windows.js';
-import { describe, leafFirst, parseCertificate, spki, universal, type ParsedCertificate } from './x509.js';
+import { describe, leafFirst, normalizeThumbprint, parseCertificate, spki, thumbprintOf, universal, type ParsedCertificate } from './x509.js';
 
 /** What a {@link CertificateOptionsLoader} is made with. */
 export interface CertificateOptionsLoaderConfig {
@@ -133,11 +133,18 @@ export class CertificateOptionsLoader {
   async #open(options: CertificateOptions, password: Buffer | undefined, signal: AbortSignal | undefined): Promise<LoadedCertificate> {
     const requirePrivateKey = options.requirePrivateKey !== false;
     const read: ReadFile = (path) => readWholeFile(path, this.#fileTrust, signal);
-    const loaded = options.windows ? await this.#fromStore(options.windows, requirePrivateKey, 'the Windows certificate store')
-      : options.macOS ? await this.#fromStore(options.macOS, requirePrivateKey, 'the macOS keychain')
+    const thumbprint = options.thumbprint === undefined || options.thumbprint === null ? undefined : normalizeThumbprint(options.thumbprint)!;
+    const loaded = options.windows ? await this.#fromStore(options.windows, thumbprint, requirePrivateKey, 'the Windows certificate store')
+      : options.macOS ? await this.#fromStore(options.macOS, thumbprint, requirePrivateKey, 'the macOS keychain')
         : options.linux ? await fromProvider(options.linux, requirePrivateKey, read)
           : await fromFile(options.file!, requirePrivateKey, password, read);
     try {
+      if (thumbprint !== undefined) {
+        const actual = thumbprintOf(loaded.certificate.raw, thumbprint);
+        if (actual !== thumbprint) {
+          throw new CertificateNotFoundError(`The certificate '${loaded.subject}' (thumbprint ${actual.toUpperCase()}) isn't the one Thumbprint pins (${options.thumbprint}).`);
+        }
+      }
       if (requirePrivateKey && !loaded.hasPrivateKey) throw new NoPrivateKeyError(`The certificate '${loaded.subject}' has no private key.`);
       if (!this.#isValidNow(loaded.notBefore, loaded.notAfter)) {
         throw new CertificateNotValidNowError(`The certificate '${loaded.subject}' is valid from ${universal(loaded.notBefore)} to ${universal(loaded.notAfter)}, not now.`);
@@ -154,10 +161,15 @@ export class CertificateOptionsLoader {
     return notBefore.getTime() <= now && now <= notAfter.getTime();
   }
 
-  async #fromStore(store: CertificateStoreOptions, requirePrivateKey: boolean, description: string): Promise<LoadedCertificate> {
+  async #fromStore(store: CertificateStoreOptions, thumbprint: string | undefined, requirePrivateKey: boolean, description: string): Promise<LoadedCertificate> {
     const location = (store.storeLocation ?? DEFAULTS.storeLocation) as StoreLocation;
     const storeName = (store.storeName ?? DEFAULTS.storeName) as StoreName;
-    const subject = DistinguishedName.parse(store.subject!);
+    const given = (name: string | undefined) => name !== undefined && name !== null && name.trim() !== '';
+    const subject = given(store.subject) ? DistinguishedName.parse(store.subject!) : undefined;
+    const issuer = given(store.issuer) ? DistinguishedName.parse(store.issuer!) : undefined;
+    const pins = [
+      subject && `subject is '${store.subject}'`, issuer && `issuer is '${store.issuer}'`, thumbprint && `thumbprint is ${thumbprint.toUpperCase()}`,
+    ].filter((pin) => pin).join(' and ');
     const found = [...await this.#readStore(location, storeName)];
     let kept: StoreCertificate | undefined; // the one returned: every other is released
     try {
@@ -170,16 +182,19 @@ export class CertificateOptionsLoader {
         } catch {
           continue; // a certificate that can't be parsed can't be the one named
         }
-        // Compared decoded, as each certificate states its subject, so how either side spells its
-        // string types doesn't matter; ignoring case, as distinguished names compare.
-        if (!certificate.subject.matches(subject)) continue;
+        // Compared decoded, as each certificate states its names, so how either side spells its
+        // string types doesn't matter; ignoring case, as distinguished names compare. Every pin
+        // given must match.
+        if (subject !== undefined && !certificate.subject.matches(subject)) continue;
+        if (issuer !== undefined && !certificate.issuer.matches(issuer)) continue;
+        if (thumbprint !== undefined && thumbprintOf(certificate.der, thumbprint) !== thumbprint) continue;
         named++;
         if (!this.#isValidNow(certificate.notBefore, certificate.notAfter) || (requirePrivateKey && !entry.hasPrivateKey)) continue;
         if (chosen === undefined || certificate.notAfter.getTime() > chosen.certificate.notAfter.getTime()) chosen = { entry, certificate };
       }
       if (chosen === undefined) {
-        if (named === 0) throw new CertificateNotFoundError(`The ${location} ${storeName} store holds no certificate whose subject is '${store.subject}'.`);
-        throw new CertificateNotFoundError(`The ${location} ${storeName} store's ${named} certificate(s) whose subject is '${store.subject}' are all `
+        if (named === 0) throw new CertificateNotFoundError(`The ${location} ${storeName} store holds no certificate whose ${pins}.`);
+        throw new CertificateNotFoundError(`The ${location} ${storeName} store's ${named} certificate(s) whose ${pins} are all `
           + `${requirePrivateKey ? 'expired, not yet valid, or without a private key' : 'expired or not yet valid'}.`);
       }
       let key: KeySource | undefined;

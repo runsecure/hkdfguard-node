@@ -31,6 +31,11 @@
  * Every decision - which certificate, which algorithm, what a status means - is made in TypeScript.
  */
 #define NAPI_VERSION 8
+/* FORTIFY_SOURCE: level 2 unless the toolchain already sets one (a distribution's default of 3 is
+ * kept, not lowered), and only in an optimised build, where glibc applies it - before any include. */
+#if !defined(_FORTIFY_SOURCE) && defined(__OPTIMIZE__) && !defined(_MSC_VER)
+#define _FORTIFY_SOURCE 2
+#endif
 #include <node_api.h>
 
 #include <stdint.h>
@@ -43,6 +48,7 @@
 #include <windows.h>
 #include <wincrypt.h>
 #include <ncrypt.h>
+#include <wchar.h>
 #elif defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
@@ -70,27 +76,27 @@ static napi_value js_null(napi_env env) {
 }
 
 static napi_value js_undefined(napi_env env) {
-  napi_value value;
-  napi_get_undefined(env, &value);
+  napi_value value = NULL;
+  if (napi_get_undefined(env, &value) != napi_ok) return NULL; /* a NULL value makes the call it is passed to fail */
   return value;
 }
 
 static napi_value js_string(napi_env env, const char* s) {
-  napi_value value;
-  napi_create_string_utf8(env, s, NAPI_AUTO_LENGTH, &value);
+  napi_value value = NULL;
+  if (napi_create_string_utf8(env, s, NAPI_AUTO_LENGTH, &value) != napi_ok) return NULL; /* a NULL value makes the call it is passed to fail */
   return value;
 }
 
 static napi_value js_number(napi_env env, double n) {
-  napi_value value;
-  napi_create_double(env, n, &value);
+  napi_value value = NULL;
+  if (napi_create_double(env, n, &value) != napi_ok) return NULL; /* a NULL value makes the call it is passed to fail */
   return value;
 }
 
 #if defined(_WIN32)
 static napi_value js_boolean(napi_env env, int b) {
-  napi_value value;
-  napi_get_boolean(env, b != 0, &value);
+  napi_value value = NULL;
+  if (napi_get_boolean(env, b != 0, &value) != napi_ok) return NULL; /* a NULL value makes the call it is passed to fail */
   return value;
 }
 #endif
@@ -144,11 +150,35 @@ static void wipe(void* data, size_t length) {
 }
 
 /* An Error with a numeric `status` property, for a promise to reject with. */
+/* An Error with `status`; NULL if one can't be made (out of memory, or an exception pending). */
+/* Marks each kind of external this add-on makes, so that an argument that is any other external -
+ * another kind of this add-on's, another add-on's, one a test made - is refused before its data is
+ * cast. */
+static const napi_type_tag KEY_TAG = { 0x51c7a2e98d0b4f36ULL, 0x8e2d74b0c95a1f63ULL };
+#if defined(_WIN32)
+static const napi_type_tag WINDOWS_CERTIFICATE_TAG = { 0xc40f9b27e1d6a583ULL, 0x3a7e05d2b8c9f14eULL };
+#endif
+#if defined(__APPLE__)
+static const napi_type_tag MAC_IDENTITY_TAG = { 0x9d36e0a4f72b15c8ULL, 0x67b1c8f30e5d29a4ULL };
+#endif
+
+/* The data of value if it is an external tagged `tag`; NULL (and a TypeError naming `expected`) otherwise. */
+static void* tagged_external(napi_env env, napi_value value, const napi_type_tag* tag, const char* expected) {
+  napi_valuetype type;
+  bool tagged = false;
+  void* data = NULL;
+  if (napi_typeof(env, value, &type) != napi_ok || type != napi_external || napi_check_object_type_tag(env, value, tag, &tagged) != napi_ok
+      || !tagged || napi_get_value_external(env, value, &data) != napi_ok || data == NULL) {
+    napi_throw_type_error(env, NULL, expected);
+    return NULL;
+  }
+  return data;
+}
+
 static napi_value status_error(napi_env env, const char* message, double status) {
-  napi_value text, error;
-  napi_create_string_utf8(env, message, NAPI_AUTO_LENGTH, &text);
-  napi_create_error(env, NULL, text, &error);
-  napi_set_named_property(env, error, "status", js_number(env, status));
+  napi_value text = NULL, error = NULL, number = js_number(env, status);
+  if (napi_create_string_utf8(env, message, NAPI_AUTO_LENGTH, &text) != napi_ok || napi_create_error(env, NULL, text, &error) != napi_ok) return NULL;
+  if (number != NULL) napi_set_named_property(env, error, "status", number);
   return error;
 }
 
@@ -196,16 +226,16 @@ static napi_value wrap_key(napi_env env, os_key* key) {
     napi_throw_error(env, NULL, "hkdfguard_certificate: napi_create_external failed");
     return NULL;
   }
+  if (napi_type_tag_object(env, external, &KEY_TAG) != napi_ok) {
+    /* Unusable untagged: its finalizer releases the key when it is collected. */
+    napi_throw_error(env, NULL, "hkdfguard_certificate: napi_type_tag_object failed");
+    return NULL;
+  }
   return external;
 }
 
 static os_key* key_arg(napi_env env, napi_value value) {
-  void* data = NULL;
-  if (napi_get_value_external(env, value, &data) != napi_ok || data == NULL) {
-    napi_throw_type_error(env, NULL, "hkdfguard_certificate: expected a key handle");
-    return NULL;
-  }
-  return data;
+  return tagged_external(env, value, &KEY_TAG, "hkdfguard_certificate: expected a key handle");
 }
 
 /* releaseKey(key): no new operation may start; the handle is released now, or when the last
@@ -267,10 +297,36 @@ static LPCWSTR cng_hash(int32_t hash) {
   }
 }
 
+/* Whether the key's algorithm group is the one the operation's padding is for: RSA for PKCS #1 v1.5,
+ * PSS and OAEP; anything but RSA (ECDSA, or an ECDH key CNG may let sign) for padding 0. Without it, a key whose type TypeScript mis-derived from the
+ * certificate would be handed no padding info - an RSA key then signing the digest with no padding
+ * at all. On a mismatch, or when the property can't be read, the call fails with call->message set. */
+static int windows_group_matches(key_call* call) {
+  WCHAR group[32];
+  DWORD size = 0;
+  SECURITY_STATUS status = NCryptGetProperty(call->key->handle, NCRYPT_ALGORITHM_GROUP_PROPERTY, (PBYTE)group, sizeof group - sizeof(WCHAR), &size,
+                                             NCRYPT_SILENT_FLAG);
+  if (status != ERROR_SUCCESS) {
+    call->status = (double)(uint32_t)status;
+    snprintf(call->message, sizeof call->message, "NCryptGetProperty(AlgorithmGroup) failed with status 0x%08X.", (unsigned)status);
+    return 0;
+  }
+  group[size / sizeof(WCHAR) < 32 ? size / sizeof(WCHAR) : 31] = L'\0';
+  int rsa = call->decrypt || call->padding != 0;
+  if ((wcscmp(group, NCRYPT_RSA_ALGORITHM_GROUP) == 0) != rsa) {
+    call->status = (double)(uint32_t)NTE_BAD_KEY;
+    snprintf(call->message, sizeof call->message, "the key %s an RSA key, but the certificate's key type said it %s; it is refused.",
+             rsa ? "isn't" : "is", rsa ? "is" : "isn't");
+    return 0;
+  }
+  return 1;
+}
+
 static void execute_windows(key_call* call) {
   NCRYPT_KEY_HANDLE handle = call->key->handle;
   DWORD size = 0;
   SECURITY_STATUS status;
+  if (!windows_group_matches(call)) return;
   if (!call->decrypt) {
     BCRYPT_PKCS1_PADDING_INFO pkcs1;
     BCRYPT_PSS_PADDING_INFO pss;
@@ -453,19 +509,25 @@ static void execute_call(napi_env env, void* data) {
 #endif
 }
 
+/* Rejects `deferred` with an Error carrying `status`, or - if even that can't be made - with
+ * undefined, so the promise is always settled. */
+static void reject_call(napi_env env, napi_deferred deferred, const char* message, double status) {
+  napi_value reason = status_error(env, message, status);
+  if (reason == NULL && napi_get_undefined(env, &reason) != napi_ok) return;
+  napi_reject_deferred(env, deferred, reason);
+}
+
 static void complete_call(napi_env env, napi_status status, void* data) {
   key_call* call = data;
   os_key* key = call->key;
   if (status != napi_ok) {
-    napi_reject_deferred(env, call->deferred, status_error(env, "The operation was cancelled.", -1));
+    reject_call(env, call->deferred, "The operation was cancelled.", -1);
   } else if (call->status != 0) {
-    napi_reject_deferred(env, call->deferred, status_error(env, call->message, call->status));
+    reject_call(env, call->deferred, call->message, call->status);
   } else {
     napi_value result = js_buffer_copy(env, call->output, call->output_length);
-    if (result == NULL) {
-      napi_reject_deferred(env, call->deferred, status_error(env, "napi_create_buffer_copy failed", -1));
-    } else {
-      napi_resolve_deferred(env, call->deferred, result);
+    if (result == NULL || napi_resolve_deferred(env, call->deferred, result) != napi_ok) {
+      reject_call(env, call->deferred, "The result couldn't be returned (napi_create_buffer_copy or napi_resolve_deferred failed).", -1);
     }
   }
   key->inflight--;
@@ -483,19 +545,25 @@ static napi_value queue_call(napi_env env, napi_value key_value, key_call* call,
     napi_throw_error(env, "ERR_HKDFGUARD_CLOSED", "The certificate has been closed.");
     return NULL;
   }
-  if (napi_create_promise(env, &call->deferred, &promise) != napi_ok
-      || napi_create_string_utf8(env, name, NAPI_AUTO_LENGTH, &resource_name) != napi_ok
-      || napi_create_reference(env, key_value, 1, &call->key_ref) != napi_ok) {
+  if (napi_create_promise(env, &call->deferred, &promise) != napi_ok) {
     free_call(call);
     napi_throw_error(env, NULL, "hkdfguard_certificate: could not start the operation");
     return NULL;
   }
+  /* From here a failure settles the promise, so its deferred isn't leaked, and returns it rejected. */
+  if (napi_create_string_utf8(env, name, NAPI_AUTO_LENGTH, &resource_name) != napi_ok
+      || napi_create_reference(env, key_value, 1, &call->key_ref) != napi_ok) {
+    reject_call(env, call->deferred, "hkdfguard_certificate: could not start the operation", -1);
+    free_call(call);
+    return promise;
+  }
   if (napi_create_async_work(env, NULL, resource_name, execute_call, complete_call, call, &call->work) != napi_ok
       || napi_queue_async_work(env, call->work) != napi_ok) {
+    if (call->work != NULL) napi_delete_async_work(env, call->work);
     napi_delete_reference(env, call->key_ref);
+    reject_call(env, call->deferred, "hkdfguard_certificate: could not queue the operation", -1);
     free_call(call);
-    napi_throw_error(env, NULL, "hkdfguard_certificate: could not queue the operation");
-    return NULL;
+    return promise;
   }
   call->key->inflight++;
   return promise;
@@ -529,12 +597,7 @@ static void finalize_certificate(napi_env env, void* data, void* hint) {
 }
 
 static windows_certificate* certificate_arg(napi_env env, napi_value value) {
-  void* data = NULL;
-  if (napi_get_value_external(env, value, &data) != napi_ok || data == NULL) {
-    napi_throw_type_error(env, NULL, "hkdfguard_certificate: expected a certificate handle");
-    return NULL;
-  }
-  return data;
+  return tagged_external(env, value, &WINDOWS_CERTIFICATE_TAG, "hkdfguard_certificate: expected a certificate handle");
 }
 
 static int has_property(PCCERT_CONTEXT context, DWORD property) {
@@ -629,7 +692,7 @@ static napi_value windows_read_store(napi_env env, napi_callback_info info) {
       CertFreeCertificateContext(context);
       break;
     }
-    if (der == NULL || napi_create_object(env, &entry) != napi_ok) {
+    if (der == NULL || napi_type_tag_object(env, handle, &WINDOWS_CERTIFICATE_TAG) != napi_ok || napi_create_object(env, &entry) != napi_ok) {
       error = ERROR_NOT_ENOUGH_MEMORY; /* the external's finalizer frees the duplicate */
       CertFreeCertificateContext(context);
       break;
@@ -792,12 +855,7 @@ static void finalize_identity(napi_env env, void* data, void* hint) {
 }
 
 static mac_identity* identity_arg(napi_env env, napi_value value) {
-  void* data = NULL;
-  if (napi_get_value_external(env, value, &data) != napi_ok || data == NULL) {
-    napi_throw_type_error(env, NULL, "hkdfguard_certificate: expected an identity handle");
-    return NULL;
-  }
-  return data;
+  return tagged_external(env, value, &MAC_IDENTITY_TAG, "hkdfguard_certificate: expected an identity handle");
 }
 
 static void status_message(OSStatus status, char* out, size_t capacity) {
@@ -946,7 +1004,9 @@ static napi_value mac_read_keychain(napi_env env, napi_callback_info info) {
         free(held);
         continue;
       }
-      if (napi_create_object(env, &entry) != napi_ok) continue; /* the finalizer releases the identity */
+      if (napi_type_tag_object(env, handle, &MAC_IDENTITY_TAG) != napi_ok || napi_create_object(env, &entry) != napi_ok) {
+        continue; /* the finalizer releases the identity */
+      }
       napi_set_named_property(env, entry, "der", der);
       napi_set_named_property(env, entry, "handle", handle);
       napi_set_element(env, identities, index++, entry);

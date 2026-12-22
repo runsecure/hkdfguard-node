@@ -6,7 +6,7 @@ import { afterEach, describe, it } from 'node:test';
 import { HkdfGuardError, InvalidArgumentError, type DataProtector } from '@runsecure/hkdfguard-abstractions';
 import { KeyRing } from '@runsecure/hkdfguard-dek';
 import { RecordingKey } from '@runsecure/hkdfguard-test-support';
-import { describeAnswer, MAX_QUOTED_ERRORS_LENGTH, quotedErrors, readBody, readVaultErrors, vaultRefusal } from './body.js';
+import { describeAnswer, MAX_QUOTED_ERRORS_LENGTH, quotedErrors, readBody, readKvRefusal, readVaultErrors, vaultRefusal } from './body.js';
 import {
   apiBase, checkConnectionOptions, checkConnectionSettings, connectTo, DEFAULT_RETRY_DELAY_MS, DEFAULT_TIMEOUT_MS, isLoopback, isValidPath, isValidSegment,
   MAX_RETRY_COUNT, MAX_RETRY_DELAY_MS, MAX_TIMEOUT_MS, MIN_RETRY_COUNT, NAMESPACE_HEADER, REQUEST_HEADER, retryDelay, TOKEN_HEADER,
@@ -353,6 +353,25 @@ describe('reading answers', () => {
   for (const [body, errors] of bodies) {
     it(`reads the errors ${JSON.stringify(body)} lists`, () => {
       assert.deepEqual(readVaultErrors(Buffer.from(body)), errors);
+    });
+  }
+
+  // Vault 1.19's own 404 bodies, as a dev server answered them, and others that only look like them.
+  const kvRefusals: [body: string, notFound: boolean, errors: string[] | undefined][] = [
+    ['{"errors":[]}\n', true, []],
+    ['{"request_id":"r","data":{"data":null,"metadata":{"deletion_time":"2026-12-22T22:14:57Z","destroyed":false,"version":1}},"warnings":null,"auth":null}', true, []],
+    ['{"request_id":"r","data":null,"warnings":["Invalid path for a versioned K/V secrets engine. See the API docs for the appropriate API endpoints to use."],"auth":null,"mount_type":""}', false, ['Invalid path for a versioned K/V secrets engine. See the API docs for the appropriate API endpoints to use.']],
+    ['{"errors":[],"warnings":["Invalid path for a versioned K/V secrets engine. See the API docs for the appropriate API endpoints to use."]}', false, ['Invalid path for a versioned K/V secrets engine. See the API docs for the appropriate API endpoints to use.']],
+    ['{"errors":["no handler for route \\"nomount/x\\". route entry not found."]}', false, ['no handler for route "nomount/x". route entry not found.']],
+    ['{"message":"no route"}', false, []],
+    ['{}', false, []],
+    ['{"data":{"data":null}}', false, []],
+    ['{"data":{"data":{"k":"v"},"metadata":{}}}', false, []],
+    ['<html>Not Found</html>', false, undefined],
+  ];
+  for (const [body, notFound, errors] of kvRefusals) {
+    it(`reads a KV refusal ${JSON.stringify(body).slice(0, 60)}... as ${notFound ? 'nothing at the path' : 'a failure'}`, () => {
+      assert.deepEqual(readKvRefusal(Buffer.from(body)), { errors, notFound });
     });
   }
 

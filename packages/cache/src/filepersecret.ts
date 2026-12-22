@@ -9,8 +9,9 @@ import { KeyFileError, KeyFileTrust, readTrustedFile } from '@runsecure/hkdfguar
 const MAX_NAME_LENGTH = 255;
 
 // Windows' reserved device names, alone or before an extension: CreateFile opens the device, not a
-// file in the folder - NUL discards a write, CON is the console, COM1 may block.
-const DEVICE_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+// file in the folder - NUL discards a write, CON is the console, COM1 may block. COM0 and LPT0, and
+// COM and LPT with a superscript ¹ ² ³, are on Microsoft's list of reserved names too.
+const DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])(?:\..*)?$/i;
 const MAX_FILE_LENGTH = 64 * 1024;
 
 const decoder = new TextDecoder();

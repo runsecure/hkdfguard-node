@@ -120,6 +120,15 @@ describe('NativeCryptoProviderFactory.openKeyFile', () => {
     await factory.openKeyFile(`${SERVICE}.other`, path, AeadAlgorithm.ChaCha20Poly1305);
   });
 
+  it('knows a key file by its normalised path, so another spelling of it is the same file', async () => {
+    const path = keyFile();
+    await factoryForTests(new FakeNative()).openKeyFile(SERVICE, path, AeadAlgorithm.Aes256Gcm);
+    const [dir, sep, name] = [ROOT.slice(0, -1), ROOT.slice(-1), path.slice(ROOT.length)];
+    for (const alias of [`${dir}${sep}${sep}${name}`, `${dir}${sep}.${sep}${name}`, `${dir}${sep}x${sep}..${sep}${name}`]) {
+      await assert.rejects(factoryForTests(new FakeNative()).openKeyFile(SERVICE, alias, AeadAlgorithm.ChaCha20Poly1305), { code: 'ERR_HKDFGUARD_ALGORITHM_CONFLICT' }, alias);
+    }
+  });
+
   it('refuses the second of two concurrent opens under different algorithms', async () => {
     const factory = factoryForTests(new FakeNative());
     const path = keyFile();
@@ -150,7 +159,10 @@ describe('isFullyQualified', () => {
     assert.equal(isFullyQualified('C:\\keys\\a.key', 'win32'), true);
     assert.equal(isFullyQualified('c:/keys/a.key', 'win32'), true);
     assert.equal(isFullyQualified('\\\\server\\share\\a.key', 'win32'), true);
-    assert.equal(isFullyQualified('\\\\?\\C:\\keys\\a.key', 'win32'), true);
+    // A device path is another spelling of a drive path's file: refused, as it would get past the one-algorithm check.
+    for (const device of ['\\\\?\\C:\\keys\\a.key', '\\\\.\\C:\\keys\\a.key', '//?/C:/keys/a.key', '\\\\?\\UNC\\server\\share\\a.key']) {
+      assert.equal(isFullyQualified(device, 'win32'), false, device);
+    }
     assert.equal(isFullyQualified('\\keys\\a.key', 'win32'), false);
     assert.equal(isFullyQualified('C:keys\\a.key', 'win32'), false);
     assert.equal(isFullyQualified('keys\\a.key', 'win32'), false);

@@ -78,6 +78,12 @@ describe('ProtectedCache', () => {
     assert.throws(() => cache.add('item', duplicate));
     assert.throws(() => cache.add('bad\uD800name', badName));
     assert.ok(isZero(ok) && isZero(duplicate) && isZero(badName));
+    // A name that isn't a string fails before the store sees the plaintext: zeroed all the same.
+    for (const name of [42, undefined, null, {}]) {
+      const plaintext = utf8('secret');
+      assert.throws(() => cache.addOrUpdate(name as never, plaintext));
+      assert.ok(isZero(plaintext), String(name));
+    }
   });
 
   it('refuses a duplicate name in any ASCII case, keeping the first value', async () => {

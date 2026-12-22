@@ -76,11 +76,24 @@ function readAt(buffer: Buffer, offset: number, depth: number): { element: Eleme
   return { element: { tag, constructed, contents: buffer.subarray(position, end), encoding: buffer.subarray(offset, end), depth }, end };
 }
 
-/** The elements a constructed element holds. */
-export function children(element: Element): Element[] {
+/**
+ * The most elements one constructed element may hold. Each element read is an object of a few
+ * hundred bytes, from as little as two bytes of input: without a cap, a 1 MiB file of empty elements
+ * becomes over a hundred megabytes of objects before any MAC is checked. Far above any real
+ * certificate, key or PKCS#12 file (a store of a thousand certificates holds a thousand bags).
+ */
+export const MAX_CHILDREN = 4096;
+
+/**
+ * The elements a constructed element holds - refused once there are more than `maximum`
+ * ({@link MAX_CHILDREN} at most), before the rest are read.
+ */
+export function children(element: Element, maximum = MAX_CHILDREN): Element[] {
   if (!element.constructed) throw new DerError(`A primitive element (tag 0x${hex(element.tag)}) holds no elements.`);
+  const limit = Math.min(maximum, MAX_CHILDREN);
   const result: Element[] = [];
   for (let offset = 0; offset < element.contents.length;) {
+    if (result.length >= limit) throw new DerError(`An element (tag 0x${hex(element.tag)}) holds more than ${limit} elements.`);
     const { element: child, end } = readAt(element.contents, offset, element.depth + 1);
     result.push(child);
     offset = end;
@@ -97,14 +110,29 @@ export function expect(element: Element | undefined, tag: number, what: string):
 
 /** A SEQUENCE's elements, between `minimum` and `maximum` of them. */
 export function sequence(element: Element | undefined, what: string, minimum = 0, maximum = Infinity): Element[] {
-  const items = children(expect(element, SEQUENCE, what));
-  if (items.length < minimum || items.length > maximum) throw new DerError(`${what} has ${items.length} elements.`);
+  let items: Element[];
+  try {
+    // Read no further than one past the most it may have.
+    items = children(expect(element, SEQUENCE, what), maximum);
+  } catch (error) {
+    if (error instanceof DerError && Number.isFinite(maximum) && /holds more than/.test(error.message)) {
+      throw new DerError(`${what} has more than ${maximum} elements.`);
+    }
+    throw error;
+  }
+  if (items.length < minimum) throw new DerError(`${what} has ${items.length} elements.`);
   return items;
 }
 
 /** An explicitly tagged element's one child. */
 export function only(element: Element | undefined, tag: number, what: string): Element {
-  const items = children(expect(element, tag, what));
+  let items: Element[];
+  try {
+    items = children(expect(element, tag, what), 1);
+  } catch (error) {
+    if (error instanceof DerError && /holds more than/.test(error.message)) throw new DerError(`${what} isn't one element.`);
+    throw error;
+  }
   if (items.length !== 1) throw new DerError(`${what} isn't one element.`);
   return items[0]!;
 }

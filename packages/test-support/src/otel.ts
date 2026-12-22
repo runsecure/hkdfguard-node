@@ -21,10 +21,11 @@ export function useSpanRecorder(): { spans(): ReadableSpan[]; dispose(): Promise
 /**
  * Registers a global tracer that throws, as a misbehaving application tracer would: 'start' when a
  * span is started; 'span' from every method of a span it did start, which claims to be recording;
- * 'after' once an active span's callback has returned or thrown. Nothing traced should fail, or
- * change what it does, because of it.
+ * 'after' once an active span's callback has returned or thrown. Or a wrapper that misbehaves
+ * without throwing: 'drop' runs the callback but returns undefined (swallowing what it threw);
+ * 'skip' never runs it. Nothing traced should fail, or change what it does, because of it.
  */
-export function useFailingTracer(failAt: 'start' | 'span' | 'after' = 'span'): { dispose(): void } {
+export function useFailingTracer(failAt: 'start' | 'span' | 'after' | 'drop' | 'skip' = 'span'): { dispose(): void } {
   const boom = (): never => { throw new Error('the tracing backend is down'); };
   const span = {
     spanContext: () => INVALID_SPAN_CONTEXT, isRecording: () => failAt === 'span' || boom(),
@@ -37,6 +38,16 @@ export function useFailingTracer(failAt: 'start' | 'span' | 'after' = 'span'): {
     startSpan: started,
     startActiveSpan: (_name: string, ...rest: unknown[]) => {
       const callback = rest.at(-1) as (span: Span) => unknown;
+      if (failAt === 'skip') return undefined;
+      if (failAt === 'drop') {
+        try {
+          const result = callback(started());
+          if (result instanceof Promise) result.catch(() => undefined);
+        } catch {
+          // dropped
+        }
+        return undefined;
+      }
       const result = callback(started());
       return failAt === 'after' ? boom() : result;
     },

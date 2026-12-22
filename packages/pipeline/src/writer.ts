@@ -1,7 +1,7 @@
 import { isUtf8 } from 'node:buffer';
 import { randomBytes } from 'node:crypto';
-import { constants } from 'node:fs';
-import { copyFile, link, lstat, mkdir, open, readdir, rename, unlink, type FileHandle } from 'node:fs/promises';
+import { constants, type Stats } from 'node:fs';
+import { copyFile, link, lstat, mkdir, open, readdir, rename, stat, unlink, type FileHandle } from 'node:fs/promises';
 import { EOL } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { Writable } from 'node:stream';
@@ -536,10 +536,11 @@ function asciiLower(s: string): string {
 // Creates `folder` if it doesn't exist, and refuses one that is a symbolic link or isn't a folder:
 // the files go only where the path itself says, never where a link someone planted points.
 //
-// On Linux and macOS it also refuses a folder another account owns (root aside) or that everyone
-// can write (unless sticky) - one made in advance under a shared temporary folder, say - since whoever holds it
-// could remove or replace each file as it lands. Only the folder itself is checked, and by its path:
-// the folders above it are the caller's to keep from accounts it doesn't trust.
+// On Linux and macOS it also refuses a folder another account owns (root aside), or that another
+// account's group or every account can write (unless sticky) - one made in advance under a shared
+// temporary folder, say - since whoever holds it could remove or replace each file as it lands. The
+// folders above it are held to the same rule (followed through links, as the path is): whoever could
+// write one of them could rename the folder away and put another in its place.
 async function prepareFolder(folder: string): Promise<void> {
   await mkdir(folder, { recursive: true, mode: SECRET_FOLDER_MODE });
   const status = await lstat(folder);
@@ -547,14 +548,26 @@ async function prepareFolder(folder: string): Promise<void> {
   if (!status.isDirectory()) throw new InvalidArgumentError(`'${folder}' isn't a folder.`);
   const account = process.platform === 'win32' ? undefined : process.geteuid?.();
   if (account === undefined) return;
+  checkFolderStatus(folder, status, account);
+  for (let child = resolve(folder), parent = dirname(child); parent !== child; child = parent, parent = dirname(parent)) {
+    checkFolderStatus(parent, await stat(parent), account);
+  }
+}
+
+function checkFolderStatus(folder: string, status: Stats, account: number): void {
   if (status.uid !== account && status.uid !== 0) {
     throw new InvalidArgumentError(`'${folder}' belongs to another account (user id ${status.uid}), which could replace what is written there: `
-      + 'secrets are written only to a folder this account or root owns.');
+      + 'secrets are written only to a folder this account or root owns, under folders that are too.');
   }
   // A sticky folder (/tmp) lets an account remove or rename only its own files, so isn't refused.
-  if ((status.mode & 0o002) !== 0 && (status.mode & 0o1000) === 0) {
+  if ((status.mode & 0o1000) !== 0) return;
+  if ((status.mode & 0o002) !== 0) {
     throw new InvalidArgumentError(`'${folder}' can be written by every account, any of which could replace what is written there: `
       + 'secrets are written only to a folder that is not (chmod o-w).');
+  }
+  if ((status.mode & 0o020) !== 0) {
+    throw new InvalidArgumentError(`'${folder}' can be written by its group (group id ${status.gid}), any member of which could replace what is `
+      + 'written there: secrets are written only to a folder that is not (chmod g-w).');
   }
 }
 

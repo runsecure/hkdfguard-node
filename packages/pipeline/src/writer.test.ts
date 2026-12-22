@@ -366,6 +366,22 @@ describe('SecretPipelineWriter writing files', () => {
     assert.deepEqual(await readdir(open), ['item']);
   });
 
+  it('refuses a folder its group can write, or under a folder another account could write', { skip: process.platform === 'win32' && 'Windows has no modes.' }, async (t) => {
+    const { parent, writer } = await setUp(t);
+    const shared = join(parent, 'shared');
+    await mkdir(shared);
+    await chmod(shared, 0o770);
+    await assert.rejects(writer.writeProtectedSecretFiles(shared), (e: unknown) => e instanceof InvalidArgumentError && /can be written by its group/.test(e.message));
+    assert.deepEqual(await readdir(shared), []);
+    // The folder itself is fine, but one above it isn't: renaming it away and planting another is open to that group.
+    const below = join(shared, 'secrets');
+    await assert.rejects(writer.writeProtectedSecretFiles(below), (e: unknown) => e instanceof InvalidArgumentError
+      && e.message.startsWith(`'${shared}' can be written by its group`));
+    await chmod(shared, 0o700);
+    await writer.writeProtectedSecretFiles(below);
+    assert.deepEqual(await readdir(below), ['item']);
+  });
+
   it('writes the JSON file into place by rename, replacing a link, leaving no temporary file', async (t) => {
     const { parent, writer, decrypt } = await setUp(t);
     const folder = join(parent, 'config');

@@ -172,6 +172,16 @@ describe('generate-vault-client', () => {
     });
   }
 
+  it("writes a property named as one every object inherits only when the value holds it", () => {
+    const files = generator.generate(spec({ '/x': { post: operation('odd', 'secrets', { requestBody: jsonBody('OddRequest') }) } },
+      { OddRequest: { type: 'object', required: ['toString'], properties: { constructor: { type: 'string' }, toString: { type: 'string' } } } }), undefined);
+    const schema = files['schema.ts']!;
+    assert.ok(schema.includes("if ((Object.hasOwn(value, 'constructor') ? value.constructor : undefined) !== undefined)"), schema);
+    assert.ok(schema.includes("if ((Object.hasOwn(value, 'toString') ? value.toString : undefined) === undefined"), schema);
+    assert.ok(!/if \(value\.constructor !== undefined\)/.test(schema));
+    for (const [name, code] of Object.entries(files)) assert.deepEqual(syntaxErrors(name, code), [], name);
+  });
+
   it("refuses an included operation's missing schema", () => {
     assert.throws(() => generator.generate(spec({ '/a': { post: operation('a-write', 'secrets', { requestBody: jsonBody('Missing') }) } }), undefined),
       /Missing is used by a generated operation/);

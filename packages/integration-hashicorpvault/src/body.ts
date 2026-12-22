@@ -107,6 +107,35 @@ export function readVaultErrors(body: Uint8Array): string[] | undefined {
   return listed;
 }
 
+/** A KV read's refusal, as {@link readKvRefusal} reads its body. */
+export interface KvReadRefusal {
+  /** The errors Vault listed - or, with none, the warnings it gave - for the message; undefined for a body that isn't Vault's JSON. */
+  readonly errors: string[] | undefined;
+  /** Whether a 404 with this body means nothing is at the path, as opposed to a failure. */
+  readonly notFound: boolean;
+}
+
+/**
+ * The body of a refused KV read: whether it is Vault's answer for "nothing at the path", and what to
+ * say otherwise. Nothing is at the path only when the body is one of Vault's two answers for it:
+ * `{"errors":[]}`, or - a KV version 2 secret whose latest version is deleted - its `data` holding
+ * `metadata` and a null `data`; in neither case with a warning. Every other 404 is a failure: one
+ * naming an error (no such mount), one with a warning (a KV version 2 mount read at a version 1 path
+ * answers 404 with only "Invalid path for a versioned K/V secrets engine"), or one that isn't
+ * Vault's JSON (a proxy's or gateway's page, even JSON such as `{"message":"no route"}`).
+ */
+export function readKvRefusal(body: Uint8Array): KvReadRefusal {
+  const errors = readVaultErrors(body);
+  if (errors === undefined) return { errors, notFound: false };
+  const root = JSON.parse(Buffer.from(body.buffer, body.byteOffset, body.length).toString('utf8')) as Record<string, unknown>;
+  const warnings = Array.isArray(root.warnings) ? root.warnings.map((w: unknown) => (typeof w === 'string' ? w : JSON.stringify(w))) : [];
+  const quiet = (root.warnings === undefined || root.warnings === null || warnings.length === 0) && errors.length === 0;
+  const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+  const deleted = isObject(root.data) && isObject(root.data.metadata) && root.data.data === null;
+  const notFound = quiet && ((Array.isArray(root.errors) && root.errors.length === 0) || (root.errors === undefined && deleted));
+  return { errors: errors.length === 0 && warnings.length > 0 ? warnings : errors, notFound };
+}
+
 /** How much of the errors a refusal lists its message quotes, in UTF-16 code units. */
 export const MAX_QUOTED_ERRORS_LENGTH = 512;
 

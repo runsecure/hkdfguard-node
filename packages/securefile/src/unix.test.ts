@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
 import { KeyFileError } from './errors.js';
 import { KeyFileTrust } from './trust.js';
-import type { MacAclEntry, UnixAddon } from './native.js';
+import { unixAddon, type MacAclEntry, type UnixAddon } from './native.js';
 import {
   aclWriters, MAC_WRITE_RIGHTS, macAclWriters, MAX_SYMBOLIC_LINKS, NETWORK_FILESYSTEMS, parentOf, posixAclWriters, resolveTrusted, verifyLocalFilesystem,
   verifyLocalMount,
@@ -298,7 +298,7 @@ describe('verifyLocalFilesystem', () => {
 
 describe('verifyLocalMount (macOS)', () => {
   const APFS = { local: true, type: 'apfs' };
-  const mountedAt = (mounts: Record<string, { local: boolean; type: string } | number>) => (path: string) => mounts[path] ?? APFS;
+  const mountedAt = (mounts: Record<string, { local: boolean; type: string; ownershipIgnored?: boolean } | number>) => (path: string) => mounts[path] ?? APFS;
 
   it('accepts a path on local filesystems all the way up', () => {
     const seen: string[] = [];
@@ -317,5 +317,21 @@ describe('verifyLocalMount (macOS)', () => {
 
   it("refuses a path whose filesystem can't be read", () => {
     refused(() => verifyLocalMount(KEY_FILE, KEY_FILE, mountedAt({ '/etc': 13 })), 'EACCES', "the filesystem '/etc' is on couldn't be read (errno 13)");
+  });
+
+  it('refuses a file, or a folder above it, on a volume mounted with ownership ignored', () => {
+    for (const at of [KEY_FILE, '/etc/hkdfguard']) {
+      refused(() => verifyLocalMount(KEY_FILE, KEY_FILE, mountedAt({ [at]: { local: true, type: 'apfs', ownershipIgnored: true } })), 'EACCES',
+        `'${at}' is on a volume mounted with ownership ignored`);
+    }
+    verifyLocalMount(KEY_FILE, KEY_FILE, () => ({ local: true, type: 'apfs', ownershipIgnored: false }));
+  });
+
+  it("reads this Mac's own volumes as keeping owners", { skip: process.platform !== 'darwin' && 'macOS only' }, () => {
+    const filesystem = unixAddon().filesystem!;
+    for (const path of ['/', '/System/Volumes/Data', '/private/etc']) {
+      const mounted = filesystem(path);
+      assert.ok(typeof mounted === 'object' && mounted.local && mounted.ownershipIgnored === false, `${path}: ${JSON.stringify(mounted)}`);
+    }
   });
 });

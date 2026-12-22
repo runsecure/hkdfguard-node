@@ -39,6 +39,11 @@ export class DefaultFormatProvider implements EncryptedFormatProvider {
       telemetry.logSensitiveOperation(span, SpanNames.dataProtection.formatProviderFormat, {
         [AttributeNames.keyVersion]: keyVersion, [AttributeNames.valueLength]: value.length,
       });
+      // Only a version parse reads back: a 32-bit integer, as every port shares. 2^31, 1.5 or NaN would
+      // format into a value no reader accepts - after the data it protects was handed over.
+      if (!Number.isInteger(keyVersion) || keyVersion < INT32_MIN || keyVersion > INT32_MAX) {
+        throw new InvalidFormatError(`The key version must be a 32-bit integer, not ${String(keyVersion)}.`);
+      }
       const prefix = `enc::v${keyVersion}::`;
       if (prefix.length + value.length > this.maxEncryptedLength) {
         throw new InvalidFormatError(`The formatted value would be ${prefix.length + value.length} characters, over the ${this.maxEncryptedLength}-character limit.`);

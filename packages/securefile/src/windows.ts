@@ -58,8 +58,10 @@ export const ALWAYS_TRUSTED: readonly string[] = [SYSTEM, ADMINISTRATORS, TRUSTE
 /**
  * Principals that stand for whole classes of accounts, so trusting one trusts strangers: Everyone,
  * Authenticated Users, Users, Guests and Anonymous; every account signed in a given way (Interactive,
- * Network, Batch, Service, Remote Interactive, Console Logon, Local) or of a given kind (Local
- * account, This Organization); every app container (All Application Packages, All Restricted
+ * Network, Batch, Service, Remote Interactive, Console Logon, Local, Terminal Server User, or by
+ * NTLM, SChannel or Digest) or of a given kind (Local account, This Organization, Other
+ * Organization, Power Users, Remote Desktop Users); every service (All Services, and the Local
+ * Service and Network Service accounts many services share); every app container (All Application Packages, All Restricted
  * Application Packages); and the placeholders for whoever owns or creates an item (Creator Owner,
  * Owner Rights). A domain's Domain Users, Domain Guests and Domain Computers groups are refused too
  * (see {@link isNeverTrusted}).
@@ -83,6 +85,17 @@ export const NEVER_TRUSTED: ReadonlySet<string> = new Set([
   'S-1-15-2-2', // All Restricted Application Packages
   'S-1-3-0', // Creator Owner
   'S-1-3-4', // Owner Rights
+  'S-1-5-13', // Terminal Server User
+  'S-1-5-1000', // Other Organization
+  'S-1-5-64-10', // NTLM Authentication
+  'S-1-5-64-14', // SChannel Authentication
+  'S-1-5-64-21', // Digest Authentication
+  'S-1-5-80-0', // All Services
+  'S-1-5-32-547', // Power Users
+  'S-1-5-32-555', // Remote Desktop Users
+  // Local Service and Network Service: accounts, but every service that runs as one shares it.
+  'S-1-5-19', // Local Service
+  'S-1-5-20', // Network Service
 ]);
 
 // A domain's Domain Users (513), Domain Guests (514) and Domain Computers (515).

@@ -74,6 +74,8 @@ export interface MountedFilesystem {
   readonly local: boolean;
   /** Its name: "apfs", "nfs", "smbfs". */
   readonly type: string;
+  /** Whether it is mounted with owners ignored (MNT_IGNORE_OWNERSHIP): every file then reads as the caller's own. */
+  readonly ownershipIgnored?: boolean;
 }
 
 let addon: WindowsAddon | undefined;

@@ -2,6 +2,7 @@ import { isAbsolute as isPosixAbsolute } from 'node:path/posix';
 import { isAbsolute as isWindowsAbsolute } from 'node:path/win32';
 import { DistinguishedName } from './dn.js';
 import { InvalidCertificateOptionsError } from './errors.js';
+import { normalizeThumbprint } from './x509.js';
 import {
   CertificateFileFormat, DEFAULTS, StoreLocation, StoreName, type CertificateFileOptions, type CertificateOptions, type CertificateStoreOptions,
   type LinuxOpenSslProviderOptions,
@@ -55,10 +56,15 @@ export class CertificateOptionsValidator {
     }
     if (options.requirePrivateKey !== undefined && typeof options.requirePrivateKey !== 'boolean') failures.push('RequirePrivateKey must be true or false.');
     const requirePrivateKey = options.requirePrivateKey !== false;
+    const thumbprint = options.thumbprint !== undefined && options.thumbprint !== null;
+    if (thumbprint && normalizeThumbprint(options.thumbprint) === undefined) {
+      failures.push("Thumbprint must be a certificate's SHA-1 (40 hex digits) or SHA-256 (64 hex digits) thumbprint, "
+        + `not ${typeof options.thumbprint === 'string' && options.thumbprint.length <= 256 ? `'${options.thumbprint}'` : `a value of ${describeLength(options.thumbprint)}`}.`);
+    }
 
-    if (options.windows) validateStore('Windows', options.windows, failures);
+    if (options.windows) validateStore('Windows', options.windows, thumbprint, failures);
     if (options.macOS) {
-      validateStore('MacOS', options.macOS, failures);
+      validateStore('MacOS', options.macOS, thumbprint, failures);
       // Only where the source is otherwise usable: elsewhere the platform failure says enough.
       const name = options.macOS.storeName ?? DEFAULTS.storeName;
       if (this.platform === 'macos' && NAMES.includes(name) && name !== StoreName.my) {
@@ -120,19 +126,31 @@ export function validateCertificateOptions(options: CertificateOptions): string[
   return new CertificateOptionsValidator().validate(options);
 }
 
-function validateStore(source: string, store: CertificateStoreOptions, failures: string[]): void {
+function describeLength(value: unknown): string {
+  return typeof value === 'string' ? `${value.length} characters` : `type ${value === null ? 'null' : typeof value}`;
+}
+
+function validateStore(source: string, store: CertificateStoreOptions, thumbprint: boolean, failures: string[]): void {
   const location = store.storeLocation ?? DEFAULTS.storeLocation;
   const name = store.storeName ?? DEFAULTS.storeName;
   if (!LOCATIONS.includes(location)) failures.push(`${source}.StoreLocation must be CurrentUser or LocalMachine, not ${location}.`);
   if (!NAMES.includes(name)) failures.push(`${source}.StoreName must be a store's name - My, Root, CertificateAuthority, TrustedPeople... - not ${name}.`);
-  if (typeof store.subject !== 'string' || store.subject.trim() === '') {
-    failures.push(`${source}.Subject is required: the certificate's subject distinguished name, e.g. "CN=api.example.com".`);
+  if (store.issuer !== undefined && store.issuer !== null) validateName(`${source}.Issuer`, store.issuer, failures);
+  if (store.subject === undefined || store.subject === null || (typeof store.subject === 'string' && store.subject.trim() === '')) {
+    if (!thumbprint) {
+      failures.push(`${source}.Subject is required unless Thumbprint is set: the certificate's subject distinguished name, e.g. "CN=api.example.com".`);
+    }
     return;
   }
+  validateName(`${source}.Subject`, store.subject, failures);
+}
+
+function validateName(what: string, name: unknown, failures: string[]): void {
   try {
-    DistinguishedName.parse(store.subject);
+    if (typeof name !== 'string' || name.trim() === '') throw new TypeError();
+    DistinguishedName.parse(name);
   } catch {
-    failures.push(`${source}.Subject must be a distinguished name, e.g. "CN=api.example.com, O=Contoso", not '${store.subject}'.`);
+    failures.push(`${what} must be a distinguished name, e.g. "CN=api.example.com, O=Contoso", not '${String(name)}'.`);
   }
 }
 

@@ -19,7 +19,11 @@ import { encodePem, pemBlocks } from './pem.js';
 
 export const PKCS11_URI_LABEL = 'PKCS#11 PROVIDER URI';
 const PKCS11_URI_DESCRIPTION = 'PKCS#11 Provider URI v1.0';
-const KEY_LABELS = new Set(['PRIVATE KEY', 'RSA PRIVATE KEY', 'EC PRIVATE KEY', 'ENCRYPTED PRIVATE KEY']);
+// The keys a provider holds, by the labels their PEM files carry: tpm2-openssl's TSS2 key and
+// pkcs11-provider's URI. A key file may hold nothing else - an allow-list, as OpenSSL's own decoders
+// read more key formats into the process than anyone would list.
+const PROVIDER_LABELS = new Set(['TSS2 PRIVATE KEY', PKCS11_URI_LABEL]);
+const KEY_LABELS = new Set(['PRIVATE KEY', 'RSA PRIVATE KEY', 'EC PRIVATE KEY', 'ENCRYPTED PRIVATE KEY'])
 
 /**
  * A `pkcs11:` URI as pkcs11-provider's decoder takes it from a key file: a `PKCS#11 PROVIDER URI` PEM,
@@ -33,9 +37,10 @@ export function pkcs11UriPem(uri: string): Buffer {
 }
 
 /**
- * Checks `pem` - a provider key file's contents - holds no key OpenSSL's own decoders would read into
- * the process: a Linux source names a key a provider holds, never a plain or encrypted PKCS#8 file.
- * @throws InvalidCertificateFileError it holds such a key, or no PEM block at all
+ * Checks `pem` - a provider key file's contents - holds only keys a provider holds (a `TSS2 PRIVATE
+ * KEY` or a `PKCS#11 PROVIDER URI`), and so none OpenSSL's own decoders would read into the process:
+ * a Linux source names a key a provider holds, never a plain or encrypted key file.
+ * @throws InvalidCertificateFileError it holds a block of any other label, or no PEM block at all
  */
 export function checkProviderKeyFile(pem: Buffer, path: string): void {
   const blocks = pemBlocks(pem, (problem) => new InvalidCertificateFileError(`'${path}': ${problem}`));
@@ -44,6 +49,10 @@ export function checkProviderKeyFile(pem: Buffer, path: string): void {
     if (KEY_LABELS.has(block.label)) {
       throw new InvalidCertificateFileError(`'${path}' holds a ${block.label}, a key OpenSSL would read into the process: a Linux source's KeyUri `
         + 'names a key an OpenSSL provider holds (a TSS2 PRIVATE KEY, or a pkcs11: URI). Use a File source for a key file.');
+    }
+    if (!PROVIDER_LABELS.has(block.label)) {
+      throw new InvalidCertificateFileError(`'${path}' holds a PEM block labelled ${JSON.stringify(block.label.slice(0, 64))}, not a key an OpenSSL `
+        + `provider holds: a Linux source's key file holds only a TSS2 PRIVATE KEY or a ${PKCS11_URI_LABEL}.`);
     }
   }
 }

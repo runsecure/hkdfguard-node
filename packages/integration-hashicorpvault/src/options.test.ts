@@ -3,6 +3,8 @@ import { afterEach, describe, it } from 'node:test';
 import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
 import { VaultClientOptions } from './client-options.js';
 import { VaultClient } from './client.js';
+import { VaultRetryOptions } from './retry.js';
+import { MAX_TOKEN_LENGTH, StaticVaultToken } from './token.js';
 import { decrypt, harness, makeProtector, type Harness } from './fake-vault.test-support.js';
 
 const protector = makeProtector();
@@ -44,6 +46,16 @@ describe('VaultClient addresses and options', () => {
     assert.throws(() => make({ namespace: 'a\nb' }), InvalidArgumentError);
   });
 
+  it('refuses a retry count that is no whole number or over the most, which with no timeout could retry forever', () => {
+    for (const retryMax of [Number.NaN, Number.POSITIVE_INFINITY, 1.5, VaultRetryOptions.MAX_RETRY_MAX + 1, 1e9, '3' as never]) {
+      assert.throws(() => make({ requestTimeoutMs: 0, retry: { retryMax } }),
+        (error: Error) => error instanceof InvalidArgumentError && /The retry count must be a whole number up to 100/.test(error.message), String(retryMax));
+    }
+    for (const retryMax of [-5, 0, 2, VaultRetryOptions.MAX_RETRY_MAX]) assert.doesNotThrow(() => make({ retry: { retryMax } }), String(retryMax));
+    // VAULT_MAX_RETRIES reaches the same check.
+    assert.throws(() => make(VaultClientOptions.fromEnvironment(undefined, { VAULT_MAX_RETRIES: '1000000' })), InvalidArgumentError);
+  });
+
   it('defaults to a local Vault, 60 seconds, and no redirects', () => {
     const client = make({});
     assert.deepEqual(client.options, {});
@@ -76,7 +88,7 @@ describe('VaultClientOptions.fromEnvironment', () => {
       VAULT_DISABLE_REDIRECTS: 'true', VAULT_TOKEN: 'hvs.env', VAULT_NAMESPACE: 'ns', VAULT_SKIP_VERIFY: '1', VAULT_CACERT: '/ca.pem',
       VAULT_CACERT_BYTES: 'PEM', VAULT_CAPATH: '/cas', VAULT_CLIENT_CERT: '/c.pem', VAULT_CLIENT_KEY: '/c.key', VAULT_TLS_SERVER_NAME: 'vault.test',
       VAULT_RETRY_WAIT_MIN: '100ms', VAULT_RETRY_WAIT_MAX: '2s', VAULT_MAX_RETRIES: '5',
-    });
+    }, { allowInsecureFromEnvironment: true });
     assert.equal(options.address, 'http://127.0.0.1:8100');
     assert.equal(options.requestTimeoutMs, 30_000);
     assert.equal(options.rateLimiter?.requestsPerSecond, 5.5);
@@ -104,6 +116,24 @@ describe('VaultClientOptions.fromEnvironment', () => {
     } finally {
       if (saved === undefined) delete process.env.VAULT_NAMESPACE;
       else process.env.VAULT_NAMESPACE = saved;
+    }
+  });
+
+  it('takes VAULT_SKIP_VERIFY turning verification off only with allowInsecureFromEnvironment', () => {
+    for (const settings of [undefined, {}, { allowInsecureFromEnvironment: false }, { allowInsecureFromEnvironment: 'true' as never }]) {
+      assert.throws(() => VaultClientOptions.fromEnvironment(protector, { VAULT_SKIP_VERIFY: 'true' }, settings),
+        (error: Error) => error instanceof RangeError && /allowInsecureFromEnvironment/.test(error.message), JSON.stringify(settings));
+    }
+    assert.equal(VaultClientOptions.fromEnvironment(protector, { VAULT_SKIP_VERIFY: 'true' }, { allowInsecureFromEnvironment: true }).tls?.insecureSkipVerify, true);
+    // Turning it off, or a CA of the environment's (which narrows trust), needs no opt-in.
+    assert.deepEqual(VaultClientOptions.fromEnvironment(protector, { VAULT_SKIP_VERIFY: 'false', VAULT_CACERT_BYTES: 'PEM' }).tls,
+      { insecureSkipVerify: false, serverCertificatePem: 'PEM' });
+  });
+
+  it('refuses a token longer than any sent, when it is protected rather than at its first use', () => {
+    assert.doesNotThrow(() => StaticVaultToken.protect(protector, 'a'.repeat(MAX_TOKEN_LENGTH)));
+    for (const token of ['a'.repeat(MAX_TOKEN_LENGTH + 1), Buffer.alloc(10 * 1024 * 1024, 0x61)]) {
+      assert.throws(() => StaticVaultToken.protect(protector, token), (error: Error) => error instanceof InvalidArgumentError && /1-2048 printable ASCII/.test(error.message));
     }
   });
 

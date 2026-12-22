@@ -86,7 +86,11 @@ export interface VaultRetryOptions {
   readonly retryWaitMinMs?: number;
   /** The most time to wait before a retry, in milliseconds - VAULT_RETRY_WAIT_MAX. Default 1500. */
   readonly retryWaitMaxMs?: number;
-  /** How many times to retry - VAULT_MAX_RETRIES. Zero or less for none. Default 2: three tries in all. */
+  /**
+   * How many times to retry - VAULT_MAX_RETRIES. Zero or less for none. Default 2: three tries in
+   * all. A whole number up to {@link VaultRetryOptions.MAX_RETRY_MAX}: a larger one, or one that
+   * isn't a whole number (NaN), is refused, as with no request timeout it could retry forever.
+   */
   readonly retryMax?: number;
   /** Whether to retry; omitted for {@link defaultRetryPolicy}, which retries a write only when Vault provably didn't act on it. */
   readonly checkRetry?: RetryPolicy;
@@ -99,6 +103,8 @@ export const VaultRetryOptions = {
   DEFAULT_RETRY_WAIT_MIN_MS: 1000,
   DEFAULT_RETRY_WAIT_MAX_MS: 1500,
   DEFAULT_RETRY_MAX: 2,
+  /** The most retries {@link VaultRetryOptions.retryMax} may ask for. */
+  MAX_RETRY_MAX: 100,
 } as const;
 
 /**

@@ -170,6 +170,11 @@ function checkCall(strings: Record<string, string>, algorithm: number | undefine
   for (const [name, value] of Object.entries(buffers)) {
     if (!(value instanceof Uint8Array)) throw new InvalidArgumentError(`${name} must be a Uint8Array.`);
     if (value.length > INT32_MAX) throw new InvalidArgumentError(`${name} is longer than ${INT32_MAX} bytes.`);
+    // Another thread (a Worker) can change shared memory while the library reads it - after a length
+    // or overlap check here - or read a secret the library writes into it.
+    if (typeof SharedArrayBuffer !== 'undefined' && value.buffer instanceof SharedArrayBuffer) {
+      throw new InvalidArgumentError(`${name} must not be a view of a SharedArrayBuffer: copy it into a Uint8Array of its own.`);
+    }
   }
   for (const [outputName, output] of Object.entries(outputs)) {
     for (const [name, value] of Object.entries(buffers)) {

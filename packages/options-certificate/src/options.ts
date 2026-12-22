@@ -70,6 +70,12 @@ export interface CertificateStoreOptions {
    * case - never as a substring, so "CN=api" doesn't match "CN=api.example.com".
    */
   subject?: string;
+  /**
+   * The certificate's issuer distinguished name, optional: when set, a certificate whose subject is
+   * the one named is chosen only if its issuer is this one too - compared as Subject is. Pins the CA,
+   * so that a certificate another CA in the store's trust issued with the same subject isn't chosen.
+   */
+  issuer?: string;
 }
 
 /**
@@ -149,6 +155,12 @@ export interface CertificateOptions {
    * TLS server or client certificate, or used to sign; false for one only to be trusted.
    */
   requirePrivateKey?: boolean;
+  /**
+   * The certificate's SHA-1 (40 hex digits) or SHA-256 (64) thumbprint, optional: when set, the
+   * certificate loaded must be this one - whatever the source. Separators (space, ':', '-') and case
+   * are ignored. With a store source it is chosen by it, and its Subject is then optional.
+   */
+  thumbprint?: string;
 }
 
 // .NET's enum values, as configuration may give them by number.
@@ -178,7 +190,7 @@ const fail = (message: string) => new InvalidArgumentError(message, 'ERR_HKDFGUA
  * name the key and the kind of value found, never the value.
  */
 export function certificateOptionsFromObject(settings: unknown, where = 'Certificate'): CertificateOptions {
-  const reader = new SectionReader(settings, where, ['windows', 'macOS', 'linux', 'file', 'requirePrivateKey']);
+  const reader = new SectionReader(settings, where, ['windows', 'macOS', 'linux', 'file', 'requirePrivateKey', 'thumbprint']);
   const options: CertificateOptions = {};
   const windows = reader.read('windows', store);
   if (windows !== undefined) options.windows = windows;
@@ -190,6 +202,8 @@ export function certificateOptionsFromObject(settings: unknown, where = 'Certifi
   if (file !== undefined) options.file = file;
   const requirePrivateKey = reader.read('requirePrivateKey', boolean);
   if (requirePrivateKey !== undefined) options.requirePrivateKey = requirePrivateKey;
+  const thumbprint = reader.read('thumbprint', string);
+  if (thumbprint !== undefined) options.thumbprint = thumbprint;
   return options;
 }
 
@@ -267,7 +281,7 @@ const storeName = enumeration(Object.values(StoreName), STORE_NAME_NUMBERS);
 const fileFormat = enumeration(Object.values(CertificateFileFormat), FORMAT_NUMBERS);
 
 function store(value: unknown, where: string): CertificateStoreOptions {
-  const reader = new SectionReader(value, where, ['storeLocation', 'storeName', 'subject']);
+  const reader = new SectionReader(value, where, ['storeLocation', 'storeName', 'subject', 'issuer']);
   const options: CertificateStoreOptions = {};
   const location = reader.read('storeLocation', storeLocation);
   if (location !== undefined) options.storeLocation = location;
@@ -275,6 +289,8 @@ function store(value: unknown, where: string): CertificateStoreOptions {
   if (name !== undefined) options.storeName = name;
   const subject = reader.read('subject', string);
   if (subject !== undefined) options.subject = subject;
+  const issuer = reader.read('issuer', string);
+  if (issuer !== undefined) options.issuer = issuer;
   return options;
 }
 

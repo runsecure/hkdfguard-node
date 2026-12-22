@@ -137,6 +137,13 @@ describe('DefaultFormatProvider', () => {
     }
   });
 
+  it('formats only a 32-bit integer key version, which parse reads back', () => {
+    for (const version of [2 ** 31, -(2 ** 31) - 1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.throws(() => f.format(version, utf8('AQID')), (e: Error) => e instanceof InvalidFormatError && /32-bit integer/.test(e.message), String(version));
+    }
+    for (const version of [2 ** 31 - 1, -(2 ** 31), 0]) assert.equal(f.parse(f.format(version, utf8('AQID'))).keyVersion, version);
+  });
+
   it('refuses anything but the canonical form', () => {
     for (const input of ['', 'no-delimiters-at-all', 'enc::onlyonepart', 'wrong::v1::AAAA', 'enc::1::AAAA', 'enc::vNotANumber::AAAA',
       'enc::v1::not-valid-base64!!!', 'enc::v+1::AQID', 'enc::v 1::AQID', 'enc::v1 ::AQID', 'enc::v~1::AQID', 'enc::v::AQID', 'enc::v-::AQID',
@@ -345,6 +352,8 @@ describe('buildKeyRing', () => {
       { keyFiles: { 0: 'keys/a.key', 1: './keys/../keys/a.key' } },
       { algorithm: 3 as AeadAlgorithm }, { keyFiles: { 1: { path: 'k', algorithm: 0 as AeadAlgorithm } } },
       { ephemeralKeys: [{ version: 2, algorithm: 9 as AeadAlgorithm }] },
+      // A version is a whole number, spelt as one: Number() would read each of these as a version.
+      ...['', ' 7 ', '0x10', '1e2', '1.0', '+3'].map((key) => ({ keyFiles: { [key]: '/keys/a.key' } as KeyRingConfig['keyFiles'] })),
     ];
     for (const change of cases) {
       await assert.rejects(buildKeyRing({ ...valid, ...change } as KeyRingConfig),

@@ -179,13 +179,13 @@ describe('VaultClient redirects', () => {
 
   it('follows an http redirect on loopback', async () => {
     h.vault.answer(301, '', { Location: `http://localhost:${h.vault.port}/v1/b` });
-    await h.client({ followRedirects: true }).read('a');
+    await h.client({ followRedirects: true, redirectHosts: ['localhost'] }).read('a');
     assert.equal(h.vault.requests[1]!.target, '/v1/b');
   });
 
   it('sends an http redirect to localhost to 127.0.0.1, still naming localhost', async () => {
     h.vault.answer(301, '', { Location: `http://localhost:${h.vault.port}/v1/b` });
-    await h.client({ followRedirects: true }).read('a');
+    await h.client({ followRedirects: true, redirectHosts: ['LocalHost'] }).read('a');
     assert.equal(h.vault.requests[1]!.header('Host'), `localhost:${h.vault.port}`);
   });
 
@@ -205,6 +205,17 @@ describe('VaultClient redirects', () => {
   it('refuses a redirect over http off loopback', async () => {
     h.vault.answer(307, '', { Location: 'http://vault.example.com/v1/b' });
     await assert.rejects(h.client({ followRedirects: true }).read('a'), { reason: 'the redirect would send the token over unencrypted http' });
+  });
+
+  it("refuses a redirect to a host neither the address nor redirectHosts names, sending it nothing", async () => {
+    const reason = 'the redirect is to a host neither the address nor redirectHosts names';
+    for (const redirectHosts of [undefined, [], ['vault-2.example.com']]) {
+      h.vault.answer(307, '', { Location: `http://localhost:${h.vault.port}/v1/b` });
+      await assert.rejects(h.client({ followRedirects: true, ...(redirectHosts ? { redirectHosts } : {}) }).read('a'), { reason });
+    }
+    assert.ok(h.vault.requests.every((r) => r.target === '/v1/a'), 'the other host was never asked');
+    assert.throws(() => h.client({ followRedirects: true, redirectHosts: ['a b'] }), /redirectHosts must be/);
+    assert.throws(() => h.client({ followRedirects: true, redirectHosts: 'localhost' as never }), /redirectHosts must be/);
   });
 
   it("reads the options once: changing the caller's object later changes nothing", async () => {
@@ -326,7 +337,7 @@ describe('VaultClient read-your-writes', () => {
   });
 
   it("echoes no state that isn't one, nor one from an error or a redirect's target", async () => {
-    const client = h.client({ enforceReadYourWritesConsistency: true, followRedirects: true });
+    const client = h.client({ enforceReadYourWritesConsistency: true, followRedirects: true, redirectHosts: ['localhost'] });
     h.vault.answer(200, '{"data":{}}', { 'X-Vault-Index': 'bogus-state-from-server' });
     await client.read('a');
     h.vault.answer(403, '{"errors":["denied"]}', { 'X-Vault-Index': state(5) });
