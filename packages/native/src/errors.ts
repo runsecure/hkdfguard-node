@@ -204,3 +204,16 @@ export function mapNativeStatus(status: number, phase: NativePhase, key: NativeK
       return failed(`${key}: the native library failed. ${detail}`);
   }
 }
+
+/**
+ * NativeSecretSource's column of §11: a file status unwrapped, as when a key file is opened, and a
+ * failed authentication explained for a secret.
+ */
+export function mapSecretStatus(status: number, secret: NativeKeyIdentity, native: NativeAead, platform: NodeJS.Platform = process.platform): Error {
+  if (status === Status.payloadAuthFailed) {
+    return new NativeKeyError(
+      `${secret}: the secret could not be unwrapped - wrong service or secret name, or the file was altered. ${nativeDetail(status, native)}`,
+      status, describeQuietly(status, native));
+  }
+  return mapNativeStatus(status, 'open', secret, native, platform);
+}

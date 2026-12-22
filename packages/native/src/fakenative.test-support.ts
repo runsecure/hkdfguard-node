@@ -5,7 +5,8 @@ import type { NativeAead } from './nativeaead.js';
 /** Which native call a {@link FakeNative} call was. */
 export type FakeCallKind =
   | 'encrypt' | 'decrypt' | 'encryptAsync'
-  | 'generateAndWrapDek' | 'encryptWrapped' | 'decryptWrapped' | 'encryptWrappedAsync' | 'releaseWrappedKey';
+  | 'generateAndWrapDek' | 'encryptWrapped' | 'decryptWrapped' | 'encryptWrappedAsync' | 'releaseWrappedKey'
+  | 'openSecretFile' | 'unwrapSecret';
 
 /** One call a {@link FakeNative} received, with copies of what it was handed. */
 export interface FakeCall {
@@ -15,6 +16,7 @@ export interface FakeCall {
   payload?: Uint8Array;
   algorithm?: number;
   aad?: string;
+  secretName?: string;
   plaintextLength?: number;
 }
 
@@ -40,6 +42,12 @@ export class FakeNative implements NativeAead {
   /** Run inside each synchronous encrypt and decrypt, before it answers: a reentrant close, say. */
   during: (() => void) | undefined;
   #nextPayload = 1;
+  /**
+   * Protected-secret files: path -> the service and secret name the secret was protected under, and
+   * its bytes. openSecretFile hands back the path as the "payload"; unwrapSecret answers with the
+   * bytes when the service and name match, payloadAuthFailed when they don't.
+   */
+  readonly secretFiles = new Map<string, { service: string; name: string; secret: Uint8Array }>();
 
   /** Scripts the next answers of `kind`. */
   answer(kind: FakeCallKind, ...answers: FakeAnswer[]): this {
@@ -112,12 +120,33 @@ export class FakeNative implements NativeAead {
     return this.#scripted('releaseWrappedKey')?.[0] ?? Status.ok;
   }
 
-  openSecretFile(): NativeCallResult {
-    return [Status.notSupported, 0];
+  openSecretFile(path: string, wrapped: Uint8Array): NativeCallResult {
+    this.calls.push({ kind: 'openSecretFile', service: '', keyFilePath: path });
+    const scripted = this.#scripted('openSecretFile');
+    if (scripted !== undefined) {
+      if (scripted[0] !== Status.ok) wrapped.fill(0);
+      return scripted;
+    }
+    if (!this.secretFiles.has(path)) return [Status.fileNotFound, 0];
+    const payload = Buffer.from(path);
+    wrapped.set(payload);
+    return [Status.ok, payload.length];
   }
 
-  unwrapSecret(): NativeCallResult {
-    return [Status.notSupported, 0];
+  unwrapSecret(service: string, secretName: string, wrapped: Uint8Array, secret: Uint8Array): NativeCallResult {
+    this.calls.push({ kind: 'unwrapSecret', service, secretName, payload: wrapped.slice() });
+    const scripted = this.#scripted('unwrapSecret');
+    if (scripted !== undefined) {
+      if (scripted[0] !== Status.ok) secret.fill(0);
+      return scripted;
+    }
+    const file = this.secretFiles.get(Buffer.from(wrapped).toString());
+    if (file === undefined || file.service !== service || file.name !== secretName) {
+      secret.fill(0);
+      return [Status.payloadAuthFailed, 0];
+    }
+    secret.set(file.secret);
+    return [Status.ok, file.secret.length];
   }
 
   describe(status: number): string | undefined {

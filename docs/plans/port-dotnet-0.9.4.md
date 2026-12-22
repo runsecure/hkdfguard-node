@@ -272,6 +272,28 @@ Tests (spec §14.2-§14.3, unit level):
 
 ### Step 4. Certificate passwords (spec §10)
 
+**Status (2026-12-21): done, uncommitted.**
+- Full suite on macOS with native library 0.9.4: 2344 tests, 2327 pass, 0 fail, 17 skipped. The
+  five new skips are the Linux-only protected-secret round trips in
+  `integration/src/native-secrets.test.ts`. They are not yet run on Linux.
+- `NativeSecretSource(serviceName, files)` is in `native/src/secretsource.ts`. `files` is an object
+  or a `Map`. `isValidSecretName` is exported too.
+  - Node's `ProtectedReadOnlyCache` is bytes only, so `decrypt` follows .NET's byte overload: it
+    copies the secret as it is, with no UTF-8 decoding. The certificate loader takes the password
+    as bytes.
+  - Missing names: `decrypt` resolves to 0 and `maxDecryptedLength` to `undefined`, as every Node
+    cache reports one.
+  - Off Linux it throws `UnsupportedPlatformError`, naming `CertificateOptions` `macOS` / `windows`
+    ("MacOS" / "Windows" in configuration).
+  - Errors use `mapSecretStatus`, beside `mapNativeStatus`.
+- The fake library simulates protected-secret files. The unit tests (16) cover reading, no
+  caching, ASCII-case name matching, zeroing on every path, the error mapping, contract checks
+  and validation.
+- On macOS the integration test checks that the real library refuses the source, with the
+  certificate-store message.
+- Docs: the options-certificate README shows `hkdfguard protect` and `NativeSecretSource` as the
+  loader's password source on Linux (§10.2), and the loader's `passwords` doc names it.
+
 - `NativeSecretSource` (in `native`) is a `ProtectedReadOnlyCache` over `{ name → full path }`.
   - Secret names are `[a-z0-9._-]{1,64}`.
   - Off Linux it throws `UnsupportedPlatformError`, naming the OS certificate stores.

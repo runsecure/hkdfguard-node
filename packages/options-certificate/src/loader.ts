@@ -24,7 +24,8 @@ import { describe, leafFirst, parseCertificate, spki, universal, type ParsedCert
 export interface CertificateOptionsLoaderConfig {
   /**
    * Where a file's password is read from, by passwordSecretName - a FilePerSecretCache, a remote
-   * secret cache. Needed only for a file with a password.
+   * secret cache, or on Linux @runsecure/hkdfguard-native's NativeSecretSource, over files written by
+   * `hkdfguard protect`. Needed only for a file with a password.
    */
   passwords?: ProtectedReadOnlyCache;
   /**

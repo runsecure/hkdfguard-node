@@ -33,9 +33,33 @@ Linux nothing is built: files and provider keys go through `node:crypto` and `no
 
 `requirePrivateKey` defaults to true; set it false for a certificate only to be trusted. A file's
 password never appears in configuration: `passwordSecretName` names a secret in a
-`ProtectedReadOnlyCache` (a `FilePerSecretCache`, a remote secret cache), which the loader decrypts
-into a buffer and zeroes as soon as the key is read. An unprotected key file is refused unless
-`allowUnprotectedPrivateKey` is set, for development.
+`ProtectedReadOnlyCache` (a `FilePerSecretCache`, a remote secret cache, or on Linux a
+`NativeSecretSource`), which the loader decrypts into a buffer and zeroes as soon as the key is read.
+An unprotected key file is refused unless `allowUnprotectedPrivateKey` is set, for development.
+
+On Linux, keep the password in a protected-secret file, wrapped under the service's KEK by
+`hkdfguard protect`, and read it with `@runsecure/hkdfguard-native`'s `NativeSecretSource`. Only the
+native library reads the file, beneath its key file roots like a key file; the certificate itself is
+read with `fileTrust`, wherever it is. The secret name is the one given to `-sid`: 1 to 64 lowercase
+ASCII letters, digits, `.`, `_` and `-` (rename a `PasswordSecretName` with uppercase letters, because
+the library binds the exact lowercase name into the secret's key). `hkdfguard protect --stdout` is
+not supported. On macOS and Windows, load the certificate from the keychain or the certificate store
+instead: neither needs a password, and `NativeSecretSource` can't be constructed there.
+
+```sh
+printf '%s' "$PFX_PASSWORD" | sudo hkdfguard protect -sn com.company.orders \
+    -sid tls-pfx-password --secret-stdin \
+    -kf /etc/hkdfguard/keys/com.company.orders/tls-pfx-password.secret -g orders
+```
+
+```ts
+import { NativeSecretSource } from '@runsecure/hkdfguard-native';
+
+const passwords = new NativeSecretSource('com.company.orders', {
+  'tls-pfx-password': '/etc/hkdfguard/keys/com.company.orders/tls-pfx-password.secret',
+});
+const loader = new CertificateOptionsLoader({ passwords });
+```
 
 A store certificate is found by its subject distinguished name, compared whole and decoded, ignoring
 case - `"CN=api"` never matches `"CN=api.example.com"`. Of the certificates with that subject, the one
