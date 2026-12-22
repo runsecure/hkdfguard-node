@@ -1,5 +1,5 @@
 import {
-  aeadMaxPlaintextLength, cacheAad, InvalidArgumentError, wipe, type KeyRing, type KeyTrackingValue, type ProtectedReadOnlyCache,
+  aeadMaxPlaintextLength, cacheAad, cacheMatchKey, InvalidArgumentError, wipe, type KeyRing, type KeyTrackingValue, type ProtectedReadOnlyCache,
 } from '@runsecure/hkdfguard-abstractions';
 import { AttributeNames, HkdfGuardTelemetry, SpanNames } from '@runsecure/hkdfguard-diagnostics';
 import { DestinationTooSmallError, ResolvedValueTooLongError } from './errors.js';
@@ -38,31 +38,40 @@ type Location = (typeof Location)[keyof typeof Location];
 
 /**
  * ProtectedCacheCollection with templates: aggregates {@link ProtectedReadOnlyCache} sources, checked
- * in the order they were added, and resolves a value holding configuration items -
+ * in the order they were added, and resolves a template source's value holding configuration items -
  * "Host=db;Password=${db-password}" - on its first lookup, from those same sources (then any value
  * providers added with {@link addValueProvider}). The resolved value is encrypted under the ring's
  * current key, bound to its name as every protected cache's entries are, and cached, so later lookups
  * only decrypt it. A value without items is answered by its source, unchanged. The port of .NET's
  * ResolvingProtectedCacheCollection.
  *
- * Write a literal `${` with the token's escape sequence, as `$${name}` with the default token: it
- * reads as `${name}` and nothing is looked up, whether or not the value also has items. A value
- * holding an escaped start sequence is run through the resolver even when it has no items, so the
- * escape is removed there too.
+ * **Only a template source's values are templates.** A template's items may name any value in any
+ * source, so whoever can write a template can read, through this application, every secret the
+ * application can. Sources are therefore added in one of two ways. {@link addTemplateSource}
+ * registers a source whose values are resolved when they hold items: the application's own
+ * configuration, written only by its deployment pipeline. {@link add} registers a source whose values
+ * are answered exactly as stored, items or not, and are never resolved: a shared secret store whose
+ * paths other parties can write. Both kinds answer names and supply a template's items. A template
+ * that names a value in a plain source reads it as intended; a value in a plain source that happens
+ * to hold `${...}` is returned verbatim, never read here, and nothing it names is looked up.
  *
- * **Templates are trusted.** A template's items may name any value in any source, so every source
- * must be as trusted as the secrets it can reach: a template comes from whichever source holds its
- * name, and nothing marks one source as templates only. Items are resolved one level deep: an item
- * whose value is itself a template inserts that template's text unresolved. A value that is a template
- * but names a value no source or provider has rejects with ConfigurationKeyError on lookup, rather than
- * reporting the name missing. One that resolves to nothing is reported missing, as an empty value
- * can't be cached.
+ * In a template source, write a literal `${` with the token's escape sequence, as `$${name}` with the
+ * default token: it reads as `${name}` and nothing is looked up, whether or not the value also has
+ * items. A plain source's value is returned verbatim, escape included.
+ *
+ * Items are resolved one level deep: an item whose value is itself a template inserts that
+ * template's text unresolved. A value that is a template but names a value no source or provider has
+ * rejects with ConfigurationKeyError on lookup, rather than reporting the name missing. One that
+ * resolves to nothing is reported missing, as an empty value can't be cached.
  *
  * **Resolved values are kept until invalidated.** When a value a template uses changes - a
  * ProtectedCache.addOrUpdate, a rotated remote secret - call {@link invalidate} for the template's
  * name, or {@link clear}; the next lookup resolves it again. A resolution already under way when
  * either is called doesn't cache its result. Which source holds a value without items is remembered
- * too, and forgotten the same way. Add every source and provider before the first lookup. A resolved
+ * too, and forgotten the same way. Names are matched exactly, but most sources ignore ASCII case, so
+ * `conn` and `CONN` may be one value: invalidate forgets every spelling of a name that differs only in
+ * ASCII case, and at most {@link MAX_CACHED_SPELLINGS} of them are kept, the oldest forgotten first.
+ * Add every source and provider before the first lookup. A resolved
  * value expires with its key, as every protected cache's entries do: once the ring retires the
  * version it was encrypted under, the next lookup resolves it again under the current key.
  *
@@ -74,7 +83,17 @@ export class ResolvingProtectedCacheCollection implements ProtectedReadOnlyCache
   /** The default maxResolvedLength: 1 MiB. */
   static readonly DEFAULT_MAX_RESOLVED_LENGTH = 1 << 20;
 
+  /**
+   * How many spellings of one name, differing only in ASCII case, are remembered at once; a new one
+   * past that forgets the oldest. Otherwise whoever chooses the names looked up could have one
+   * template cached, at up to maxResolvedLength bytes, once for every way of writing its name.
+   */
+  static readonly MAX_CACHED_SPELLINGS = 8;
+
   readonly #sources: ProtectedReadOnlyCache[] = [];
+  readonly #templateSources = new Set<ProtectedReadOnlyCache>();
+  // The spellings remembered (resolved or plain), by the name ignoring ASCII case, oldest first.
+  readonly #spellings = new Map<string, string[]>();
   readonly #valueProviders: ValueProvider[] = [];
   readonly #resolved: ResolvedStore;
   readonly #plain = new Map<string, ProtectedReadOnlyCache>();
@@ -105,13 +124,32 @@ export class ResolvingProtectedCacheCollection implements ProtectedReadOnlyCache
 
   /**
    * Registers `source` as an additional lookup source, checked after every source already added - for
-   * names and for the items in templates alike.
+   * names and for the items in templates alike. Its values are never templates: one that holds
+   * `${...}` is answered exactly as stored, and nothing it names is looked up. Use this for a source
+   * other parties can write to, such as a shared secret store; see {@link addTemplateSource} for one
+   * whose values may be templates.
    * @returns this same collection, for chaining
    * @throws TypeError source is undefined or null
    */
   add(source: ProtectedReadOnlyCache): this {
     if (source === undefined || source === null) throw new TypeError('source must not be undefined.');
     this.#sources.push(source);
+    return this;
+  }
+
+  /**
+   * Registers `source` as an additional lookup source, as {@link add} does, whose values are also
+   * templates: a value of its that holds items is resolved on lookup, from every source (this one
+   * included) and then every value provider. A template can name any value the application can read,
+   * so add this way only a source written by parties trusted with every secret in the collection -
+   * the application's own configuration, say - and never a store others can write to.
+   * @returns this same collection, for chaining
+   * @throws TypeError source is undefined or null
+   */
+  addTemplateSource(source: ProtectedReadOnlyCache): this {
+    if (source === undefined || source === null) throw new TypeError('source must not be undefined.');
+    this.#sources.push(source);
+    this.#templateSources.add(source);
     return this;
   }
 
@@ -129,15 +167,21 @@ export class ResolvingProtectedCacheCollection implements ProtectedReadOnlyCache
   }
 
   /**
-   * Forgets `name`'s resolved value, or which source holds it, so the next lookup reads it again.
-   * @returns true if anything was remembered for `name`
+   * Forgets `name`'s resolved value, or which source holds it - and those of every spelling of it that
+   * differs only in ASCII case - so the next lookup reads it again.
+   * @returns true if anything was remembered for `name` or another of its spellings
    * @throws TypeError name isn't a string
    */
   invalidate(name: string): boolean {
-    const key = storeKey(name);
+    storeKey(name); // a name that isn't a string throws before anything changes
     this.#generation++;
-    const resolved = this.#resolved.remove(key);
-    return this.#plain.delete(name) || resolved;
+    const folded = cacheMatchKey(name);
+    let forgot = false;
+    for (const spelling of new Set([name, ...(this.#spellings.get(folded) ?? [])])) {
+      forgot = this.#forget(spelling) || forgot;
+    }
+    this.#spellings.delete(folded);
+    return forgot;
   }
 
   /** Forgets every resolved value, and every source a value was found in. */
@@ -145,6 +189,23 @@ export class ResolvingProtectedCacheCollection implements ProtectedReadOnlyCache
     this.#generation++;
     this.#resolved.clear();
     this.#plain.clear();
+    this.#spellings.clear();
+  }
+
+  #forget(spelling: string): boolean {
+    const resolved = this.#resolved.remove(storeKey(spelling));
+    return this.#plain.delete(spelling) || resolved;
+  }
+
+  // Records `name` as remembered, forgetting the oldest of its spellings first when
+  // MAX_CACHED_SPELLINGS are already remembered.
+  #remember(name: string): void {
+    const folded = cacheMatchKey(name);
+    const spellings = this.#spellings.get(folded) ?? [];
+    if (spellings.includes(name)) return;
+    while (spellings.length >= ResolvingProtectedCacheCollection.MAX_CACHED_SPELLINGS) this.#forget(spellings.shift()!);
+    spellings.push(name);
+    this.#spellings.set(folded, spellings);
   }
 
   /**
@@ -200,6 +261,11 @@ export class ResolvingProtectedCacheCollection implements ProtectedReadOnlyCache
     const valueProviders = [...this.#valueProviders];
     const { source, maxLength } = await findSource(sources, name, signal);
     if (source === undefined) return { location: Location.missing };
+    // A plain source's value is answered as stored: never read here, so nothing in it is looked up.
+    if (!this.#templateSources.has(source)) {
+      if (generation === this.#generation) this.#rememberPlain(name, source);
+      return { location: Location.source, source };
+    }
 
     const value = new Uint8Array(maxLength);
     try {
@@ -207,7 +273,7 @@ export class ResolvingProtectedCacheCollection implements ProtectedReadOnlyCache
       const template = value.subarray(0, length);
       const reader = new ConfigurationItemReader(this.token);
       if (reader.readKeys(template).length === 0 && !this.#hasEscapedItem(template)) {
-        if (generation === this.#generation) this.#plain.set(name, source);
+        if (generation === this.#generation) this.#rememberPlain(name, source);
         return { location: Location.source, source };
       }
 
@@ -218,6 +284,11 @@ export class ResolvingProtectedCacheCollection implements ProtectedReadOnlyCache
     } finally {
       wipe(value);
     }
+  }
+
+  #rememberPlain(name: string, source: ProtectedReadOnlyCache): void {
+    this.#remember(name);
+    this.#plain.set(name, source);
   }
 
   // Whether `value` holds an escaped start sequence ("$${" with the default token). Such a value is
@@ -264,7 +335,10 @@ export class ResolvingProtectedCacheCollection implements ProtectedReadOnlyCache
         }
 
         if (written === 0) return Location.missing;
-        if (generation === this.#generation) this.#resolved.set(storeKey(name), resolved.subarray(0, written));
+        if (generation === this.#generation) {
+          this.#remember(name);
+          this.#resolved.set(storeKey(name), resolved.subarray(0, written));
+        }
         return Location.resolved;
       } finally {
         wipe(resolved);

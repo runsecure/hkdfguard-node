@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { createHmac, createPrivateKey, randomBytes } from 'node:crypto';
+import { createHmac, createPrivateKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { Agent as HttpsAgent, createServer, get, type Server } from 'node:https';
 import type { AddressInfo } from 'node:net';
@@ -111,6 +111,26 @@ const dataInfo = (contents: Buffer) => tlv(0x30, oidTlv(DATA), tlv(0xa0, tlv(0x0
 const bag = (type: string, value: Buffer) => tlv(0x30, oidTlv(type), tlv(0xa0, value));
 const certificateBag = (der: Buffer) => bag('2a864886f70d010c0a0103', tlv(0x30, oidTlv('2a864886f70d01091601'), tlv(0xa0, tlv(0x04, der))));
 const pemDer = (file: string) => Buffer.from(readFileSync(fixture(file), 'latin1').replace(/-----[A-Z ]+-----/g, '').replace(/\s+/g, ''), 'base64');
+
+// A self-signed EC certificate for CN=`commonName`, DER, carrying `hidden` as the value of an
+// extension under a private OID. It isn't the test CA, and nothing it signs is trusted.
+function certificateHolding(commonName: string, hidden: Buffer): Buffer {
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const name = tlv(0x30, tlv(0x31, tlv(0x30, oidTlv('550403'), tlv(0x0c, Buffer.from(commonName, 'utf8')))));
+  const ecdsaSha256 = tlv(0x30, oidTlv('2a8648ce3d040302'));
+  const time = (text: string) => tlv(0x17, Buffer.from(text, 'latin1'));
+  const extension = tlv(0x30, oidTlv('2b0601040183b2630101'), tlv(0x04, tlv(0x04, hidden)));
+  const tbs = tlv(0x30,
+    tlv(0xa0, tlv(0x02, Buffer.from([2]))),
+    tlv(0x02, Buffer.from([0x01, ...randomBytes(7)])),
+    ecdsaSha256,
+    name,
+    tlv(0x30, time('240101000000Z'), time('491231235959Z')),
+    name,
+    publicKey.export({ format: 'der', type: 'spki' }),
+    tlv(0xa3, tlv(0x30, extension)));
+  return tlv(0x30, tbs, ecdsaSha256, tlv(0x03, Buffer.concat([Buffer.from([0]), sign('sha256', tbs, privateKey)])));
+}
 
 // The encodings of the elements of the one DER SEQUENCE `der` is.
 function elements(der: Buffer): Buffer[] {
@@ -324,6 +344,25 @@ describe('VaultTlsOptions: trusting Vault', () => {
     // The same store under a MAC keyed from another password: the MAC is checked, not just present.
     const other = writeStore('other.p12', pfx(tlv(0x30, dataInfo(tlv(0x30, certificateBag(pemDer('ca.pem'))))), 'not-the-password'));
     assert.throws(() => createVaultAgent({ ...trustStore(), trustStoreFile: other }), refused(/password is wrong, or the store was altered/));
+  });
+});
+
+// Security review LM1: node:crypto's X509Certificate reads a PEM block before DER, so a store's
+// certificate whose DER held another certificate's PEM text was trusted as that other certificate.
+describe('VaultTlsOptions: trusting exactly the certificate in the store', () => {
+  it("never trusts a certificate hidden as PEM in a trust store certificate's DER", async () => {
+    const port = await startServer();
+    const hiding = certificateHolding('outer', Buffer.concat([Buffer.from('\n', 'latin1'), readFileSync(fixture('ca.pem'))]));
+    const store = writeStore('hiding.p12', pfx(tlv(0x30, dataInfo(tlv(0x30, certificateBag(hiding)))), PASSWORD));
+
+    // Only the outer certificate is trusted, and it didn't sign the server's.
+    await assert.rejects(call(createVaultAgent({ ...trustStore(), trustStoreFile: store }), port));
+  });
+
+  it('trusts a trust store certificate as itself', async () => {
+    const port = await startServer();
+    const store = writeStore('ca.p12', pfx(tlv(0x30, dataInfo(tlv(0x30, certificateBag(pemDer('ca.pem'))))), PASSWORD));
+    await assert.doesNotReject(call(createVaultAgent({ ...trustStore(), trustStoreFile: store }), port));
   });
 });
 

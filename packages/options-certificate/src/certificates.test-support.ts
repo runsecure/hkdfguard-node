@@ -105,6 +105,8 @@ export interface CertificateSpec {
   /** The key that signs it, and the issuer's name; self-signed by default. */
   readonly issuer?: { key: KeyPair; name: string };
   readonly ca?: boolean;
+  /** An extra extension's value, under a private OID: an OCTET STRING holding these bytes. */
+  readonly extraExtensionValue?: Buffer;
 }
 
 /** A certificate for `key`, DER, valid from notBeforeDays to notAfterDays after now, for api.example.com. */
@@ -121,7 +123,9 @@ export function certificate(key: KeyPair, spec: CertificateSpec = {}): Buffer {
   const extensions = der.encode(0xa3, der.encode(der.SEQUENCE,
     der.encode(der.SEQUENCE, der.encodeOid('2.5.29.19'), der.encode(0x01, Buffer.from([0xff])),
       der.encode(der.OCTET_STRING, der.encode(der.SEQUENCE, ...(spec.ca === false ? [] : [der.encode(0x01, Buffer.from([0xff]))])))),
-    der.encode(der.SEQUENCE, der.encodeOid('2.5.29.17'), der.encode(der.OCTET_STRING, san))));
+    der.encode(der.SEQUENCE, der.encodeOid('2.5.29.17'), der.encode(der.OCTET_STRING, san)),
+    ...(spec.extraExtensionValue === undefined ? [] : [der.encode(der.SEQUENCE, der.encodeOid('1.3.6.1.4.1.55555.1'),
+      der.encode(der.OCTET_STRING, der.encode(der.OCTET_STRING, spec.extraExtensionValue)))])));
   const tbs = der.encode(der.SEQUENCE,
     der.encode(der.CONTEXT_0, der.encodeInteger(2)),
     der.encodeInteger(BigInt(`0x${randomBytes(8).toString('hex')}`)),

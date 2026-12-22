@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { certificate, nameDer, rsaKey } from './certificates.test-support.js';
+import { certificate, nameDer, pem, rsaKey } from './certificates.test-support.js';
 import * as der from './der.js';
 import { DistinguishedName } from './dn.js';
 import { InvalidCertificateFileError } from './errors.js';
@@ -89,5 +89,38 @@ describe('DistinguishedName', () => {
   it('renders a name as .NET does', () => {
     assert.equal(subjectOf(nameDer('CN=api.example.com, OU=Web, O=Contoso, C=US')).toString(), 'CN=api.example.com, OU=Web, O=Contoso, C=US');
     assert.equal(DistinguishedName.parse('E=a@b.c, DC=example, OID.1.2.3.4=x').toString(), 'E=a@b.c, DC=example, OID.1.2.3.4=x');
+  });
+});
+
+// Security review LM1: node:crypto's X509Certificate reads a PEM block before DER, so a certificate
+// whose DER holds another certificate's PEM text would parse as that other one there, and as itself
+// in this package's reader.
+describe('one certificate, one parse', () => {
+  const inner = certificate(rsaKey(), { subject: 'CN=inner-B', notBeforeDays: -40, notAfterDays: -10 });
+  const outer = certificate(rsaKey(), {
+    subject: 'CN=outer-A',
+    extraExtensionValue: Buffer.concat([Buffer.from('\n', 'latin1'), pem(inner)]),
+  });
+
+  it('reads a certificate whose DER holds another certificate in PEM as itself, in both readers', () => {
+    const parsed = parseCertificate(outer, 'the outer certificate');
+
+    assert.equal(parsed.x509.subject, 'CN=outer-A');
+    assert.equal(parsed.subject.toString(), 'CN=outer-A');
+    assert.ok(parsed.x509.raw.equals(outer));
+    assert.equal(parsed.x509.validToDate.getTime(), parsed.notAfter.getTime());
+    // Before the fix node:crypto read the embedded, expired inner-B here.
+    assert.ok(parsed.x509.validToDate.getTime() > Date.now());
+  });
+
+  it('refuses a certificate with bytes after it', () => {
+    assert.throws(() => parseCertificate(Buffer.concat([outer, Buffer.from([0])]), 'the padded certificate'), InvalidCertificateFileError);
+  });
+
+  it('parses an ordinary certificate the same way in both readers', () => {
+    const plain = certificate(rsaKey(), { subject: 'CN=plain' });
+    const parsed = parseCertificate(plain, 'test');
+    assert.ok(parsed.x509.raw.equals(plain));
+    assert.equal(parsed.x509.subject, 'CN=plain');
   });
 });

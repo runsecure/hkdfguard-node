@@ -114,12 +114,27 @@ describe('generate-vault-client', () => {
     const api = files['secrets-api.ts']!;
     assert.ok(api.includes('@param name its own'));
     assert.ok(api.includes('VaultResponse<ThingReadResponse>') && api.includes('ThingReadResponse.read'));
-    assert.ok(flat(api).includes("const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'secret')) + '/things/' + escapePathSegment(name);"));
+    assert.ok(flat(api).includes("const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'secret')) + '/things/' + escapeSingleSegment(name, 'name');"));
     const schema = files['schema.ts']!;
     for (const text of ['readonly when?: Date;', 'readonly tags?: string[];', 'readonly extra?: Record<string, JsonValue>;',
       "when: json.member('when').readDate(),", "tags: json.member('tags').readArray((v0) => v0.readString()),"]) {
       assert.ok(schema.includes(text), text);
     }
+  });
+
+  // Security review LM2: Vault decodes '%2F' back to '/' before routing.
+  it("refuses a '/' in a placeholder that names one item, and keeps it in a secret's path", () => {
+    const pathParameter = { name: 'path', in: 'path', description: 'the secret', schema: { type: 'string' } };
+    const nameParameter = { name: 'name', in: 'path', description: 'the key', schema: { type: 'string' } };
+    const files = generator.generate(spec({
+      '/{kv_mount_path}/data/{path}': { parameters: [MOUNT, pathParameter], get: operation('kv-read', 'secrets') },
+      '/{kv_mount_path}/keys/{name}/rotate': { parameters: [MOUNT, nameParameter], post: operation('key-rotate', 'secrets') },
+    }), undefined);
+    const api = flat(files['secrets-api.ts']!);
+    assert.ok(api.includes("+ '/data/' + escapePathSegment(path);"));
+    assert.ok(api.includes("+ '/keys/' + escapeSingleSegment(name, 'name') + '/rotate';"));
+    // The mount path may be nested, so it keeps its '/'s too.
+    assert.ok(api.includes("escapePathSegment(mountPathOr(options, 'secret'))"));
   });
 
   it('keeps names TypeScript, and clear of each other and of the options', () => {

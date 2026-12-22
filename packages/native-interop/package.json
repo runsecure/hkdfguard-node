@@ -23,7 +23,7 @@
     "!dist/**/*.test*",
     "native",
     "binding.gyp",
-    "scripts"
+    "scripts/build-addon.js"
   ],
   "scripts": {
     "install": "node scripts/build-addon.js",

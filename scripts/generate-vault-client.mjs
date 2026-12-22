@@ -410,7 +410,9 @@ function apiFile(spec, tag, operations) {
   code += "import type { VaultRequestOptions } from '../client-options.js';\n";
   if (body.includes('JsonValue')) code += "import type { JsonValue } from '../json.js';\n";
   code += "import type { VaultResponse } from '../response.js';\n";
-  const helpers = ['SEND', 'type VaultSender', 'escapePathSegment', 'queryParameters'];
+  const helpers = ['SEND', 'type VaultSender', 'queryParameters'];
+  if (body.includes('escapePathSegment(')) helpers.push('escapePathSegment');
+  if (body.includes('escapeSingleSegment(')) helpers.push('escapeSingleSegment');
   if (body.includes('formatQueryValue(')) helpers.push('formatQueryValue');
   if (body.includes('mountPathOr(')) helpers.push('mountPathOr');
   code += importNames('../sender.js', helpers.sort((a, b) => compare(a.replace('type ', ''), b.replace('type ', ''))));
@@ -542,6 +544,13 @@ function param(operation, parameter, names, reserved) {
   return { parameter, name, type: parameterType(operation, parameter) };
 }
 
+/**
+ * The path placeholders whose values may span segments: a KV (v1 and v2) or cubbyhole secret's path,
+ * where Vault's route pattern is `.*`. Every other placeholder names one item - a key, a role, a user
+ * - and its value may hold no '/', which Vault would route as a separator (security review LM2).
+ */
+const MULTI_SEGMENT_PARAMETERS = new Set(['path']);
+
 function pathExpression(operation, mount, paths) {
   // "/v1" + the path, its placeholders filled in - each escaped as one segment, the mount path
   // with options' or the default - as vault-client-go's strings.Replace(..., url.PathEscape(...)).
@@ -559,7 +568,10 @@ function pathExpression(operation, mount, paths) {
     }
     const parameter = paths.find((p) => p.parameter.name === placeholder);
     if (parameter === undefined) throw new Error(`Operation ${operation.id}'s path ${operation.path} has a placeholder {${placeholder}} with no parameter.`);
-    parts.push(`escapePathSegment(${parameter.name})`);
+    // A placeholder that may span segments keeps its '/'s; any other names one item, and refuses one.
+    parts.push(MULTI_SEGMENT_PARAMETERS.has(placeholder)
+      ? `escapePathSegment(${parameter.name})`
+      : `escapeSingleSegment(${parameter.name}, ${literal(placeholder)})`);
   }
   if (text !== '') parts.push(literal(text));
   return parts;

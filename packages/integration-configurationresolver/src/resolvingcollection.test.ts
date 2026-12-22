@@ -15,7 +15,7 @@ const CONN = 'Host=db.internal;Password=s3cret';
 
 function create(ring: KeyRing = newRing()): { collection: ResolvingProtectedCacheCollection; source: PlainSource } {
   const source = new PlainSource({ conn: 'Host=${host};Password=${password}', host: 'db.internal', password: 's3cret' });
-  return { collection: new ResolvingProtectedCacheCollection(ring).add(source), source };
+  return { collection: new ResolvingProtectedCacheCollection(ring).addTemplateSource(source), source };
 }
 
 async function decryptInto(cache: ProtectedReadOnlyCache, name: string, length = 64): Promise<string> {
@@ -67,7 +67,7 @@ describe('ResolvingProtectedCacheCollection', () => {
   it('checks sources in order, for names and items alike', async () => {
     const first = new PlainSource({ conn: '${password}', password: 'first' });
     const second = new PlainSource({ conn: 'ignored', password: 'second', 'only-second': '${password}' });
-    const collection = new ResolvingProtectedCacheCollection(newRing()).add(first).add(second);
+    const collection = new ResolvingProtectedCacheCollection(newRing()).addTemplateSource(first).addTemplateSource(second);
 
     assert.equal(await decryptText(collection, 'conn'), 'first');
     assert.equal(await decryptText(collection, 'only-second'), 'first');
@@ -78,7 +78,7 @@ describe('ResolvingProtectedCacheCollection', () => {
     const large = 'x'.repeat(5000);
     const source = new PlainSource({ conn: 'Host=${host};Blob=${blob}', host: 'from-source' });
     const collection = new ResolvingProtectedCacheCollection(newRing())
-      .add(source)
+      .addTemplateSource(source)
       .addValueProvider(new SettingsProvider({ host: 'ignored', blob: large }));
 
     assert.equal(await decryptText(collection, 'conn'), `Host=from-source;Blob=${large}`);
@@ -92,7 +92,7 @@ describe('ResolvingProtectedCacheCollection', () => {
 
   it('rejects a value that resolves to more than maxResolvedLength', async () => {
     const collection = new ResolvingProtectedCacheCollection(newRing(), { maxResolvedLength: 16 })
-      .add(new PlainSource({ conn: '${blob}' }))
+      .addTemplateSource(new PlainSource({ conn: '${blob}' }))
       .addValueProvider(new SettingsProvider({ blob: 'x'.repeat(17) }));
 
     await assert.rejects(
@@ -116,27 +116,27 @@ describe('ResolvingProtectedCacheCollection', () => {
 
   it('marks items with a custom token', async () => {
     const source = new PlainSource({ conn: 'Host={{host}};Literal=${host}', host: 'db' });
-    const collection = new ResolvingProtectedCacheCollection(newRing(), { token: new ConfigurationItemTokenBase('{{', '}}') }).add(source);
+    const collection = new ResolvingProtectedCacheCollection(newRing(), { token: new ConfigurationItemTokenBase('{{', '}}') }).addTemplateSource(source);
 
     assert.equal(await decryptText(collection, 'conn'), 'Host=db;Literal=${host}');
   });
 
   // Names spec §6: an escaped item reads as literal text whether or not the value has other items.
   it('reads an escaped item as literal text in a value with no other items', async () => {
-    const collection = new ResolvingProtectedCacheCollection(newRing()).add(new PlainSource({ pass: 'pa$${ss}word', ss: 'unused' }));
+    const collection = new ResolvingProtectedCacheCollection(newRing()).addTemplateSource(new PlainSource({ pass: 'pa$${ss}word', ss: 'unused' }));
 
     assert.equal(await decryptText(collection, 'pass'), 'pa${ss}word');
   });
 
   it('reads an escaped item as literal text beside a resolved one', async () => {
     const collection = new ResolvingProtectedCacheCollection(newRing())
-      .add(new PlainSource({ pass: '${host}:pa$${ss}word', host: 'db', ss: 'unused' }));
+      .addTemplateSource(new PlainSource({ pass: '${host}:pa$${ss}word', host: 'db', ss: 'unused' }));
 
     assert.equal(await decryptText(collection, 'pass'), 'db:pa${ss}word');
   });
 
   it('answers a value with no items and no escape from its source, unchanged', async () => {
-    const collection = new ResolvingProtectedCacheCollection(newRing()).add(new PlainSource({ pass: 'pa$${ss', price: '$$5' }));
+    const collection = new ResolvingProtectedCacheCollection(newRing()).addTemplateSource(new PlainSource({ pass: 'pa$${ss', price: '$$5' }));
 
     // '$${' with no closing '}' is still an escaped start sequence, so it is resolved: '$${' reads as '${'.
     assert.equal(await decryptText(collection, 'pass'), 'pa${ss');
@@ -144,7 +144,7 @@ describe('ResolvingProtectedCacheCollection', () => {
   });
 
   it('rejects a template naming a value nothing has', async () => {
-    const collection = new ResolvingProtectedCacheCollection(newRing()).add(new PlainSource({ conn: '${absent}' }));
+    const collection = new ResolvingProtectedCacheCollection(newRing()).addTemplateSource(new PlainSource({ conn: '${absent}' }));
     const notFound = (error: unknown) => error instanceof ConfigurationKeyError && error.error === ConfigurationKeyErrorCode.notFound;
 
     await assert.rejects(collection.decrypt('conn', new Uint8Array(64)), notFound);
@@ -153,7 +153,7 @@ describe('ResolvingProtectedCacheCollection', () => {
 
   it('reports a template that resolves to nothing missing', async () => {
     const collection = new ResolvingProtectedCacheCollection(newRing())
-      .add(new PlainSource({ conn: '${empty}' }))
+      .addTemplateSource(new PlainSource({ conn: '${empty}' }))
       .addValueProvider(new SettingsProvider({ empty: '' }));
 
     assert.equal(await collection.maxDecryptedLength('conn'), undefined);
@@ -166,7 +166,7 @@ describe('ResolvingProtectedCacheCollection', () => {
       decrypt: async () => { throw denied; },
       maxDecryptedLength: async () => { throw denied; },
     };
-    const collection = new ResolvingProtectedCacheCollection(newRing()).add(new PlainSource({ conn: '${remote}' })).add(refusing);
+    const collection = new ResolvingProtectedCacheCollection(newRing()).addTemplateSource(new PlainSource({ conn: '${remote}' })).add(refusing);
 
     await assert.rejects(collection.decrypt('conn', new Uint8Array(64)), (error) => error === denied);
     await assert.rejects(collection.maxDecryptedLength('absent'), (error) => error === denied);
@@ -249,7 +249,7 @@ describe('ResolvingProtectedCacheCollection', () => {
       'a!!b': 'double ${value}',
       'app/Db-1': 'path ${value}',
     });
-    const collection = new ResolvingProtectedCacheCollection(newRing()).add(source);
+    const collection = new ResolvingProtectedCacheCollection(newRing()).addTemplateSource(source);
 
     assert.equal(await decryptText(collection, 'Db'), 'upper v');
     assert.equal(await decryptText(collection, 'db'), 'lower v');
@@ -275,7 +275,7 @@ describe('ResolvingProtectedCacheCollection', () => {
   it('resolves from a remote source, fetching each secret once', async () => {
     const ring = newRing();
     const remote = new FakeRemoteSecretCache(ring, { conn: 'Host=${host};Password=${password}', host: 'db.internal', password: 's3cret' });
-    const collection = new ResolvingProtectedCacheCollection(ring).add(remote);
+    const collection = new ResolvingProtectedCacheCollection(ring).addTemplateSource(remote);
 
     const maxLength = await collection.maxDecryptedLength('conn');
     assert.ok(maxLength !== undefined);
@@ -329,7 +329,7 @@ describe('ResolvingProtectedCacheCollection', () => {
   it('resolves values from a ProtectedCache', async () => {
     const ring = newRing();
     const cache = newCache(ring, { conn: 'Host=${host};Password=${password}', host: 'db.internal', password: 's3cret' });
-    const collection = new ResolvingProtectedCacheCollection(ring).add(cache);
+    const collection = new ResolvingProtectedCacheCollection(ring).addTemplateSource(cache);
 
     assert.equal(await decryptText(collection, 'conn'), CONN);
   });
@@ -337,7 +337,7 @@ describe('ResolvingProtectedCacheCollection', () => {
   it('an aborted signal cancels a lookup', async () => {
     const ring = newRing();
     const remote = new FakeRemoteSecretCache(ring, { conn: '${password}', password: 's3cret' });
-    const collection = new ResolvingProtectedCacheCollection(ring).add(remote);
+    const collection = new ResolvingProtectedCacheCollection(ring).addTemplateSource(remote);
 
     await assert.rejects(collection.decrypt('conn', new Uint8Array(64), AbortSignal.abort()), { name: 'AbortError' });
     assert.equal(await decryptText(collection, 'conn'), 's3cret');
@@ -363,14 +363,96 @@ describe('ResolvingProtectedCacheCollection', () => {
     }
   });
 
+  // Security review M1: only a template source's values are templates.
+  it("answers a plain source's value byte for byte, looking up nothing it names", async () => {
+    const plain = new PlainSource({ password: 'Xy${other}Zq', escaped: 'pa$${ss}word', other: 'must-not-be-read' });
+    const lookups: string[] = [];
+    const watching: ProtectedReadOnlyCache = {
+      decrypt: async (name) => { lookups.push(name); return 0; },
+      maxDecryptedLength: async (name) => { lookups.push(name); return undefined; },
+    };
+    const collection = new ResolvingProtectedCacheCollection(newRing())
+      .add(plain)
+      .addTemplateSource(watching)
+      .addValueProvider(new SettingsProvider({ other: 'from-provider' }));
+
+    assert.equal(await decryptText(collection, 'password'), 'Xy${other}Zq');
+    assert.equal(await decryptInto(collection, 'password'), 'Xy${other}Zq');
+    assert.equal(await decryptText(collection, 'escaped'), 'pa$${ss}word');
+    // The plain source answered; the collection never read its value, so 'other' was never asked for.
+    assert.equal(plain.lengthLookupCount('other'), 0);
+    assert.equal(plain.decryptCount('other'), 0);
+    assert.deepEqual(lookups, []);
+  });
+
+  it("resolves a template source's items from a plain source", async () => {
+    const plain = new PlainSource({ password: 's3cret', host: 'Xy${password}' });
+    const collection = new ResolvingProtectedCacheCollection(newRing())
+      .addTemplateSource(new PlainSource({ conn: 'Host=${host};Password=${password}' }))
+      .add(plain);
+
+    // The plain value is inserted as stored: its own items aren't resolved.
+    assert.equal(await decryptText(collection, 'conn'), 'Host=Xy${password};Password=s3cret');
+  });
+
+  it('treats a source added both ways as a template source', async () => {
+    const source = new PlainSource({ conn: '${host}', host: 'db' });
+    const collection = new ResolvingProtectedCacheCollection(newRing()).add(source).addTemplateSource(source);
+
+    assert.equal(await decryptText(collection, 'conn'), 'db');
+  });
+
+  // Security review L6: names are matched exactly, but most sources ignore ASCII case.
+  it('invalidate forgets every spelling of a name that differs only in ASCII case', async () => {
+    const source = new PlainSource({ conn: 'Password=${password}', CONN: 'Password=${password}', Conn: 'Password=${password}', password: 'old' });
+    const collection = new ResolvingProtectedCacheCollection(newRing()).addTemplateSource(source);
+    for (const name of ['conn', 'CONN', 'Conn']) assert.equal(await decryptText(collection, name), 'Password=old');
+
+    source.set('password', 'new');
+    assert.equal(collection.invalidate('conn'), true);
+
+    for (const name of ['conn', 'CONN', 'Conn']) assert.equal(await decryptText(collection, name), 'Password=new', name);
+    assert.equal(collection.invalidate('cOnN'), true);
+  });
+
+  it('invalidate forgets every spelling of a plain value too', async () => {
+    const first = new PlainSource();
+    const second = new PlainSource({ password: 'second', PASSWORD: 'second' });
+    const collection = new ResolvingProtectedCacheCollection(newRing()).add(first).add(second);
+    assert.equal(await decryptText(collection, 'PASSWORD'), 'second');
+
+    first.set('PASSWORD', 'first');
+    assert.equal(collection.invalidate('password'), true);
+    assert.equal(await decryptText(collection, 'PASSWORD'), 'first');
+  });
+
+  it(`remembers at most ${ResolvingProtectedCacheCollection.MAX_CACHED_SPELLINGS} spellings of one name, forgetting the oldest`, async () => {
+    const spellings = ['abcd', 'Abcd', 'aBcd', 'abCd', 'abcD', 'ABcd', 'AbCd', 'AbcD', 'aBCd', 'aBcD'];
+    const values = Object.fromEntries([...spellings.map((name) => [name, '${value}']), ['value', 'v']]);
+    const source = new PlainSource(values);
+    const collection = new ResolvingProtectedCacheCollection(newRing()).addTemplateSource(source);
+
+    for (const name of spellings) assert.equal(await decryptText(collection, name), 'v');
+    for (const name of spellings) assert.equal(source.decryptCount(name), 1, name);
+
+    // The newest eight are still remembered: answered without reading their templates again.
+    for (const name of spellings.slice(2)) assert.equal(await decryptText(collection, name), 'v');
+    for (const name of spellings.slice(2)) assert.equal(source.decryptCount(name), 1, name);
+    // The two oldest were forgotten to make room, so they're read again.
+    assert.equal(await decryptText(collection, 'abcd'), 'v');
+    assert.equal(source.decryptCount('abcd'), 2);
+  });
+
   it('members reject undefined arguments', async () => {
     const collection = new ResolvingProtectedCacheCollection(newRing());
     const missing = undefined as never;
 
     assert.throws(() => new ResolvingProtectedCacheCollection(missing), TypeError);
     assert.throws(() => collection.add(missing), TypeError);
+    assert.throws(() => collection.addTemplateSource(missing), TypeError);
     assert.throws(() => collection.addValueProvider(missing), TypeError);
     assert.throws(() => collection.invalidate(missing), TypeError);
+    assert.throws(() => collection.invalidate(7 as never), TypeError);
     await assert.rejects(collection.decrypt(missing, new Uint8Array(1)), TypeError);
     await assert.rejects(collection.maxDecryptedLength(missing), TypeError);
   });

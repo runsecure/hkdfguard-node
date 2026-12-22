@@ -112,7 +112,16 @@ for a generated method, `queryParameters`, `replicationForwardingMode`, and `sig
 request. A generic method's path is sent as it is, so it may hold no `?` or `#` - put query
 parameters in `queryParameters`, where they are escaped - and no `.` or `..` segment, even
 percent-encoded; a generated method's path parameters may hold no such segment either. Vault
-would answer one with a redirect to another path. The client's own settings - `setNamespace`, `setMfaCredentials`, `setResponseWrapping`,
+would answer one with a redirect to another path.
+
+A generated method's parameter that names one item - a transit key, a role, a user name - may
+hold no `/` (nor `%2F`): Vault decodes `%2F` back to `/` before routing, so the key name
+`victim/rotate` would otherwise rotate the key `victim`. Such a name is refused with
+`InvalidArgumentError`, and nothing is sent. Only a KV or cubbyhole secret's `path`, and
+`mountPath` (a mount may be nested, as `team/kv`), keep their `/`s. Still validate any name that
+comes from outside your application before passing it to the client.
+
+The client's own settings - `setNamespace`, `setMfaCredentials`, `setResponseWrapping`,
 `setCustomHeaders`, the callbacks - apply to every request started afterwards; `copy()` gives a
 client whose settings change independently.
 

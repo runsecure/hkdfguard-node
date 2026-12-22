@@ -6,6 +6,7 @@ import * as der from './der.js';
 import { DerError, type Element } from './der.js';
 import { DistinguishedName } from './dn.js';
 import { InvalidCertificateFileError, UnsupportedCertificateError } from './errors.js';
+import { encodePem } from './pem.js';
 
 /** One certificate, parsed. */
 export interface ParsedCertificate {
@@ -17,16 +18,23 @@ export interface ParsedCertificate {
 }
 
 /**
- * `data` - one DER certificate - parsed by node:crypto and by this module's reader.
- * @throws InvalidCertificateFileError it isn't a certificate
+ * `data` - one DER certificate - parsed by node:crypto and by this module's reader, which must agree on
+ * every byte. node:crypto's X509Certificate reads PEM before DER, so raw DER holding another
+ * certificate's PEM text (in an extension's value, say) would parse there as that other certificate,
+ * and here as itself. So it is handed `data` as a PEM block of its own, and the certificate it parses
+ * must encode to exactly `data`.
+ * @throws InvalidCertificateFileError it isn't a certificate, or not exactly one
  */
 export function parseCertificate(data: Uint8Array, what: string): ParsedCertificate {
   const copy = Buffer.from(data);
   let x509: X509Certificate;
   try {
-    x509 = new X509Certificate(copy);
+    x509 = new X509Certificate(encodePem('CERTIFICATE', copy));
   } catch (error) {
     throw new InvalidCertificateFileError(`${what} isn't a certificate: ${(error as Error).message}`, { cause: error });
+  }
+  if (!x509.raw.equals(copy)) {
+    throw new InvalidCertificateFileError(`${what} isn't exactly one DER certificate: node:crypto read a different certificate from its bytes.`);
   }
   try {
     const [tbs] = der.sequence(der.read(copy), 'A certificate', 3, 3);

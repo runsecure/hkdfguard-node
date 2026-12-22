@@ -1,31 +1,46 @@
-# Checks, packs, signs and publishes every HkdfGuard npm package at one version, and creates the
-# GitHub Release that carries the same tarballs.
+# Checks, packs, signs and publishes every HkdfGuard npm package at one version, creates the
+# version's tag, and the GitHub Release that carries the same tarballs.
 #
-# Triggered by pushing a version tag. Every package is released together, at one version:
+# Started by hand, from main, with the version to release - never by pushing a tag. Every package is
+# released together, at one version:
 #
-#   node scripts/set-version.mjs 0.2.0 && npm install   # then commit
-#   git tag v0.2.0 && git push origin v0.2.0
+#   node scripts/set-version.mjs 0.2.0 && npm install   # then commit, and merge to main
+#   gh workflow run release.yml --ref main -f version=0.2.0
 #
-# Any v0.x.y tag, and any tag with a pre-release suffix (v1.2.0-rc.1), is published as a GitHub
-# pre-release; a pre-release suffix is also published to npm under the "next" dist-tag rather than
-# "latest", so `npm install` never picks it up by default. Five jobs:
+# The workflow creates the tag v<version> itself, on the commit it released, when it creates the
+# GitHub Release. Any 0.x version, and any version with a pre-release suffix (1.2.0-rc.1), is
+# published as a GitHub pre-release; a pre-release suffix is also published to npm under the "next"
+# dist-tag rather than "latest", so `npm install` never picks it up by default.
 #
-#   version         requires the tag to still name the commit the run was started for, and that
-#                   commit to be on main, then turns the tag into the version it releases (scripts/release-tag.sh); fails on a malformed tag, or unless every
-#                   package and every reference between them is already at that version.
+# Why it isn't started by a tag push (security review M2): a tag push runs the release.yml of the
+# tagged commit, so every check in it lives in a file the person pushing the tag controls. Here,
+# what can sign and publish is decided outside the file: the "release" environment's deployment
+# rule allows only the main branch, and GitHub applies it before any job in the environment runs.
+# A run from another branch, with an edited copy of this file, never gets the environment, so
+# never gets the OIDC token npm's trusted publishing and the attestations need. The `main` check
+# in the version job only says so early.
+#
+# Six jobs:
+#
+#   version         requires main, turns the version into its tag (scripts/release-tag.sh: fails
+#                   on a malformed version, or unless every package and every reference between
+#                   them is already at it), and refuses a version whose tag already exists.
 #   build           build.yml, the same reusable workflow ci.yml runs, on every supported OS.
-#   pack            packs every published package from the tagged commit, once, and attests the
-#                   provenance of those exact tarballs. They are what both publish jobs ship. In
-#                   the "release" environment: nothing is attested as this repository's release
-#                   until the environment's reviewers approve.
-#   publish-npm     publishes those tarballs to npm with provenance, in the "release" environment.
-#                   Off until the repository variable HKDFGUARD_PUBLISH_NPM is "true".
-#   github-release  creates the GitHub Release with the tarballs and their SHA-256s, in the
-#                   "release" environment too.
+#   pack            builds and packs every published package from this commit, once, and records
+#                   each tarball's SHA-256. No signing rights: it runs npm ci and tsc, so a
+#                   compromised build dependency here can't mint a token (security review H9).
+#   attest          checks each tarball against its recorded SHA-256 and attests the provenance of
+#                   those exact tarballs, in the "release" environment. It installs and runs nothing
+#                   from the repository.
+#   publish-npm     checks the tarballs again and publishes them to npm with provenance, in the
+#                   "release" environment. Off until the repository variable HKDFGUARD_PUBLISH_NPM
+#                   is "true".
+#   github-release  creates the tag and the GitHub Release with the tarballs and their SHA-256s, in
+#                   the "release" environment too.
 #
-# pack, publish-npm and github-release each wait for the "release" environment, so with required
-# reviewers a release is approved once per job; version and build, which sign and publish nothing,
-# run without it.
+# attest, publish-npm and github-release each wait for the "release" environment, so with required
+# reviewers a release is approved once per job; version, build and pack, which sign and publish
+# nothing, run without it.
 #
 # How the packages are signed. npm has no Authenticode-style signing of a package by its author;
 # what proves a package's origin is:
@@ -56,7 +71,8 @@
 #     release.yml and the environment "release". npm then accepts only this workflow's OIDC token
 #     for that package, and provenance is attached automatically. Needs npm 11.5.1 or later, which
 #     the publish job installs. scripts/configure-trusted-publishing.sh configures every package at
-#     once with `npm trust github` (npm 11.15.0 or later, logged in, 2FA on the account).
+#     once with `npm trust github` (npm 11.15.0 or later, logged in, 2FA on the account). Set each
+#     package to disallow publishing with tokens.
 #   - Every published package.json's repository.url must be this repository
 #     (git+https://github.com/runsecure/hkdfguard-node.git): npm refuses a provenance statement
 #     for any other. scripts/check.sh fails a package without it.
@@ -66,16 +82,24 @@
 #     a maintainer's machine, `npm stage publish <its tarball> --access public`, approve it with 2FA
 #     under Staged Packages on npmjs.com (which also publishes a public 0.0.0-stage placeholder),
 #     then run scripts/configure-trusted-publishing.sh before the next release.
-#   - The "release" environment (Settings > Environments), restricted to tags matching v*, ideally
-#     with required reviewers: a publish to npm can be deprecated but never truly undone.
+#   - The "release" environment (Settings > Environments): deployment branches restricted to main
+#     only (no tags), required reviewers, self-review prevented, and administrators not allowed to
+#     bypass. This is what keeps a release to reviewed code: a publish to npm can be deprecated but
+#     never truly undone.
+#   - A tag ruleset on v* restricting creation, update and deletion to release managers (and the
+#     GitHub Actions app, which creates the tag here). Older commits still carry a tag-triggered
+#     release.yml; the ruleset stops anyone running one by tagging such a commit.
 #   - The repository variable HKDFGUARD_PUBLISH_NPM set to "true". Until then, releases go to
 #     GitHub only.
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The version to release, without the v: 0.9.4, or 1.2.0-rc.1"
+        required: true
+        type: string
 
 # Least privilege by default; each job asks for exactly what it needs below.
 permissions:
@@ -87,13 +111,17 @@ permissions:
 # (git ls-remote https://github.com/<action> refs/tags/<tag>; for an annotated tag use the ^{}
 # line) and replace both.
 
+# One release at a time.
 concurrency:
-  group: release-${{ github.ref_name }}
+  group: release
   cancel-in-progress: false
 
 env:
-  # Trusted publishing needs npm 11.5.1 or later; Node.js 22 ships npm 10.
+  # Trusted publishing needs npm 11.5.1 or later; Node.js 22 ships npm 10. The integrity is the
+  # registry's for that version (`npm view npm@<version> dist.integrity`): the publish job installs
+  # npm from its tarball only if the tarball matches it.
   NPM_VERSION: "11.20.0"
+  NPM_INTEGRITY: "sha512-dF3EDFwbYN+N5RUip+ZYDe0NeURK5BgqKOcvT1iNtUYhTMTl0FwWhBuXrS7KtXyduqyTMS5aaQaregnHDAxNgw=="
 
 jobs:
   version:
@@ -101,38 +129,27 @@ jobs:
     permissions:
       contents: read
     outputs:
+      tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
       prerelease: ${{ steps.version.outputs.prerelease }}
       dist_tag: ${{ steps.version.outputs.dist_tag }}
     steps:
+      # Says early what the "release" environment's deployment rule enforces: only main releases.
+      - name: Require main
+        shell: bash
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [[ "$REF" != "refs/heads/main" ]]; then
+            echo "::error::Releases run only from main; this run is on $REF. Run it with --ref main."
+            exit 1
+          fi
+
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-          fetch-depth: 0 # every branch's history, for the check below
-
-      # A tag can be pushed on any commit by anyone who may push tags, including one that was never
-      # reviewed or merged. Only a commit that main contains is released; every later job needs
-      # this one, so nothing is built, attested or published for any other. The tag must still
-      # name the commit this run was started for (GITHUB_SHA): a tag moved after the push would
-      # otherwise give the release one commit's name and another's contents.
-      - name: Require the tag to name this run's commit, on main
-        shell: bash
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          commit="$(git rev-parse --verify "HEAD^{commit}")"
-          tagged="$(git rev-parse --verify "refs/tags/$TAG^{commit}")"
-          if [[ "$commit" != "$GITHUB_SHA" || "$tagged" != "$GITHUB_SHA" ]]; then
-            echo "::error::$TAG names $tagged and the checkout is $commit, but this run was started for $GITHUB_SHA; was the tag moved? Push a new tag."
-            exit 1
-          fi
-          if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
-            echo "::error::$TAG is on $commit, which is not on main; merge it to main and tag that commit."
-            exit 1
-          fi
-          echo "$TAG ($commit) is on main."
+          fetch-depth: 0 # every tag, for the check below
 
       - name: Set up Node.js
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
@@ -145,9 +162,17 @@ jobs:
         id: version
         shell: bash
         env:
-          TAG: ${{ github.ref_name }}
+          VERSION: ${{ inputs.version }}
         run: |
-          scripts/release-tag.sh "$TAG" | tee -a "$GITHUB_OUTPUT"
+          set -euo pipefail
+          tag="v$VERSION"
+          scripts/release-tag.sh "$tag" > release-tag.txt
+          cat release-tag.txt
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "::error::$tag already exists. A released version is never released again; set a new version."
+            exit 1
+          fi
+          { echo "tag=$tag"; cat release-tag.txt; } >> "$GITHUB_OUTPUT"
 
   # Every check, on every OS - the same workflow ci.yml runs on every push.
   build:
@@ -156,16 +181,12 @@ jobs:
     permissions:
       contents: read
 
+  # Builds and packs with no signing rights: everything that runs code from the lockfile is here.
   pack:
     needs: [version, build]
     runs-on: ubuntu-24.04
-    # The attestation below is a signed statement that these tarballs are this repository's
-    # release: it waits for the environment's approval, as publishing does.
-    environment: release
     permissions:
       contents: read
-      id-token: write     # build provenance attestation (signing)
-      attestations: write # build provenance attestation (storage)
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -182,17 +203,13 @@ jobs:
           check-latest: false
           package-manager-cache: false
 
+      # --ignore-scripts: no dependency's lifecycle script runs. The add-ons ship as C source and
+      # are compiled on each consumer's machine, so packing needs only the TypeScript build.
       - name: Install (locked) and build
         shell: bash
         run: |
           set -euo pipefail
-          # --ignore-scripts: no dependency's lifecycle script runs. The only install scripts in
-          # the lockfile are this repository's own add-on builds, run by name next - npm still runs
-          # a script named on the command line under --ignore-scripts, but not its pre- or post-
-          # scripts.
           npm ci --ignore-scripts
-          npm run install --ignore-scripts --workspace packages/native-interop --workspace packages/securefile \
-            --workspace packages/options-certificate
           node_modules/.bin/tsc --build --force
 
       # Every published package, in the workspace order - which is dependency order - into
@@ -216,15 +233,6 @@ jobs:
           cat artifacts/publish-order.txt
           ls -l artifacts/packages
 
-      # Signed, verifiable statement that these exact tarballs (by SHA-256) were built by this
-      # workflow, from this commit, in this repository. Verify one with:
-      #   gh attestation verify <file> --repo runsecure/hkdfguard-node
-      # Attestations need a public repository, or GitHub Enterprise Cloud for a private one.
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
-        with:
-          subject-path: artifacts/packages/*.tgz
-
       - name: Upload the release packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -232,12 +240,45 @@ jobs:
           path: artifacts/
           if-no-files-found: error
 
-  publish-npm:
+  attest:
     needs: [version, pack]
+    runs-on: ubuntu-24.04
+    # The attestation is a signed statement that these tarballs are this repository's release: it
+    # waits for the environment's approval, as publishing does.
+    environment: release
+    permissions:
+      contents: read
+      id-token: write     # build provenance attestation (signing)
+      attestations: write # build provenance attestation (storage)
+    steps:
+      - name: Download the release packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-packages
+          path: release
+
+      - name: Check every tarball against its SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release/packages
+          for file in *.tgz; do sha256sum --check --strict "$file.sha256"; done
+
+      # Signed, verifiable statement that these exact tarballs (by SHA-256) were built by this
+      # workflow, from this commit, in this repository. Verify one with:
+      #   gh attestation verify <file> --repo runsecure/hkdfguard-node
+      # Attestations need a public repository, or GitHub Enterprise Cloud for a private one.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: release/packages/*.tgz
+
+  publish-npm:
+    needs: [version, attest]
     if: vars.HKDFGUARD_PUBLISH_NPM == 'true'
     runs-on: ubuntu-24.04 # provenance needs a GitHub-hosted runner
     # npm's trusted publisher for each package names this environment (see the header). Restrict
-    # it to v* tags, and give it required reviewers, in the repository settings.
+    # it to main, and give it required reviewers, in the repository settings.
     environment: release
     permissions:
       contents: read
@@ -252,6 +293,13 @@ jobs:
           name: release-packages
           path: release
 
+      - name: Check every tarball against its SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release/packages
+          for file in *.tgz; do sha256sum --check --strict "$file.sha256"; done
+
       - name: Set up Node.js
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
@@ -260,11 +308,40 @@ jobs:
           package-manager-cache: false
           registry-url: https://registry.npmjs.org
 
+      # From the registry's tarball, installed only if it matches the pinned integrity.
       - name: Install npm ${{ env.NPM_VERSION }}
         shell: bash
         run: |
-          npm install --global --ignore-scripts "npm@$NPM_VERSION"
+          set -euo pipefail
+          curl --fail --silent --show-error --location --proto '=https' \
+            --output "$RUNNER_TEMP/npm.tgz" "https://registry.npmjs.org/npm/-/npm-$NPM_VERSION.tgz"
+          actual="sha512-$(openssl dgst -sha512 -binary "$RUNNER_TEMP/npm.tgz" | base64 --wrap=0)"
+          if [[ "$actual" != "$NPM_INTEGRITY" ]]; then
+            echo "::error::npm $NPM_VERSION's tarball is $actual, not the pinned $NPM_INTEGRITY."
+            exit 1
+          fi
+          npm install --global --ignore-scripts "$RUNNER_TEMP/npm.tgz"
           npm --version
+
+      # "latest" never moves backwards: a version below the registry's latest is published only
+      # with a pre-release suffix (under "next").
+      - name: Refuse to move latest backwards
+        if: env.DIST_TAG == 'latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r _ first < release/publish-order.txt
+          current="$(npm view "$first" dist-tags.latest 2>/dev/null || true)"
+          node -e '
+            const [current, next] = process.argv.slice(1);
+            if (!current) process.exit(0);
+            const parse = (v) => v.split("-")[0].split(".").map(Number);
+            const [a, b] = [parse(current), parse(next)];
+            for (let i = 0; i < 3; i++) {
+              if (b[i] > a[i]) process.exit(0);
+              if (b[i] < a[i]) { console.error(`::error::${next} is below the registry latest, ${current}.`); process.exit(1); }
+            }
+          ' "$current" "$VERSION"
 
       # Publishes the attested tarballs themselves - the same bytes the GitHub Release carries -
       # in dependency order. A version already on the registry is skipped, so a run that failed
@@ -283,14 +360,14 @@ jobs:
           done < release/publish-order.txt
 
   github-release:
-    needs: [version, pack, publish-npm]
+    needs: [version, attest, publish-npm]
     # After npm, so the release never announces packages npm refused; still runs when npm
     # publishing is switched off.
-    if: ${{ !cancelled() && needs.pack.result == 'success' && (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.attest.result == 'success' && (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped') }}
     runs-on: ubuntu-24.04 # only needs the gh CLI (preinstalled)
     environment: release
     permissions:
-      contents: write # create the GitHub Release
+      contents: write # create the tag and the GitHub Release
     steps:
       - name: Download the release packages
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -298,11 +375,13 @@ jobs:
           name: release-packages
           path: release
 
-      - name: Create GitHub Release
+      # Creates the tag on this run's commit - the one built, attested and published - along with
+      # the release.
+      - name: Create the tag and GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.version.outputs.tag }}
           VERSION: ${{ needs.version.outputs.version }}
           PRERELEASE: ${{ needs.version.outputs.prerelease }}
           PUBLISHED: ${{ needs.publish-npm.result }}
@@ -321,6 +400,7 @@ jobs:
             where="Not published to npm by this release; install a tarball below with \`npm install <file>\`."
           fi
           gh release create "$TAG" release/packages/* \
+            --target "$GITHUB_SHA" \
             --title "hkdfguard-node $VERSION" \
             --notes "Every @runsecure/hkdfguard-* package at \`$VERSION\`. $where The attached tarballs are exactly what was published, with their SHA-256s and build-provenance attestations (\`gh attestation verify <file> --repo $REPOSITORY\`)." \
             --generate-notes "${extra[@]}" --repo "$REPOSITORY"

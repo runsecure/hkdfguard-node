@@ -46,8 +46,10 @@ export function mountPathOr(options: VaultRequestOptions | undefined, defaultMou
 }
 
 /**
- * `value` as one path segment: everything but A-Z, a-z, 0-9, '-', '_', '.' and '~' percent-encoded
- * as UTF-8, '/' included.
+ * `value` escaped for a path placeholder that may span segments - a KV or cubbyhole secret's `path`,
+ * or a mount path, which may be nested: everything but A-Z, a-z, 0-9, '-', '_', '.' and '~'
+ * percent-encoded as UTF-8, '/' included. Vault decodes a '%2F' back to '/', so the value's own
+ * '/'s still separate segments there; a '.' or '..' segment is refused.
  * @throws TypeError value isn't a string, number or boolean
  */
 export function escapePathSegment(value: string | number | boolean): string {
@@ -60,6 +62,24 @@ export function escapePathSegment(value: string | number | boolean): string {
     escaped += b < 0x80 && UNRESERVED.test(c) ? c : `%${b.toString(16).toUpperCase().padStart(2, '0')}`;
   }
   return escaped;
+}
+
+/**
+ * `value` escaped for a path placeholder that names one item - a transit key, a role, a user name -
+ * as {@link escapePathSegment} escapes it, refusing a '/' (or an already escaped '%2F') in it. Vault
+ * decodes '%2F' back to '/' before routing, so a name holding one would reach a sibling endpoint:
+ * the key name `victim/rotate` would rotate the key `victim`. The value isn't quoted in the error.
+ * @param parameter the placeholder's name, for the error
+ * @throws TypeError value isn't a string, number or boolean
+ * @throws InvalidArgumentError value holds '/' or '%2F', or is a '.' or '..' segment
+ */
+export function escapeSingleSegment(value: string | number | boolean, parameter: string): string {
+  if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') throw new TypeError('A path parameter must be a string.');
+  const text = String(value);
+  if (text.includes('/') || /%2f/i.test(text)) {
+    throw new InvalidArgumentError(`The path parameter ${parameter} names one item, so it may not hold a '/' (or '%2F'); validate names before passing them to the client.`);
+  }
+  return escapePathSegment(value);
 }
 
 /** `options`' query parameters, in a fresh array to add the endpoint's own to. */

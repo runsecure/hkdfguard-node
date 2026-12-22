@@ -659,8 +659,10 @@ const length = await resolver.resolve(template, connectionString);
 ```
 
 `ResolvingProtectedCacheCollection` is a `ProtectedCacheCollection` that resolves the templates its
-sources hold, on their first lookup, and caches each result encrypted under the key ring, so anything
-that reads a cache reads resolved templates. See
+template sources hold, on their first lookup, and caches each result encrypted under the key ring, so
+anything that reads a cache reads resolved templates. Only a source added with `addTemplateSource`
+holds templates: one added with `add`, such as a shared secret store, has its values returned as
+stored. See
 [Resolve configuration templates](docs/how-to/resolve-configuration-templates.md).
 
 ## Opening a certificate from a store, a provider or a file
@@ -809,32 +811,42 @@ C toolchain. GitHub's runners have no HkdfGuard native library, so the native ro
 reported as skipped there; a self-hosted runner with a provisioned test service runs them too. No
 secrets, no write permissions.
 
-Every package is released together, at one version, by one tag:
+Every package is released together, at one version. A release is started by hand from `main`,
+never by pushing a tag:
 
 ```sh
 node scripts/set-version.mjs 0.2.0 && npm install   # every package, and every pin between them
-git commit -am "Release 0.2.0"
-git tag v0.2.0 && git push origin main v0.2.0
+git commit -am "Release 0.2.0"                      # then merge it to main
+gh workflow run release.yml --ref main -f version=0.2.0
 ```
 
 The **Release** workflow (`release.yml`) then:
 
-1. **version**: refuses a tag whose commit isn't on `main`, so a tag pushed on an unmerged commit
-   releases nothing; then checks the tag (`scripts/release-tag.sh`), refusing it unless every
-   package and every reference between them is already at that version.
+1. **version**: requires `main`; checks the version (`scripts/release-tag.sh`), refusing it unless
+   every package and every reference between them is already at it; and refuses a version whose
+   tag already exists.
 2. **build**: the same `build.yml` CI runs, on every OS.
-3. **pack**: packs every published package once, from the tagged commit, and attests the
-   tarballs' build provenance (`gh attestation verify <file> --repo runsecure/hkdfguard-node`).
-   It runs in the `release` environment, so nothing is attested until its reviewers approve.
-4. **publish-npm**: publishes exactly those tarballs to npm with **provenance** - a
-   Sigstore-signed statement of the repository, workflow and commit each was built from, which
-   `npm audit signatures` verifies - through npm **trusted publishing**, so no long-lived npm token
-   is stored. It runs in the `release` environment, and only once the repository variable
-   `HKDFGUARD_PUBLISH_NPM` is `true`. A pre-release suffix (`v1.0.0-rc.1`) goes to the `next`
-   dist-tag.
-5. **github-release**: creates the GitHub Release with the tarballs and their SHA-256s, in the
-   `release` environment too. Versions
-   `0.x`, and any with a pre-release suffix, are published as GitHub pre-releases.
+3. **pack**: builds and packs every published package once, from that commit, recording each
+   tarball's SHA-256. It has no signing rights, so nothing that runs from the lockfile can mint a
+   token.
+4. **attest**: checks each tarball against its SHA-256 and attests its build provenance
+   (`gh attestation verify <file> --repo runsecure/hkdfguard-node`), in the `release`
+   environment, so nothing is attested until its reviewers approve.
+5. **publish-npm**: checks the tarballs again and publishes exactly those to npm with
+   **provenance** - a Sigstore-signed statement of the repository, workflow and commit each was
+   built from, which `npm audit signatures` verifies - through npm **trusted publishing**, so no
+   long-lived npm token is stored. It runs in the `release` environment, and only once the
+   repository variable `HKDFGUARD_PUBLISH_NPM` is `true`. A pre-release suffix (`1.0.0-rc.1`)
+   goes to the `next` dist-tag, and `latest` never moves to a lower version.
+6. **github-release**: creates the tag `v<version>` on that commit, and the GitHub Release with
+   the tarballs and their SHA-256s, in the `release` environment too. Versions `0.x`, and any with
+   a pre-release suffix, are published as GitHub pre-releases.
+
+What keeps a release to reviewed code is set in GitHub, not in the workflow, which anyone who can
+push a branch can edit. The `release` environment allows only the `main` branch, needs reviewers,
+prevents self-review, and doesn't let administrators bypass it. A tag ruleset on `v*` restricts who
+can create tags. npm's trusted publisher for each package names that environment, so a run of an
+edited workflow from another branch can't publish.
 
 npm has no author signing like Authenticode; provenance, the registry's own signature and the
 GitHub attestation are how a package's origin is proved. Nothing shipped is a binary - the add-ons

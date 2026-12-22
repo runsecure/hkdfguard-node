@@ -32,7 +32,7 @@ was run on Windows or macOS, and the C add-ons were not fuzzed.
 
 ### M1. Every value in a `ResolvingProtectedCacheCollection` is treated as a template
 
-- [ ] Fixed
+- [x] Fixed (2026-12-22, phase 1 of the remediation plan; not yet committed): `add` is plain, `addTemplateSource` resolves, as in .NET.
 
 **Where:** `packages/integration-configurationresolver/src/resolvingcollection.ts`, `#locate`
 (lines 194–221) and `#resolve` (236–273).
@@ -87,7 +87,7 @@ nothing.
 ### M2. The release "tag must be on main" check runs from the tagged commit
 
 - [ ] GitHub settings checked
-- [ ] Fixed or accepted
+- [x] Fixed or accepted (2026-12-22, phase 1 of the remediation plan; not yet committed): releases run from `main` by `workflow_dispatch`, and the workflow creates the tag. Still depends on the settings above.
 
 **Where:** `.github/workflows/release.yml`: trigger `push: tags: "v*.*.*"` (lines 75–78), the check
 (119–135), `environment: release` (164, 241, 291), header note (69–70).
@@ -129,6 +129,10 @@ provenance.
    can then create the tag itself.
 
 **Related (part of M2):**
+
+The stale `NPM_TOKEN` comment in `configure-trusted-publishing.sh` is corrected, `latest` can no
+longer move to a lower version, and H9's job split is in (2026-12-22, phase 1 of the remediation plan; not yet committed). The two boxes below still need
+the settings checked.
 - [ ] **Leftover npm token.** `scripts/configure-trusted-publishing.sh:9-11` still says "the first
   release publishes with the release environment's NPM_TOKEN secret; delete the secret and its token
   once this script has run". `release.yml` up to `5d4e4fe` (2026-12-09) used
@@ -148,8 +152,8 @@ provenance.
 
 ### LM1. One certificate's bytes parse as two different certificates
 
-- [ ] Fixed in options-certificate
-- [ ] Fixed in integration-hashicorpvault
+- [x] Fixed in options-certificate (2026-12-22, phase 1 of the remediation plan; not yet committed). Not refused: wrapped as PEM, the outer certificate parses the same in both readers.
+- [x] Fixed in integration-hashicorpvault (2026-12-22, phase 1 of the remediation plan; not yet committed). Tested end to end: the hidden CA is no longer trusted.
 
 **Where:** `packages/options-certificate/src/x509.ts:24-32`.
 
@@ -216,7 +220,7 @@ do.
 
 ### LM2. A `/` in a generated Vault method's path parameter reaches a sibling endpoint
 
-- [ ] Fixed
+- [x] Fixed (2026-12-22, phase 1 of the remediation plan; not yet committed): `escapeSingleSegment` for every parameter but `path` and the mount path.
 
 **Where:** `packages/integration-hashicorpvault/src/sender.ts:53-63` (`escapePathSegment`), used by
 every generated method, e.g. `generated/secrets-api.ts` `'/v1/transit/keys/' + escapePathSegment(name)`.
@@ -379,7 +383,7 @@ Also correct the doc comment at lines 368–370.
 
 ### L6. `invalidate` on a resolving collection misses other spellings of the name
 
-- [ ] Fixed
+- [x] Fixed (2026-12-22, phase 1 of the remediation plan; not yet committed): every spelling is forgotten, and at most eight are kept.
 
 **Where:** `packages/integration-configurationresolver/src/resolvingcollection.ts`: `storeKey`
 (line 299), `#plain` (80), `invalidate` (136–141).
@@ -658,7 +662,7 @@ Not vulnerabilities on their own. Listed roughly by value.
 
   Any `napi_external` is accepted and cast. Only code already in the process can reach this. Use
   `napi_type_tag_object` and `napi_check_object_type_tag`.
-- [ ] **H11. native-interop ships its provisioning scripts.** `packages/native-interop/package.json`
+- [x] **H11. native-interop ships its provisioning scripts.** Fixed (2026-12-22, phase 1 of the remediation plan; not yet committed), and `scripts/check.sh` refuses a package that ships one. `packages/native-interop/package.json`
   `"files"` includes `"scripts"`, so the provisioning scripts (run with `sudo` or elevated) land in
   every consumer's `node_modules`. Narrow it to `"scripts/build-addon.js"`, or move the provisioning
   scripts out of the package.
@@ -738,7 +742,7 @@ Not vulnerabilities on their own. Listed roughly by value.
   - Vault argument errors quote caller input in full (`sender.ts:56, 95, 98`).
     `StaticVaultToken.protect` has no length cap (`token.ts:132-137`).
   - `scripts/check.sh:51-75` hard-codes the packages whose tarballs it checks, while
-    `release.yml:207` publishes every non-private workspace. Derive both lists the same way.
+    `release.yml:207` publishes every non-private workspace. Derive both lists the same way. **Fixed (2026-12-22, phase 1 of the remediation plan; not yet committed).**
   - The generator emits `value.constructor !== undefined` for a spec property named `constructor`,
     which is always true.
   - Stale names in comments: `src/trustedkeyfile.ts` in the securefile C header;

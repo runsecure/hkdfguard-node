@@ -168,6 +168,31 @@ unchanged; the repository's compatibility corpora check it.
 - **An escaped item in a template now always reads as literal text.** In a template source,
   `$${name}` reads as `${name}`. A value whose only items were escaped was returned with the `$$`
   still in it, because it wasn't run through the resolver; now it is.
+- **Only a template source's values are templates (breaking).** `ResolvingProtectedCacheCollection`
+  read every value from every source as a template, so whoever could write any one value could
+  name, and read through it, any secret the application could. A secret that merely held `${...}`,
+  such as a generated password, was rewritten, and part of it was sent to the sources as a lookup
+  name. Now `add(source)` registers a plain source, whose values are returned exactly as stored and
+  never looked into. The new `addTemplateSource(source)` registers one whose values may be
+  templates. Both kinds answer names and supply a template's items. This is .NET's split. Move
+  each source that holds templates to `addTemplateSource`.
+- **A certificate's bytes are read as one certificate.** node:crypto's `X509Certificate` reads a PEM
+  block before DER, so a DER certificate holding another certificate's PEM text, in an extension's
+  value say, parsed there as that other certificate. The certificate options loader took the
+  subject and validity from the outer certificate but the public key, chain and key match from the
+  hidden one. The Vault client trusted the hidden one as a trust store's CA. Both now hand
+  node:crypto each certificate as a PEM block of its own, and refuse one whose parse doesn't encode
+  to exactly the bytes given.
+- **A Vault name can no longer reach a sibling endpoint.** A generated method escaped a `/` in a
+  path parameter as `%2F`, which Vault decodes back before routing, so
+  `transitCreateKey('victim/rotate', {})` rotated the key `victim`. A parameter that names one item
+  (a key, a role, a user name) now refuses `/` and `%2F` with `InvalidArgumentError`, sending
+  nothing. A KV or cubbyhole secret's `path`, and `mountPath`, still keep theirs.
+- **`invalidate` on a resolving collection forgets every spelling of a name.** Names are matched
+  exactly, but most sources ignore ASCII case, so `conn` and `CONN` were cached apart and
+  `invalidate('conn')` left `CONN`'s old value in place. It now forgets every spelling that differs
+  only in ASCII case. At most eight spellings of one name are kept, the oldest forgotten first,
+  so lookups can't cache one template once per spelling.
 
 ### Telemetry and logging
 
@@ -197,3 +222,5 @@ unchanged; the repository's compatibility corpora check it.
 4. In the pipeline, replace `AesGcmPipelineDataProtector` with `PipelineDataProtector`, and emit
    the host's `KeyFiles` entry with the algorithm (see [Deliver a DEK](how-to/deliver-a-dek.md)).
 5. If you used a cloud KMS key wrapper, deliver the DEK to the host's `hkdfguard wrap` instead.
+6. In a `ResolvingProtectedCacheCollection`, add each source whose values are templates with
+   `addTemplateSource` instead of `add`. A source added with `add` now returns its values as stored.

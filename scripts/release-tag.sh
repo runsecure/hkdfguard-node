@@ -10,7 +10,8 @@
 # Every package is released together, at one version, by one tag: vMAJOR.MINOR.PATCH[-suffix].
 # The tag is refused unless every published package's package.json already has that version, and
 # every reference between them pins exactly that version - otherwise a consumer would install a
-# mix of releases. scripts/set-version.mjs makes both true; commit its result, then tag.
+# mix of releases. scripts/set-version.mjs makes both true; commit its result, merge it to main, and
+# run the release workflow with the version: it calls this with the tag it will create.
 #
 # Usage: scripts/release-tag.sh <tag>
 

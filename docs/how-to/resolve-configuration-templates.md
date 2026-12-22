@@ -53,10 +53,11 @@ The resolver looks up only the keys the reader read from the template. Read the 
 trusted source, since it decides which secrets are revealed. Write `$${name}` for the literal text
 `${name}`.
 
-In a `ResolvingProtectedCacheCollection`, an escaped item reads as literal text whether or not the
-value also holds items: `pa$${ss}word` reads as `pa${ss}word`, and nothing is looked up. A value
+In a `ResolvingProtectedCacheCollection`'s template source, an escaped item reads as literal text
+whether or not the value also holds items: `pa$${ss}word` reads as `pa${ss}word`, and nothing is looked up. A value
 holding the escaped start sequence (`$${` with the default token) is run through the resolver even
-when it has no items, so the escape is removed there too.
+when it has no items, so the escape is removed there too. A value from a source added with `add` is
+returned as stored, escape included.
 
 A missing value rejects with `ConfigurationKeyError`, whose `error` is `ConfigurationKeyErrorCode.notFound`,
 and a destination that is too small rejects with `DestinationTooSmallError`. A cache's own error, such
@@ -110,10 +111,17 @@ const resolver = new ConfigurationItemResolver(token, reader, [new ProtectedCach
 ## 4. Keep templates in the caches themselves
 
 `ResolvingProtectedCacheCollection` resolves templates for you, on lookup. It works like
-`ProtectedCacheCollection`: you add sources, and it checks them in order. When the value it finds
-holds items, it resolves them from the same sources, encrypts the result under your key ring, and
-caches it. Later lookups only decrypt the cached result. A value without items is answered by its
-source, unchanged.
+`ProtectedCacheCollection`: you add sources, and it checks them in order. You add each source one
+of two ways:
+
+- `addTemplateSource(source)`: its values may be templates. When the value it finds there holds
+  items, the collection resolves them from every source, encrypts the result under your key ring,
+  and caches it. Later lookups only decrypt the cached result.
+- `add(source)`: its values are never templates. A value is answered exactly as stored, even one that
+  holds `${...}`, and nothing it names is looked up.
+
+Both kinds answer names, and both supply the values a template's items name. A value without items is
+answered by its source, unchanged.
 
 Because the collection is itself a `ProtectedReadOnlyCache`, anything that reads a cache can read
 resolved templates without knowing they were templates:
@@ -124,7 +132,8 @@ import { ResolvingProtectedCacheCollection } from '@runsecure/hkdfguard-integrat
 // ring is your application's key ring. local holds, say, the encrypted value
 // "Host=db.internal;Username=${app-config#user};Password=${app-config#password}"
 // under the name "orders.connection-string"; vault is a HashiCorpVaultSecretCache.
-const secrets = new ResolvingProtectedCacheCollection(ring).add(local).add(vault);
+// Only local, written by your deployment pipeline, holds templates.
+const secrets = new ResolvingProtectedCacheCollection(ring).addTemplateSource(local).add(vault);
 
 const connectionString = new Uint8Array((await secrets.maxDecryptedLength('orders.connection-string')) ?? 0);
 const length = await secrets.decrypt('orders.connection-string', connectionString);
@@ -134,11 +143,15 @@ Items can also come from value providers that are asked after every source, for 
 secret:
 
 ```ts
-const secrets = new ResolvingProtectedCacheCollection(ring).add(local).add(vault).addValueProvider(mySettingsProvider);
+const secrets = new ResolvingProtectedCacheCollection(ring).addTemplateSource(local).add(vault).addValueProvider(mySettingsProvider);
 ```
 
-> **Security:** Any value in any source that holds `${...}` is a template, and a template can name
-> any value in any source. Add only sources you trust as much as the secrets they can reach.
+> **Security:** A template can name any value in any source, so whoever can write a template can
+> read, through your application, every secret it can read. Add a source with `addTemplateSource`
+> only when everyone who can write to it is trusted with all of those secrets: your application's
+> own configuration, say. Add a shared secret store, or anything other parties can write, with
+> `add`. Its values are then returned as stored. A generated password that happens to contain
+> `${...}` is neither rewritten nor used as a lookup name, and it is never turned into a string.
 
 Some things to know:
 
@@ -155,7 +168,10 @@ Some things to know:
   than reporting the template's name missing. A template that resolves to nothing is reported
   missing, as an empty value can't be cached.
 - **Names match exactly**, as the sources' own names may. The collection keeps `Db` and `db` apart,
-  even though HkdfGuard's caches otherwise ignore ASCII case.
+  even though HkdfGuard's caches otherwise ignore ASCII case. `invalidate(name)` forgets every
+  spelling that differs only in ASCII case, so `invalidate('conn')` also forgets `CONN`. At most
+  eight spellings of one name are kept at once; a ninth makes the oldest be resolved again on its
+  next lookup.
 - **Resolved values are capped** at `maxResolvedLength` bytes, 1 MiB by default. A longer one rejects
   with `ResolvedValueTooLongError`. Set it, and the token, with the options
   `new ResolvingProtectedCacheCollection(ring, { token, maxResolvedLength })`.

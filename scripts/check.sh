@@ -47,33 +47,20 @@ command -v npm >/dev/null || die "npm is not on PATH"
 npm_major="$(npm --version | cut -d. -f1)"
 [[ ${npm_major} -ge 10 ]] || die "npm 10 or later is required (this is $(npm --version)); run: npx -y -p node@22 -p npm@10 -c scripts/check.sh"
 
-# Every published package, in dependency order.
-readonly PUBLISHED_PACKAGES=(
-    packages/diagnostics
-    packages/abstractions
-    packages/securefile
-    packages/cryptoprovider-managed
-    packages/native-interop
-    packages/native
-    packages/integration-hashicorpvault
-    packages/dek
-    packages/cache
-    packages/cache-awssecretsmanager
-    packages/cache-azurekeyvault
-    packages/cache-googlesecretmanager
-    packages/cache-hashicorpvault
-    packages/cache-jsonsecretsfile
-    packages/pipeline
-    packages/pipeline-hashicorpvault
-    packages/pipeline-awssecretsmanager
-    packages/pipeline-azurekeyvault
-    packages/pipeline-googlesecretmanager
-    packages/encryptedconfig
-    packages/integration-configurationresolver
-    packages/options-certificate
-)
-# Tested, never published: the end-to-end tests across the packages over the native library.
-readonly TEST_ONLY_PACKAGES=(packages/integration)
+# Every published package - each workspace that isn't private - in the workspace order, which is
+# dependency order: the same list release.yml packs and publishes, found the same way.
+# (A read loop, not mapfile: macOS's bash is 3.2.)
+PUBLISHED_PACKAGES=()
+while IFS= read -r workspace; do PUBLISHED_PACKAGES+=("${workspace}"); done \
+    < <(node -p 'require("./package.json").workspaces.filter((w) => !require(`./${w}/package.json`).private).join("\n")')
+readonly PUBLISHED_PACKAGES
+# Tested, never published: each private workspace with tests (the end-to-end tests across the
+# packages over the native library).
+TEST_ONLY_PACKAGES=()
+while IFS= read -r workspace; do TEST_ONLY_PACKAGES+=("${workspace}"); done \
+    < <(node -p 'require("./package.json").workspaces.filter((w) => { const j = require(`./${w}/package.json`); return j.private && j.scripts?.test; }).join("\n")')
+readonly TEST_ONLY_PACKAGES
+[[ ${#PUBLISHED_PACKAGES[@]} -gt 0 ]] || die "found no published packages in package.json's workspaces"
 packages=("$@")
 [[ ${#packages[@]} -gt 0 ]] || packages=("${PUBLISHED_PACKAGES[@]}" "${TEST_ONLY_PACKAGES[@]}")
 for package in "${packages[@]}"; do
@@ -137,6 +124,8 @@ for package in "${PUBLISHED_PACKAGES[@]}"; do
             if (/\.test(-support)?\./.test(path)) problems.push(`ships test file ${path}`);
             if (path.endsWith(".ts") && !path.endsWith(".d.ts")) problems.push(`ships TypeScript source ${path}`);
             if (path.startsWith("build/")) problems.push(`ships compiled add-on output ${path}`);
+            // The test-host provisioning scripts run as root or elevated: they stay in the repository.
+            if (/^scripts\/provision-/.test(path)) problems.push(`ships provisioning script ${path}`);
         }
         if (problems.length > 0) { console.error(`${name}:\n  ${problems.join("\n  ")}`); process.exit(1); }
         console.log(`${name}: ${paths.length} files`);

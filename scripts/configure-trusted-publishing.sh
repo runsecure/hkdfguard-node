@@ -6,10 +6,11 @@
 # provenance to what it publishes. See the header of .github/workflows/release.yml.
 #
 # Run it once per package, after that package's first version is on the registry - npm can't
-# configure trusted publishing for a package that doesn't exist yet (the first release publishes
-# with the release environment's NPM_TOKEN secret; delete the secret and its token once this script
-# has run). A package that already has a trusted publisher is left alone, so it's safe to re-run
-# after adding a package. npm allows one trusted publisher per package; to change one, revoke it
+# configure trusted publishing for a package that doesn't exist yet. A new package's first version
+# is staged from a maintainer's machine (`npm stage publish`, approved with 2FA; see release.yml's
+# header): no npm token is stored for the release, and none should exist. Once this script has run,
+# set each package to disallow publishing with tokens. A package that already has a trusted
+# publisher is left alone, so it's safe to re-run after adding a package. npm allows one trusted publisher per package; to change one, revoke it
 # first (npm trust list <package>, npm trust revoke --id <id> <package>).
 #
 # Needs npm 11.15.0 or later, logged in (npm login) as an account with write access to the

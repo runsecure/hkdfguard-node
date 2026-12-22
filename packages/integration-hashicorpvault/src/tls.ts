@@ -413,12 +413,25 @@ function pemCertificates(pem: Buffer, what: string): string[] {
   });
 }
 
+// One DER certificate as node:crypto parses it. X509Certificate reads PEM before DER, so raw DER
+// holding another certificate's PEM text (in an extension's value, say) would parse as that other
+// certificate: it is handed the DER as a PEM block of its own, and what it parses must encode to
+// exactly `der`.
 function toCertificate(der: Buffer, what: string): X509Certificate {
+  let certificate: X509Certificate;
   try {
-    return new X509Certificate(der);
+    certificate = new X509Certificate(certificatePem(der));
   } catch {
     throw new InvalidArgumentError(`The ${what} holds a certificate that can't be parsed.`);
   }
+  if (!certificate.raw.equals(der)) throw new InvalidArgumentError(`The ${what} holds a certificate that isn't exactly one DER certificate.`);
+  return certificate;
+}
+
+// `der` as a CERTIFICATE PEM block, base64 in lines of 64.
+function certificatePem(der: Buffer): string {
+  const body = der.toString('base64').replace(/.{64}/g, '$&\n').replace(/\n$/, '');
+  return `-----BEGIN CERTIFICATE-----\n${body}\n-----END CERTIFICATE-----\n`;
 }
 
 const BASE64 = Buffer.from('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/', 'latin1');

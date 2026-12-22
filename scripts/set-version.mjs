@@ -42,4 +42,4 @@ for (const file of files) {
     console.log(`updated ${file.slice(root.length + 1)}`);
   }
 }
-console.log(`\nEvery published package is now ${version}. Next: npm install, commit, git tag v${version}.`);
+console.log(`\nEvery published package is now ${version}. Next: npm install, commit and merge to main, then gh workflow run release.yml --ref main -f version=${version}.`);
