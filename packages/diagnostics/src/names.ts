@@ -10,6 +10,8 @@ export const SpanNames = {
     decrypt: 'hkdfguard.cache.decrypt',
     /** A cache over a remote secret store fetching one secret on a miss. */
     populate: 'hkdfguard.cache.populate',
+    /** A ProtectedCache re-encrypting what it holds under the key a rotation made current. */
+    reEncrypt: 'hkdfguard.cache.re_encrypt',
   },
   dataProtection: {
     protectorEncrypt: 'hkdfguard.data_protection.protector.encrypt',
@@ -25,10 +27,9 @@ export const SpanNames = {
     formatProviderParse: 'hkdfguard.data_protection.format.parse',
     formatProviderGetMaxDecryptedLength: 'hkdfguard.data_protection.format.get_max_decrypted_length',
   },
-  cryptoProviderAesGcm256: {
-    encrypt: 'hkdfguard.crypto_provider_aes_gcm256.encrypt',
-    decrypt: 'hkdfguard.crypto_provider_aes_gcm256.decrypt',
-    backgroundRefresh: 'hkdfguard.crypto_provider_aes_gcm256.background_refresh',
+  cryptoProviderManaged: {
+    encrypt: 'hkdfguard.crypto_provider_managed.encrypt',
+    decrypt: 'hkdfguard.crypto_provider_managed.decrypt',
   },
   encryptedConfiguration: {
     decrypt: 'hkdfguard.encrypted_configuration.decrypt',
@@ -52,7 +53,18 @@ export const AttributeNames = {
   result: 'hkdfguard.result',
   encryptionCount: 'hkdfguard.encryption_count',
   encryptionLimit: 'hkdfguard.encryption_limit',
-  consecutiveFailures: 'hkdfguard.consecutive_failures',
+  /** The AEAD a key is used with, by its AeadAlgorithm name ("Aes256Gcm", "ChaCha20Poly1305"). */
+  algorithm: 'hkdfguard.algorithm',
+  /** What started an ephemeral-key rotation: {@link RotationTriggers}. */
+  trigger: 'hkdfguard.trigger',
+} as const;
+
+/** Values for {@link AttributeNames.trigger}. */
+export const RotationTriggers = {
+  /** The ring's rotation interval elapsed. */
+  schedule: 'schedule',
+  /** The current ephemeral key could no longer encrypt: its encryption budget or the native policy's age limit. */
+  limit: 'limit',
 } as const;
 
 /** Values for {@link AttributeNames.result}. */
@@ -77,13 +89,6 @@ export const EventNames = {
    * carries {@link AttributeNames.encryptionCount} and {@link AttributeNames.encryptionLimit}.
    */
   encryptionBudgetWarning: 'hkdfguard.encryption_budget_warning',
-
-  /**
-   * Raised on the background-refresh span whose failure reached the configured consecutive-failure
-   * limit: the provider has zeroed its key and suspended encrypt/decrypt until a refresh succeeds.
-   * Carries {@link AttributeNames.consecutiveFailures}.
-   */
-  keyAccessSuspended: 'hkdfguard.key_access_suspended',
 } as const;
 
 /** Metric instrument names, following the same `hkdfguard.<component>.<noun>` convention. */

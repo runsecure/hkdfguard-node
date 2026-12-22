@@ -75,8 +75,8 @@ describe('trusted file contents', () => {
   });
 
   it('applies none of a key file\'s rules', () => {
-    // readTrustedKeyFile refuses exactly 32 bytes as a probable plaintext key; a trusted file leaves
-    // its contents to its caller.
+    // The native library refuses a 32-byte key file as a probable plaintext key; a trusted file
+    // leaves its contents to its caller.
     const contents = random(32);
     assert.deepEqual(readBytes(contents), contents);
   });
@@ -171,7 +171,7 @@ describe('readTrustedFile, real files', { skip: !isWindows && !isUnix && 'Window
   it('reads a file through either form with the user trusted, contents unchecked', async (t) => {
     const directory = trustedDirectory(t);
     if (directory === undefined) return;
-    const contents = random(32); // a key file's size: refused by readTrustedKeyFile, not here
+    const contents = random(32); // a key file's size: refused by the native library as a key file, not here
     const path = join(directory, 'secret.enc');
     writeFileSync(path, contents);
 

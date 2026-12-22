@@ -6,7 +6,7 @@ import {
 } from '@runsecure/hkdfguard-abstractions';
 import { HkdfGuardTelemetry, MetricNames } from '@runsecure/hkdfguard-diagnostics';
 import { KeyRing } from '@runsecure/hkdfguard-dek';
-import { capturingLogger, FakeKeyWrapper, RecordingFactory, RecordingKey, useMetricRecorder } from '@runsecure/hkdfguard-test-support';
+import { capturingLogger, RecordingFactory, RecordingKey, useMetricRecorder } from '@runsecure/hkdfguard-test-support';
 import { cacheEntriesForTests, ProtectedCache, ReadOnlyProtectedCache } from './cache.js';
 import { ProtectedCacheCollection } from './collection.js';
 import { EmptyValueError, type CacheSource } from './store.js';
@@ -22,6 +22,17 @@ function ringWith(...versions: number[]): { ring: KeyRing; keys: Map<number, Rec
     keys.set(v, key);
   }
   return { ring, keys };
+}
+
+/** A ring that never calls rotation callbacks: a ProtectedCache on it keeps values under their old key. */
+class QuietRing extends KeyRing {
+  override addRotationCallback(): void {}
+}
+
+function quietRingWith(...versions: number[]): { ring: KeyRing } {
+  const ring = new QuietRing();
+  for (const v of versions) ring.add(v, new RecordingKey());
+  return { ring };
 }
 
 const newCache = (options = {}) => new ProtectedCache(ringWith(1).ring, options);
@@ -181,7 +192,7 @@ describe('expiry with key retirement', () => {
   }
 
   it('treats a value under a retired key as missing, and lets add store the name again', async () => {
-    const { ring } = ringWith(1);
+    const { ring } = quietRingWith(1);
     const cache = new ProtectedCache(ring);
     cache.add('item', utf8('old'));
     await rotateAndRetire(ring);
@@ -196,7 +207,7 @@ describe('expiry with key retirement', () => {
   });
 
   it('lets add replace an expired value without first reading it', async () => {
-    const { ring } = ringWith(1);
+    const { ring } = quietRingWith(1);
     const cache = new ProtectedCache(ring);
     cache.add('item', utf8('old'));
     await rotateAndRetire(ring);
@@ -205,7 +216,7 @@ describe('expiry with key retirement', () => {
   });
 
   it('fetches a value under a retired key again, under the current key', async () => {
-    const { ring } = ringWith(1);
+    const { ring } = quietRingWith(1);
     const source = new FakeSource({ db: 'secret' });
     const cache = new ProtectedCache(ring, { source });
     assert.equal(await get(cache, 'db'), 'secret');
@@ -244,6 +255,62 @@ describe('expiry with key retirement', () => {
     assert.equal(await get(cache, 'db'), 'secret');
     assert.equal(source.fetches, 2);
     await ring.close();
+  });
+});
+
+describe('re-encryption on rotation', () => {
+  it('re-encrypts every value under the new key while the old one still decrypts, so values outlive it', async () => {
+    const { ring, keys } = ringWith(1);
+    const cache = new ProtectedCache(ring);
+    cache.add('first', utf8('one'));
+    cache.add('Second', utf8('two'));
+    const next = new RecordingKey();
+    ring.add(2, next);
+    assert.deepEqual([...cacheEntriesForTests(cache).values()].map((e) => e.keyVersion), [2, 2]);
+    assert.equal(keys.get(1)!.decryptAads.length, 2);
+    assert.deepEqual(next.encryptAads, [cacheAad('FIRST'), cacheAad('SECOND')]);
+    assert.equal(await ring.remove(1), true);
+    assert.equal(await get(cache, 'first'), 'one');
+    assert.equal(await get(cache, 'second'), 'two');
+  });
+
+  it('survives many rotations and retirements', async () => {
+    const { ring } = ringWith(1);
+    const cache = new ProtectedCache(ring);
+    cache.add('item', utf8('value'));
+    for (let v = 2; v <= 6; v++) {
+      ring.add(v, new RecordingKey());
+      await ring.remove(v - 1);
+    }
+    assert.equal(await get(cache, 'item'), 'value');
+  });
+
+  it('leaves values under the current key alone, and is not triggered by an older version', () => {
+    const { ring } = ringWith(2);
+    const cache = new ProtectedCache(ring);
+    cache.add('item', utf8('value'));
+    const before = cacheEntriesForTests(cache).get('ITEM');
+    ring.add(1, new RecordingKey());
+    assert.equal(cacheEntriesForTests(cache).get('ITEM'), before);
+  });
+
+  it('logs a value it cannot re-encrypt, which keeps its old key', async () => {
+    const { ring, keys } = ringWith(1);
+    const { logger, withEventId } = capturingLogger();
+    const cache = new ProtectedCache(ring, { logger });
+    cache.add('good', utf8('fine'));
+    cache.add('bad', utf8('broken'));
+    const entries = cacheEntriesForTests(cache);
+    const bad = entries.get('BAD')!;
+    const tampered = Uint8Array.from(bad.value);
+    tampered[0] = tampered[0] === 0x41 ? 0x42 : 0x41;
+    entries.set('BAD', { ...bad, value: tampered });
+    ring.add(2, new RecordingKey());
+    assert.equal(entries.get('GOOD')!.keyVersion, 2);
+    assert.equal(entries.get('BAD')!.keyVersion, 1);
+    assert.equal(withEventId(2).length, 1);
+    assert.match(withEventId(2)[0]!.message, /hkdfguard\.cache\.re_encrypt failed/);
+    assert.ok(keys.get(1));
   });
 });
 

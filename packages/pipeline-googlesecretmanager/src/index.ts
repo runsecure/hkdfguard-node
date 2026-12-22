@@ -9,7 +9,7 @@
  * holding a JSON object is read by key too ("db-login#password"). No key ring is involved.
  *
  * ```ts
- * import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-aesgcm256';
+ * import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
  * import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
  * import { GoogleSecretManagerSecretPipelineWriter } from '@runsecure/hkdfguard-pipeline-googlesecretmanager';
  *

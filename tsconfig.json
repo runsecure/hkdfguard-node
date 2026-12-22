@@ -14,22 +14,10 @@
       "path": "packages/securefile"
     },
     {
-      "path": "packages/keywrapping-native-v1"
-    },
-    {
-      "path": "packages/keywrapping-awskms"
-    },
-    {
-      "path": "packages/keywrapping-azurekeyvault"
-    },
-    {
-      "path": "packages/keywrapping-googlekms"
+      "path": "packages/native-interop"
     },
     {
       "path": "packages/integration-hashicorpvault"
-    },
-    {
-      "path": "packages/keywrapping-hashicorpvault"
     },
     {
       "path": "packages/dek"
@@ -71,7 +59,7 @@
       "path": "packages/encryptedconfig"
     },
     {
-      "path": "packages/cryptoprovider-aesgcm256"
+      "path": "packages/cryptoprovider-managed"
     },
     {
       "path": "packages/integration-configurationresolver"

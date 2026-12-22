@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { describe, it, type TestContext } from 'node:test';
 import { ClosedError, HkdfGuardError, InvalidArgumentError, isZero, type PipelineDataProtector } from '@runsecure/hkdfguard-abstractions';
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-aesgcm256';
+import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { decryptPipelineValue, PIPELINE_FORMAT_LIMIT, secretPipelineWriterContract } from '@runsecure/hkdfguard-test-support';
 import { InvalidSecretDataError, PinnedBody, SecretPipelineWriter, SecretsNotFoundError, type SecretRequest } from './index.js';

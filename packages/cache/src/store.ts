@@ -1,5 +1,5 @@
 import {
-  cacheAad, cacheMatchKey, HkdfGuardError, wipe, type KeyRing, type KeyTrackingValue,
+  aeadMaxPlaintextLength, cacheAad, cacheMatchKey, HkdfGuardError, wipe, type KeyRing, type KeyTrackingValue,
 } from '@runsecure/hkdfguard-abstractions';
 import { AttributeNames, HkdfGuardTelemetry, SpanNames } from '@runsecure/hkdfguard-diagnostics';
 
@@ -126,8 +126,43 @@ export class Store {
     return true;
   }
 
-  /** The stored ciphertext's length - an upper bound on the plaintext - or undefined when nothing is stored. */
+  /** An upper bound on the stored value's plaintext, from its length, or undefined when nothing is stored. */
   async maxDecryptedLength(name: string, signal?: AbortSignal): Promise<number | undefined> {
-    return (await this.lookup(name, signal))?.value.length;
+    const entry = await this.lookup(name, signal);
+    return entry === undefined ? undefined : aeadMaxPlaintextLength(entry.value.length);
+  }
+
+  /**
+   * Re-encrypts every entry under a superseded key with the current one, while the old key still
+   * decrypts - called when the ring rotates, so entries outlive their key's retirement. An entry is
+   * replaced only if it is still the one that was read (a write meanwhile wins). One that fails keeps
+   * its old key, and expires when that key is retired. Returns the failures.
+   */
+  reEncryptUnderCurrentKey(): unknown[] {
+    const failures: unknown[] = [];
+    let current: { version: number; key: { encrypt(plaintext: Uint8Array, aad?: Uint8Array): Uint8Array } };
+    try {
+      current = this.ring.getCurrent();
+    } catch (error) {
+      return [error];
+    }
+    for (const [matchKey, entry] of [...this.entries]) {
+      if (entry.keyVersion === current.version) continue;
+      const old = this.ring.tryGet(entry.keyVersion);
+      if (old === undefined) continue; // already retired: the entry has expired
+      // The match key is the name's ASCII-upper-cased form, so its AAD is the name's.
+      const aad = cacheAad(matchKey);
+      const buffer = new Uint8Array(aeadMaxPlaintextLength(entry.value.length));
+      try {
+        const written = old.decrypt(entry.value, buffer, aad);
+        const value = current.key.encrypt(buffer.subarray(0, written), aad);
+        if (this.entries.get(matchKey) === entry) this.entries.set(matchKey, { keyVersion: current.version, value });
+      } catch (error) {
+        failures.push(error);
+      } finally {
+        wipe(buffer);
+      }
+    }
+    return failures;
   }
 }

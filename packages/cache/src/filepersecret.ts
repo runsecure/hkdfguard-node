@@ -1,7 +1,7 @@
 import { statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
-  cacheMatchKey, configurationAad, InvalidArgumentError, wipe, type EncryptedFormatProvider, type KeyRing, type KeyTrackingValue, type ProtectedReadOnlyCache,
+  aeadMaxPlaintextLength, cacheMatchKey, configurationAad, InvalidArgumentError, wipe, type EncryptedFormatProvider, type KeyRing, type KeyTrackingValue, type ProtectedReadOnlyCache,
 } from '@runsecure/hkdfguard-abstractions';
 import { AttributeNames, CacheMetrics, HkdfGuardLog, HkdfGuardTelemetry, Results, SpanNames, type Logger } from '@runsecure/hkdfguard-diagnostics';
 import { KeyFileError, KeyFileTrust, readTrustedFile } from '@runsecure/hkdfguard-securefile';
@@ -154,7 +154,8 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
    * @throws AuthenticationFailedError, KeyFileError, KeyNotFoundError (rejecting) as decrypt, when the file is loaded
    */
   async maxDecryptedLength(name: string, signal?: AbortSignal): Promise<number | undefined> {
-    return (await this.#value(name, signal))?.value.length;
+    const value = await this.#value(name, signal);
+    return value === undefined ? undefined : aeadMaxPlaintextLength(value.value.length);
   }
 
   #decryptValue(name: string, value: KeyTrackingValue, result: Uint8Array): number {
@@ -208,8 +209,7 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
   // Decrypts value once into a buffer that is zeroed at once, so only a value that authenticates
   // under name - and a key version the ring holds - is ever cached.
   #authenticate(name: string, value: KeyTrackingValue): void {
-    // AEAD ciphertext is always at least as long as the plaintext it encloses.
-    const plaintext = new Uint8Array(value.value.length);
+    const plaintext = new Uint8Array(aeadMaxPlaintextLength(value.value.length));
     try {
       this.#decryptValue(name, value, plaintext);
     } finally {

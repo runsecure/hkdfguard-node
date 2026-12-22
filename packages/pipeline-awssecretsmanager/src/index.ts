@@ -9,7 +9,7 @@
  * the one call. Secrets are never listed, and no key ring is involved.
  *
  * ```ts
- * import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-aesgcm256';
+ * import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
  * import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
  * import { AwsSecretsManagerSecretPipelineWriter } from '@runsecure/hkdfguard-pipeline-awssecretsmanager';
  *

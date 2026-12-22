@@ -12,7 +12,7 @@ import {
 
 /*
  * The Linux and macOS key-file location rules, checked against simulated filesystems so they run on
- * every platform. trustedkeyfile.test.ts runs them against the real filesystem.
+ * every platform. trustedfile.test.ts runs them against the real filesystem.
  */
 
 const ROOT = 0;

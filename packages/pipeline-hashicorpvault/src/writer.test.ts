@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { describe, it, type TestContext } from 'node:test';
 import { ClosedError, HkdfGuardError, InvalidArgumentError, type PipelineDataProtector } from '@runsecure/hkdfguard-abstractions';
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-aesgcm256';
+import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { MAX_RETRY_DELAY_MS } from '@runsecure/hkdfguard-integration-hashicorpvault';
 import { decryptPipelineValue, PIPELINE_FORMAT_LIMIT, secretPipelineWriterContract } from '@runsecure/hkdfguard-test-support';

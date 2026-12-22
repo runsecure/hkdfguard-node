@@ -17,7 +17,7 @@
  *    status and errors, never the token.
  *
  * ```ts
- * import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-aesgcm256';
+ * import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
  * import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
  * import { HashiCorpVaultSecretPipelineWriter, StaticVaultTokenSource } from '@runsecure/hkdfguard-pipeline-hashicorpvault';
  *

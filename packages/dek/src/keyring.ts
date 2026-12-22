@@ -1,9 +1,12 @@
 import {
-  CACHE_AAD_PREFIX, ClosedError, HkdfGuardError, InvalidArgumentError, isWellFormed, KeyNotFoundError, NoCurrentKeyError, wipe,
-  type DataEncryptionKey, type DataProtector, type EncryptedFormatProvider, type KeyRing as KeyRingContract,
+  AeadAlgorithm, CACHE_AAD_PREFIX, ClosedError, HkdfGuardError, InvalidArgumentError, isWellFormed, KeyNotFoundError, NoCurrentKeyError, wipe,
+  type DataEncryptionKey, type DataProtector, type EncryptedFormatProvider, type EncryptionLimitReachedError, type KeyRing as KeyRingContract,
 } from '@runsecure/hkdfguard-abstractions';
-import { AttributeNames, HkdfGuardLog, HkdfGuardTelemetry, recordException, SpanNames, type Logger } from '@runsecure/hkdfguard-diagnostics';
+import {
+  AttributeNames, HkdfGuardLog, HkdfGuardTelemetry, recordException, RotationTriggers, SpanNames, type Logger,
+} from '@runsecure/hkdfguard-diagnostics';
 import { DefaultFormatProvider } from './format.js';
+import { DataEncryptionKey as ProviderKey } from './key.js';
 import { quietly } from './quietly.js';
 
 /** An add for a version that is already registered. */
@@ -17,6 +20,8 @@ const INT32_MIN = -(2 ** 31);
 const INT32_MAX = 2 ** 31 - 1;
 /** The longest delay a Node.js timer honours; anything longer fires after 1 ms instead. @internal */
 export const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+/** The least time between two early rotations' starts, unless a test sets another. @internal */
+export const EARLY_ROTATION_MINIMUM_GAP_MS = 60_000;
 const encoder = new TextEncoder();
 
 /** Anything a ring owns that can be closed - a DataEncryptionKey closes its provider. */
@@ -41,12 +46,24 @@ function isClosable(value: unknown): value is Closable {
  * decrypt that long; then a later rotation closes and removes it. Key-file keys are never retired.
  * A rotation supersedes whatever is current, so buildKeyRing refuses a rotating ring whose highest
  * version is a key file.
+ *
+ * A ring with ephemeral keys also rotates early: when an encrypt on its current version fails because
+ * that ephemeral key can no longer encrypt (EncryptionLimitReachedError - its budget, or the native
+ * policy's encrypt_max_age_seconds), the ring starts one rotation off the caller's stack, exactly as
+ * the timer would. The failing call still throws; reports are merged, and early rotations start at
+ * most once a minute. This happens with scheduled rotation turned off too, and the timer's cadence is
+ * not reset. Key files never rotate early. A new key has the algorithm of the version it replaces.
+ *
+ * Whatever adds a version above the current one - a rotation or an add - calls every rotation
+ * callback (addRotationCallback) while the superseded key is still registered, so a protected cache
+ * can re-encrypt what it holds before that key is retired.
  */
 export class KeyRing implements KeyRingContract {
   readonly #keys = new Map<number, DataEncryptionKey>();
   #current: number | undefined;
   #closed = false;
-  /** @internal The scheduled rotation, when this ring rotates. */
+  readonly #rotationCallbacks: WeakRef<(version: number) => void>[] = [];
+  /** @internal The rotation - scheduled, early, or both - when this ring has ephemeral keys. */
   rotation: Rotation | undefined;
 
   /** @param formatProvider Formats what this ring's protectors produce; a DefaultFormatProvider when omitted. */
@@ -58,7 +75,7 @@ export class KeyRing implements KeyRingContract {
     return this.#current;
   }
 
-  /** How often this ring adds a fresh ephemeral key, in milliseconds; undefined when it doesn't rotate. */
+  /** How often this ring adds a fresh ephemeral key, in milliseconds; undefined when it has no scheduled rotation. */
   get ephemeralKeyRotationIntervalMs(): number | undefined {
     return this.rotation?.intervalMs;
   }
@@ -73,19 +90,44 @@ export class KeyRing implements KeyRingContract {
    */
   add(version: number, key: DataEncryptionKey): void {
     const telemetry = HkdfGuardTelemetry.dataProtection;
-    telemetry.withSpan(SpanNames.dataProtection.keyRingAdd, (span) => {
+    const superseded = telemetry.withSpan(SpanNames.dataProtection.keyRingAdd, (span) => {
       if (this.#closed) throw new ClosedError('This key ring has been closed.');
       if (!Number.isInteger(version) || version < INT32_MIN || version > INT32_MAX) {
         throw new InvalidArgumentError(`Key version ${version} is not a 32-bit integer.`, 'ERR_HKDFGUARD_VERSION_OUT_OF_RANGE');
       }
       if (this.#keys.has(version)) throw new DuplicateVersionError(`A key for version ${version} is already registered.`);
       this.#keys.set(version, key);
-      const becameCurrent = this.#current === undefined || version > this.#current;
+      const previous = this.#current;
+      const becameCurrent = previous === undefined || version > previous;
       if (becameCurrent) this.#current = version;
       telemetry.logSensitiveOperation(span, SpanNames.dataProtection.keyRingAdd, {
         [AttributeNames.keyVersion]: version, [AttributeNames.keyRingBecameCurrent]: becameCurrent,
       });
+      return becameCurrent && previous !== undefined;
     });
+    if (superseded) this.#notifyRotated(version);
+  }
+
+  /**
+   * Calls `onRotated` with the new version each time an added version supersedes the current one,
+   * while the superseded key is still registered. Held weakly - the ring never keeps its owner
+   * alive, so hold the function for as long as it should be called - and run synchronously after
+   * the add; one that throws is ignored.
+   */
+  addRotationCallback(onRotated: (version: number) => void): void {
+    if (typeof onRotated !== 'function') throw new InvalidArgumentError('A rotation callback must be a function.');
+    this.#rotationCallbacks.push(new WeakRef(onRotated));
+  }
+
+  #notifyRotated(version: number): void {
+    for (let i = this.#rotationCallbacks.length - 1; i >= 0; i--) {
+      const callback = this.#rotationCallbacks[i]!.deref();
+      if (callback === undefined) this.#rotationCallbacks.splice(i, 1);
+    }
+    for (const reference of [...this.#rotationCallbacks]) {
+      const callback = reference.deref();
+      if (callback !== undefined) quietly(() => callback(version));
+    }
   }
 
   /** The key registered for `version`. @throws KeyNotFoundError - never added, or retired. */
@@ -163,49 +205,115 @@ export class KeyRing implements KeyRingContract {
   }
 }
 
-/** A key ring's scheduled ephemeral-key rotation. @internal */
+/** Makes one fresh ephemeral key, for the algorithm of the version it replaces. */
+export type EphemeralKeyCreator = (algorithm: AeadAlgorithm, signal: AbortSignal) => Promise<DataEncryptionKey>;
+
+/** A key ring's ephemeral-key rotation: on a schedule (when it has an interval), and early (always). @internal */
 export class Rotation {
   readonly ephemeral: Set<number>;
   /** Version -> when a rotation first saw it superseded (performance.now(): monotonic). */
   readonly supersededAt = new Map<number, number>();
+  /** The least time between two early rotations' starts; tests shorten it. */
+  earlyRotationMinimumGapMs = EARLY_ROTATION_MINIMUM_GAP_MS;
   #timer: NodeJS.Timeout | undefined;
-  #inFlight: Promise<boolean> | undefined;
+  #scheduled: Promise<boolean> | undefined;
+  #early: Promise<boolean> | undefined;
+  #lastEarlyStart: number | undefined;
+  #stopped = false;
+  // Rotations run one at a time: each waits for the one before it.
+  #gate: Promise<unknown> = Promise.resolve();
   readonly #shutdown = new AbortController();
 
+  /**
+   * @param intervalMs how often to rotate on a schedule; undefined for no schedule (early rotation only)
+   * @param manual tests only: never start the timer, even with an interval
+   */
   constructor(
     private readonly ring: KeyRing,
-    readonly intervalMs: number,
+    readonly intervalMs: number | undefined,
     readonly retentionMs: number,
     ephemeralVersions: readonly number[],
-    private readonly createKey: (signal: AbortSignal) => Promise<DataEncryptionKey>,
+    private readonly createKey: EphemeralKeyCreator,
     private readonly logger: Logger | undefined,
     manual = false,
   ) {
     this.ephemeral = new Set(ephemeralVersions);
     // Node clamps a longer delay to 1 ms rather than failing, which would rotate without end.
-    if (!Number.isInteger(intervalMs) || intervalMs < 1 || intervalMs > MAX_TIMER_DELAY_MS) {
+    if (intervalMs !== undefined && (!Number.isInteger(intervalMs) || intervalMs < 1 || intervalMs > MAX_TIMER_DELAY_MS)) {
       throw new InvalidArgumentError(`A rotation interval must be 1 to ${MAX_TIMER_DELAY_MS} ms; it is ${intervalMs}.`, 'ERR_HKDFGUARD_INVALID_ROTATION');
     }
-    if (!manual) {
+    if (!manual && intervalMs !== undefined) {
       this.#timer = setInterval(() => void this.rotate().catch(() => undefined), intervalMs).unref();
     }
   }
 
   /**
-   * One rotation: create a fresh key and add it at currentVersion + 1, then retire every ephemeral
-   * key whose retention has run out. A failure is recorded and logged, the current key stays in use,
-   * and the next interval tries again. Resolves to whether a new key became current.
+   * Marks `key`, registered at `version`, as ephemeral: if an encrypt under it is refused while it is
+   * current, the ring rotates early. A key that isn't this package's DataEncryptionKey can't report,
+   * and is left alone.
+   */
+  trackEphemeralKey(version: number, key: DataEncryptionKey): void {
+    if (key instanceof ProviderKey) {
+      key.onEncryptionLimitReached = (error) => this.reportEncryptionLimitReached(version, error);
+    }
+  }
+
+  /**
+   * The current ephemeral key at `version` refused an encrypt. Starts one early rotation on a later
+   * turn of the event loop, unless one is in flight, one started less than
+   * earlyRotationMinimumGapMs ago, the version is no longer current, or the rotation has stopped.
+   * Never blocks the caller and never throws.
+   */
+  reportEncryptionLimitReached(version: number, error: EncryptionLimitReachedError): void {
+    if (this.#stopped || this.#early !== undefined) return;
+    let current: number;
+    try {
+      current = this.ring.currentVersion;
+    } catch {
+      return;
+    }
+    if (current !== version) return;
+    const now = performance.now();
+    if (this.#lastEarlyStart !== undefined && now - this.#lastEarlyStart < this.earlyRotationMinimumGapMs) return;
+    this.#lastEarlyStart = now;
+    this.#early = new Promise<void>((resolve) => setImmediate(resolve))
+      .then(() => this.#serialized(() => this.#rotateOnce(RotationTriggers.limit, { version, error })))
+      .catch(() => false)
+      .finally(() => { this.#early = undefined; });
+  }
+
+  /** Tests only: the early rotation in flight, if any. */
+  get earlyRotation(): Promise<boolean> | undefined {
+    return this.#early;
+  }
+
+  /**
+   * One scheduled rotation: create a fresh key, with the algorithm of the current version, and add it
+   * at currentVersion + 1, then retire every ephemeral key whose retention has run out. A failure is
+   * recorded and logged, the current key stays in use, and the next interval tries again. Resolves
+   * to whether a new key became current. Concurrent calls share one rotation.
    */
   rotate(): Promise<boolean> {
-    this.#inFlight ??= this.#rotateOnce().finally(() => { this.#inFlight = undefined; });
-    return this.#inFlight;
+    this.#scheduled ??= this.#serialized(() => this.#rotateOnce(RotationTriggers.schedule))
+      .finally(() => { this.#scheduled = undefined; });
+    return this.#scheduled;
+  }
+
+  #serialized(run: () => Promise<boolean>): Promise<boolean> {
+    const next = this.#gate.then(() => (this.#stopped ? false : run()));
+    this.#gate = next.catch(() => undefined);
+    return next;
   }
 
   // Every call into the tracer or the logger is made quietly: they are the application's code, and
   // one that throws must not stop a rotation, leave an unadded key unreleased, or stop retirement.
-  async #rotateOnce(): Promise<boolean> {
+  async #rotateOnce(trigger: string, early?: { version: number; error: EncryptionLimitReachedError }): Promise<boolean> {
+    // A rotation that finished while this early one waited has already replaced its version.
+    if (early !== undefined && this.#currentOrUndefined() !== early.version) return false;
+
     let span: ReturnType<typeof HkdfGuardTelemetry.dataProtection.tracer.startSpan> | undefined;
     quietly(() => { span = HkdfGuardTelemetry.dataProtection.tracer.startSpan(SpanNames.dataProtection.keyRingRotateEphemeral); });
+    quietly(() => span?.setAttribute(AttributeNames.trigger, trigger));
     const failed = (current: number, error: unknown): false => {
       quietly(() => recordException(span, error));
       quietly(() => HkdfGuardLog.ephemeralKeyRotationFailed(this.logger, current, error));
@@ -215,6 +323,7 @@ export class Rotation {
       let current = 0;
       try {
         current = this.ring.currentVersion;
+        if (early !== undefined) quietly(() => HkdfGuardLog.ephemeralKeyRotationStarted(this.logger, current, early.error.message));
         if (current === INT32_MAX) {
           throw new InvalidArgumentError(`Version ${current} is current, so there is no higher version to rotate to; the current key stays in use.`, 'ERR_HKDFGUARD_VERSION_OUT_OF_RANGE');
         }
@@ -223,24 +332,35 @@ export class Rotation {
       }
 
       const next = current + 1;
+      // The algorithm belongs to the key: a rotation keeps the one its version had.
+      const algorithm = this.ring.tryGet(current)?.algorithm ?? AeadAlgorithm.Aes256Gcm;
       let key: DataEncryptionKey | undefined;
       try {
-        key = await this.createKey(this.#shutdown.signal);
+        key = await this.createKey(algorithm, this.#shutdown.signal);
         this.ring.add(next, key);
       } catch (error) {
-        // Not added, so not owned by the ring: release its revealed key here.
+        // Not added, so not owned by the ring: release its key here.
         if (isClosable(key)) await Promise.resolve(key.close()).catch(() => undefined);
         if (this.#shutdown.signal.aborted) return false;
         return failed(current, error);
       }
 
       this.ephemeral.add(next);
+      this.trackEphemeralKey(next, key);
       quietly(() => span?.setAttribute(AttributeNames.keyVersion, next));
       quietly(() => HkdfGuardLog.ephemeralKeyRotated(this.logger, next));
       await this.retire(performance.now());
       return true;
     } finally {
       quietly(() => span?.end());
+    }
+  }
+
+  #currentOrUndefined(): number | undefined {
+    try {
+      return this.ring.currentVersion;
+    } catch {
+      return undefined;
     }
   }
 
@@ -268,11 +388,12 @@ export class Rotation {
     }
   }
 
-  /** Stops the timer, cancelling and awaiting a rotation in flight. */
+  /** Stops the timer and early rotation, cancelling and awaiting any rotation in flight. */
   async stop(): Promise<void> {
+    this.#stopped = true;
     clearInterval(this.#timer);
     this.#shutdown.abort();
-    await this.#inFlight?.catch(() => undefined);
+    await Promise.all([this.#scheduled?.catch(() => undefined), this.#early, this.#gate]);
   }
 }
 
@@ -295,7 +416,7 @@ class Protector implements DataProtector {
       // The key zeroes what it encrypts; the caller's plaintext is theirs to keep.
       const scratch = typeof plaintext === 'string' ? encoder.encode(plaintext) : Uint8Array.from(plaintext);
       try {
-        return this.ring.formatProvider.format({ keyVersion: version, value: key.encrypt(scratch, this.aad) });
+        return this.ring.formatProvider.format(version, key.encrypt(scratch, this.aad));
       } finally {
         wipe(scratch);
       }

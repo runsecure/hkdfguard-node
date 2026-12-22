@@ -12,7 +12,7 @@ is made on the client's gRPC stub with the writer's own response deserializer, s
 becomes a protobuf message or a string; it and the message gRPC received are zeroed.
 
 ```ts
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-aesgcm256';
+import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { GoogleSecretManagerSecretPipelineWriter } from '@runsecure/hkdfguard-pipeline-googlesecretmanager';
 

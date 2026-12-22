@@ -1,15 +1,13 @@
 import { strict as assert } from 'node:assert';
-import { chmodSync, mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { describe, it, mock } from 'node:test';
+import { resolve } from 'node:path';
+import { describe, it } from 'node:test';
 import {
-  AuthenticationFailedError, CACHE_AAD_PREFIX, ClosedError, configurationAad, configurationPurpose, EncryptionLimitReachedError, HkdfGuardError, InvalidArgumentError,
-  InvalidServiceNameError, isZero, KeyNotFoundError, MAX_WRAPPED_KEY_BYTES, NoCurrentKeyError, RefreshFailurePolicy,
-  type DataEncryptionKey as DataEncryptionKeyContract, type DataProtector, type KeyWrapper,
+  AeadAlgorithm, aeadValueLength, AuthenticationFailedError, CACHE_AAD_PREFIX, ClosedError, configurationAad, configurationPurpose,
+  EncryptionLimitReachedError, HkdfGuardError, InvalidArgumentError, InvalidServiceNameError, isZero, KeyNotFoundError, NoCurrentKeyError,
+  type DataEncryptionKey as DataEncryptionKeyContract, type DataProtector,
 } from '@runsecure/hkdfguard-abstractions';
-import { capturingLogger, FakeKeyWrapper, RecordingFactory, TestProvider, useFailingTracer } from '@runsecure/hkdfguard-test-support';
-import { buildKeyRing, buildKeyRingForTests, InvalidKeyFileError, MAX_EPHEMERAL_KEY_ROTATION_HOURS, type KeyRingConfig } from './build.js';
+import { capturingLogger, RecordingFactory, TestProvider, useFailingTracer, useSpanRecorder } from '@runsecure/hkdfguard-test-support';
+import { buildKeyRing, buildKeyRingForTests, MAX_EPHEMERAL_KEY_ROTATION_HOURS, type KeyFileConfig, type KeyRingConfig } from './build.js';
 import { DefaultFormatProvider, InvalidFormatError } from './format.js';
 import { DataEncryptionKey } from './key.js';
 import { DuplicateVersionError, KeyRing, Rotation } from './keyring.js';
@@ -17,8 +15,8 @@ import { DuplicateVersionError, KeyRing, Rotation } from './keyring.js';
 const utf8 = (s: string) => new TextEncoder().encode(s);
 const INT32_MAX = 2 ** 31 - 1, INT32_MIN = -(2 ** 31);
 
-function newKey(): { key: DataEncryptionKey; provider: TestProvider } {
-  const provider = new TestProvider();
+function newKey(algorithm?: AeadAlgorithm): { key: DataEncryptionKey; provider: TestProvider } {
+  const provider = new TestProvider(algorithm);
   return { key: new DataEncryptionKey(provider), provider };
 }
 
@@ -38,37 +36,51 @@ function unprotect(p: DataProtector, formatted: string): string {
   return new TextDecoder().decode(result.subarray(0, p.decrypt(formatted, result)));
 }
 
-function keyFile(contents: Uint8Array | string, ageDays = 0): string {
-  const path = join(mkdtempSync(join(tmpdir(), 'hkdfguard-dek-')), 'key.bin');
-  writeFileSync(path, contents);
-  if (ageDays !== 0) {
-    const written = new Date(Date.now() - ageDays * DAY_MS);
-    utimesSync(path, written, written);
-  }
-  return path;
-}
-
-const DAY_MS = 24 * 60 * 60 * 1000;
+/** A value of `length` base64 digits, canonical when length is a multiple of 4. */
+const digits = (length: number) => utf8('A'.repeat(length));
 
 describe('DataEncryptionKey', () => {
   it('round-trips with and without AAD, and rejects mismatched AAD', () => {
     const { key } = newKey();
     for (const aad of [undefined, utf8('purpose')]) {
-      const ciphertext = key.encrypt(utf8('hello'), aad);
+      const value = key.encrypt(utf8('hello'), aad);
       const result = new Uint8Array(5);
-      key.decrypt(ciphertext, result, aad);
+      key.decrypt(value, result, aad);
       assert.equal(new TextDecoder().decode(result), 'hello');
     }
     assert.throws(() => key.decrypt(key.encrypt(utf8('hello'), utf8('right')), new Uint8Array(5), utf8('wrong')), AuthenticationFailedError);
   });
 
-  it('zeroes the plaintext, and trims to what the provider wrote', () => {
+  it('gives values in the value form, zeroes the plaintext, and trims to what the provider wrote', () => {
     const { key, provider } = newKey();
     const plaintext = utf8('top secret');
-    key.encrypt(plaintext);
+    const value = key.encrypt(plaintext);
     assert.ok(isZero(plaintext));
+    assert.equal(value.length, aeadValueLength(10));
+    assert.match(new TextDecoder().decode(value), /^[A-Za-z0-9+/]+={0,2}$/);
     provider.overAllocate = 10;
-    assert.equal(key.encrypt(utf8('hello')).length, 5 + 28);
+    assert.equal(key.valueBufferLength(5), aeadValueLength(5) + 10);
+    assert.equal(key.encrypt(utf8('hello')).length, aeadValueLength(5));
+    const buffer = new Uint8Array(key.valueBufferLength(5));
+    assert.equal(key.encryptInto(utf8('hello'), buffer), aeadValueLength(5));
+  });
+
+  it('takes its algorithm from its provider', () => {
+    assert.equal(newKey().key.algorithm, AeadAlgorithm.Aes256Gcm);
+    assert.equal(newKey(AeadAlgorithm.ChaCha20Poly1305).key.algorithm, AeadAlgorithm.ChaCha20Poly1305);
+  });
+
+  it('records its algorithm on its spans', async () => {
+    const recorder = useSpanRecorder();
+    try {
+      const { key } = newKey(AeadAlgorithm.ChaCha20Poly1305);
+      key.decrypt(key.encrypt(utf8('x')), new Uint8Array(1));
+      const spans = recorder.spans();
+      assert.ok(spans.length >= 2);
+      assert.ok(spans.every((span) => span.attributes['hkdfguard.algorithm'] === 'ChaCha20Poly1305'));
+    } finally {
+      await recorder.dispose();
+    }
   });
 
   it('closes its provider once', async () => {
@@ -78,65 +90,50 @@ describe('DataEncryptionKey', () => {
     assert.equal(provider.closes, 1);
   });
 
-  it('stops encrypting at its deadline, zeroing the plaintext, but keeps decrypting', () => {
-    const calls: string[] = [];
-    const now = Date.now();
-    const deadline = { warnAt: now + 1000, refuseAt: now + 2000, reason: 'rotate me', onWarning: () => calls.push('warn'), onExpired: () => calls.push('expired') };
-    const key = new DataEncryptionKey(new TestProvider(), deadline);
-    const ciphertext = key.encrypt(utf8('before'));
-    assert.equal(key.checkDeadline(now), false);
-    assert.deepEqual(calls, []);
+  it('reports a refused encryption to its ring, and still throws it, whatever the report does', () => {
+    const { key, provider } = newKey();
+    const reports: EncryptionLimitReachedError[] = [];
+    key.onEncryptionLimitReached = (error) => { reports.push(error); throw new Error('ignored'); };
+    const limit = new EncryptionLimitReachedError('budget spent');
+    provider.encryptError = limit;
+    const plaintext = utf8('refused');
+    assert.throws(() => key.encrypt(plaintext), (e: unknown) => e === limit);
+    assert.ok(isZero(plaintext));
+    assert.deepEqual(reports, [limit]);
 
-    mock.timers.enable({ apis: ['Date'], now: now + 1500 });
-    try {
-      key.encrypt(utf8('warned'));
-      key.encrypt(utf8('warned again'));
-      assert.deepEqual(calls, ['warn']);
-
-      mock.timers.setTime(now + 2000);
-      const plaintext = utf8('refused');
-      assert.throws(() => key.encrypt(plaintext), (e: unknown) => e instanceof EncryptionLimitReachedError && e.message === 'rotate me');
-      assert.ok(isZero(plaintext));
-      assert.throws(() => key.encrypt(utf8('refused again')), EncryptionLimitReachedError);
-      assert.deepEqual(calls, ['warn', 'expired']);
-
-      const result = new Uint8Array(6);
-      key.decrypt(ciphertext, result);
-      assert.equal(new TextDecoder().decode(result), 'before');
-    } finally {
-      mock.timers.reset();
-    }
-  });
-
-  it('announces expiry once even when the warning was skipped, and ignores a throwing callback', () => {
-    let expired = 0;
-    const key = new DataEncryptionKey(new TestProvider(), {
-      warnAt: 0, refuseAt: 1, reason: 'old', onWarning: () => { throw new Error('never called'); }, onExpired: () => { expired++; throw new Error('bad logger'); },
-    });
-    assert.throws(() => key.encrypt(utf8('x')), EncryptionLimitReachedError);
-    assert.throws(() => key.encrypt(utf8('x')), EncryptionLimitReachedError);
-    assert.equal(expired, 1);
-  });
-
-  it('encrypts without limit when it has no deadline', () => {
-    const { key } = newKey();
-    assert.equal(key.checkDeadline(Number.MAX_SAFE_INTEGER), false);
-    assert.equal(key.encrypt(utf8('hello')).length, 5 + 28);
+    provider.encryptError = new Error('another failure');
+    assert.throws(() => key.encrypt(utf8('x')), /another failure/);
+    assert.equal(reports.length, 1);
   });
 });
 
 describe('DefaultFormatProvider', () => {
   const f = new DefaultFormatProvider();
 
-  it('produces the known vector every port must', () => {
-    assert.equal(f.format({ keyVersion: 1, value: new Uint8Array([1, 2, 3]) }), 'enc::v1::AQID');
+  it('produces the known vector every port must, copying the value as it is', () => {
+    assert.equal(f.format(1, utf8('AQID')), 'enc::v1::AQID');
+    assert.deepEqual(f.parse('enc::v1::AQID'), { keyVersion: 1, value: utf8('AQID') });
   });
 
   it('round-trips, including empty values and negative versions', () => {
-    for (const value of [{ keyVersion: 7, value: utf8('ciphertext bytes') }, { keyVersion: 1, value: new Uint8Array(0) }, { keyVersion: -5, value: new Uint8Array([9]) }]) {
-      const formatted = f.format(value);
-      assert.deepEqual(f.parse(formatted), value);
-      assert.equal(f.maxDecryptedLength(formatted), value.value.length);
+    for (const [keyVersion, text] of [[7, 'Y2lwaGVydGV4dCBieXRlcw=='], [1, ''], [-5, 'CQ==']] as const) {
+      const formatted = f.format(keyVersion, utf8(text));
+      assert.deepEqual(f.parse(formatted), { keyVersion, value: utf8(text) });
+    }
+  });
+
+  it('bounds the plaintext by the value form', () => {
+    const value = new TextEncoder().encode(Buffer.alloc(100 + 28).toString('base64'));
+    // An upper bound, never below the truth and at most two over.
+    const bound = f.maxDecryptedLength(f.format(3, value));
+    assert.ok(bound >= 100 && bound <= 102, String(bound));
+    assert.equal(f.maxDecryptedLength('enc::v1::AQID'), 0);
+    assert.equal(f.maxDecryptedLength('enc::v-2147483648::AQIDAQ=='), 0);
+  });
+
+  it('refuses to format anything but a canonical value', () => {
+    for (const text of ['AQI', 'AQ ID', 'AR==', '-_8i', 'AQID\n']) {
+      assert.throws(() => f.format(1, utf8(text)), InvalidFormatError, text);
     }
   });
 
@@ -156,22 +153,21 @@ describe('DefaultFormatProvider', () => {
       assert.throws(() => f.parse(input), InvalidFormatError, input);
       assert.throws(() => f.maxDecryptedLength(input), InvalidFormatError, input);
     }
-    assert.deepEqual(f.parse('enc::v0::AQ=='), { keyVersion: 0, value: new Uint8Array([1]) });
-    assert.deepEqual(f.parse('enc::v-1::AQI='), { keyVersion: -1, value: new Uint8Array([1, 2]) });
-    assert.deepEqual(f.parse('enc::v10::AQID'), { keyVersion: 10, value: new Uint8Array([1, 2, 3]) });
-    assert.equal(f.maxDecryptedLength('enc::v-2147483648::AQIDAQ=='), 4);
+    assert.deepEqual(f.parse('enc::v0::AQ=='), { keyVersion: 0, value: utf8('AQ==') });
+    assert.deepEqual(f.parse('enc::v-1::AQI='), { keyVersion: -1, value: utf8('AQI=') });
+    assert.deepEqual(f.parse('enc::v10::AQID'), { keyVersion: 10, value: utf8('AQID') });
   });
 
   it('applies its length limit to format and parse', () => {
     assert.equal(f.maxEncryptedLength, 4096);
-    assert.ok(f.format({ keyVersion: 1, value: new Uint8Array(3063) }).length <= 4096);
-    assert.throws(() => f.format({ keyVersion: 1, value: new Uint8Array(3072) }), InvalidFormatError);
+    assert.equal(f.format(1, digits(4084)).length, 4093);
+    assert.throws(() => f.format(1, digits(4088)), InvalidFormatError);
     assert.throws(() => f.parse(`enc::v1::${'A'.repeat(4096)}`), InvalidFormatError);
     const custom = new DefaultFormatProvider(17);
-    const exact = custom.format({ keyVersion: 1, value: new Uint8Array(6) });
+    const exact = custom.format(1, digits(8));
     assert.equal(exact.length, 17);
     custom.parse(exact);
-    assert.throws(() => custom.format({ keyVersion: 1, value: new Uint8Array(9) }), InvalidFormatError);
+    assert.throws(() => custom.format(1, digits(12)), InvalidFormatError);
     for (const limit of [0, -1, 1.5]) assert.throws(() => new DefaultFormatProvider(limit), InvalidArgumentError);
   });
 });
@@ -249,9 +245,23 @@ describe('KeyRing', () => {
     assert.throws(() => ring.createProtector('after').encrypt('x'), ClosedError);
 
     const plain = new KeyRing();
-    const notClosable: DataEncryptionKeyContract = { encrypt: () => new Uint8Array(0), decrypt: () => 0 };
+    const notClosable = { algorithm: AeadAlgorithm.Aes256Gcm, encrypt: () => new Uint8Array(0), encryptInto: () => 0, valueBufferLength: () => 0, decrypt: () => 0 } satisfies DataEncryptionKeyContract;
     plain.add(1, notClosable);
     await plain.close();
+  });
+
+  it('calls its rotation callbacks when an added version supersedes the current one, while the old key is registered', () => {
+    const ring = new KeyRing();
+    const calls: [number, boolean][] = [];
+    const onRotated = (version: number) => calls.push([version, ring.tryGet(version - 1) !== undefined]);
+    ring.addRotationCallback(onRotated);
+    ring.addRotationCallback(() => { throw new Error('a faulty callback is ignored'); });
+    ring.add(1, newKey().key); // the first version supersedes nothing
+    ring.add(2, newKey().key);
+    ring.add(0, newKey().key); // below the current one: not a rotation
+    ring.add(3, newKey().key);
+    assert.deepEqual(calls, [[2, true], [3, true]]);
+    assert.throws(() => ring.addRotationCallback(undefined as unknown as () => void), InvalidArgumentError);
   });
 });
 
@@ -304,7 +314,7 @@ describe('protectors', () => {
 });
 
 describe('buildKeyRing', () => {
-  const base = (factory: RecordingFactory): KeyRingConfig => ({ keyWrapper: new FakeKeyWrapper(), cryptoProviderFactory: factory, keyRefreshInterval: 60 });
+  const base = (factory: RecordingFactory): KeyRingConfig => ({ cryptoProviderFactory: factory, serviceName: 'test.service' });
 
   it('accepts the longest rotation a Node.js timer can honour, and nothing longer', async () => {
     // A timer delay over 2^31-1 ms is clamped to 1 ms by Node, so every accepted interval must fit.
@@ -326,32 +336,38 @@ describe('buildKeyRing', () => {
 
   it('refuses an incomplete or out-of-range config before creating anything', async () => {
     const factory = new RecordingFactory();
-    const valid = { ...base(factory), ephemeralKeys: [1] };
+    const valid: KeyRingConfig = { ...base(factory), ephemeralKeys: [2] };
     const cases: Partial<KeyRingConfig>[] = [
-      { keyWrapper: undefined }, { cryptoProviderFactory: undefined }, { ephemeralKeys: [] }, { keyRefreshInterval: 0 },
-      { keyRefreshInterval: 301 }, { ephemeralKeyRotationHours: 0 }, { ephemeralKeyRotationHours: 597 }, { ephemeralKeyRotationHours: 1193 },
-      { ephemeralKeyRetentionMinutes: 0.5 }, { disableEphemeralKeyRotation: true, ephemeralKeyRotationHours: 6 }, { keyFiles: { 2: ' ' } },
-      { keyFileMaxAgeDays: 0 }, { keyFileMaxAgeDays: 3651 }, { keyFileMaxAgeDays: 1.5 },
+      { cryptoProviderFactory: undefined }, { ephemeralKeys: [] }, { ephemeralKeyRotationHours: 0 }, { ephemeralKeyRotationHours: 597 },
+      { ephemeralKeyRotationHours: 1193 }, { ephemeralKeyRetentionMinutes: 0.5 }, { disableEphemeralKeyRotation: true, ephemeralKeyRotationHours: 6 },
+      { keyFiles: { 1: ' ' } }, { keyFiles: { 1: { path: '' } } }, { keyFiles: { 1: 'key.bin' }, serviceName: undefined },
+      { ephemeralKeyStorage: 'Native', serviceName: undefined }, { ephemeralKeyStorage: 'Disk' as 'Native' },
+      { keyFiles: { 0: 'keys/a.key', 1: './keys/../keys/a.key' } },
+      { algorithm: 3 as AeadAlgorithm }, { keyFiles: { 1: { path: 'k', algorithm: 0 as AeadAlgorithm } } },
+      { ephemeralKeys: [{ version: 2, algorithm: 9 as AeadAlgorithm }] },
     ];
     for (const change of cases) {
-      await assert.rejects(buildKeyRing({ ...valid, ...change } as KeyRingConfig), (e: unknown) => e instanceof HkdfGuardError && e.code === 'ERR_HKDFGUARD_INVALID_CONFIG', JSON.stringify(change));
+      await assert.rejects(buildKeyRing({ ...valid, ...change } as KeyRingConfig),
+        (e: unknown) => e instanceof HkdfGuardError && ['ERR_HKDFGUARD_INVALID_CONFIG', 'ERR_HKDFGUARD_INVALID_ALGORITHM'].includes(e.code), JSON.stringify(change));
     }
     await assert.rejects(buildKeyRing({ ...valid, serviceName: 'my..service' }), InvalidServiceNameError);
     assert.equal(factory.created.length, 0);
   });
 
-  it('registers key files and ephemeral keys, the highest current, passing the interval and policy', async () => {
+  it('opens key files and creates ephemeral keys, the highest current, passing only full paths and never touching a file', async () => {
     const factory = new RecordingFactory();
+    const signal = new AbortController().signal;
     const ring = await buildKeyRing({
-      ...base(factory), keyFiles: { 3: keyFile('wrapped three'), 1: keyFile('wrapped one') }, ephemeralKeys: [5],
-      refreshFailurePolicy: RefreshFailurePolicy.failClosedAfter(4), disableEphemeralKeyRotation: true,
+      ...base(factory), keyFiles: { 3: 'no/such/three.key', 1: '/no/such/one.key' }, ephemeralKeys: [5], disableEphemeralKeyRotation: true, signal,
     });
     try {
       assert.equal(ring.currentVersion, 5);
       for (const v of [1, 3, 5]) assert.ok(ring.tryGet(v));
-      assert.deepEqual(factory.wrapped.map((w) => new TextDecoder().decode(w)), ['wrapped one', 'wrapped three']);
-      assert.equal(factory.ephemerals, 1);
-      assert.ok(factory.options.every((o) => o.expirySeconds === 60 && o.refreshFailurePolicy?.maxFailures === 4));
+      assert.deepEqual(factory.requests, [
+        { kind: 'keyFile', serviceName: 'test.service', keyFilePath: resolve('/no/such/one.key'), algorithm: AeadAlgorithm.Aes256Gcm },
+        { kind: 'keyFile', serviceName: 'test.service', keyFilePath: resolve('no/such/three.key'), algorithm: AeadAlgorithm.Aes256Gcm },
+        { kind: 'ephemeral', algorithm: AeadAlgorithm.Aes256Gcm },
+      ]);
       const protector = ring.createProtector('built');
       assert.equal(unprotect(protector, protector.encrypt('hello')), 'hello');
     } finally {
@@ -359,197 +375,46 @@ describe('buildKeyRing', () => {
     }
   });
 
-  it('refuses a wrapped key that is empty or over the limit, whatever the key wrapper', async () => {
-    for (const length of [0, MAX_WRAPPED_KEY_BYTES + 1]) {
-      const factory = new RecordingFactory();
-      await assert.rejects(buildKeyRing({ ...base(factory), keyFiles: { 1: keyFile(new Uint8Array(length)) } }), InvalidKeyFileError);
-      assert.equal(factory.wrapped.length, 0);
-    }
-  });
-
-  it('reads every key file through the key wrapper when it has readKeyFile', async () => {
+  it("gives every key the ring's algorithm unless it names its own", async () => {
     const factory = new RecordingFactory();
-    const paths = { 1: keyFile('on disk one'), 2: keyFile('on disk two') };
-    const reads: { path: string; signal?: AbortSignal }[] = [];
-    const wrapper = Object.assign(new FakeKeyWrapper(), {
-      async readKeyFile(path: string, signal?: AbortSignal): Promise<Uint8Array> {
-        reads.push({ path, signal });
-        return utf8(`through the wrapper ${path === paths[1] ? 'one' : 'two'}`);
-      },
-    });
-    const signal = new AbortController().signal;
-    const ring = await buildKeyRing({ ...base(factory), keyWrapper: wrapper, keyFiles: paths, signal });
-    try {
-      assert.deepEqual(reads.map((r) => r.path), [paths[1], paths[2]]);
-      assert.ok(reads.every((r) => r.signal === signal));
-      assert.deepEqual(factory.wrapped.map((w) => new TextDecoder().decode(w)), ['through the wrapper one', 'through the wrapper two']);
-    } finally {
-      await ring.close();
-    }
-  });
-
-  it("surfaces the key wrapper's refusal of a key file, closing what it created", async () => {
-    const factory = new RecordingFactory();
-    const refusal = Object.assign(new Error("Key file 'k' was refused"), { code: 'EACCES' });
-    const wrapper = Object.assign(new FakeKeyWrapper(), { readKeyFile: async () => { throw refusal; } });
-    await assert.rejects(buildKeyRing({ ...base(factory), keyWrapper: wrapper, keyFiles: { 1: keyFile('wrapped') }, ephemeralKeys: [2] }), (e: unknown) => e === refusal);
-    assert.equal(factory.created.length, 0);
-  });
-
-  it("takes a key file's age from the key wrapper when it reads the time with the key, not from the path", async () => {
-    const path = keyFile('wrapped'); // written now, as the path's own modification time says
-    const written = Date.now() - 40 * DAY_MS;
-    class StampingWrapper extends FakeKeyWrapper {
-      calls = 0;
-      async readKeyFileWithModified(file: string): Promise<{ wrapped: Uint8Array; modifiedMs: number }> {
-        this.calls++;
-        return { wrapped: await this.readKeyFile(file), modifiedMs: written };
-      }
-    }
-    const keyWrapper = new StampingWrapper();
-    const ring = await buildKeyRing({ ...base(new RecordingFactory()), keyWrapper, keyFiles: { 1: path }, keyFileMaxAgeDays: 30 });
-    try {
-      assert.equal(keyWrapper.calls, 1);
-      assert.equal((ring.get(1) as DataEncryptionKey).deadline!.refuseAt, written + 30 * DAY_MS);
-      assert.throws(() => ring.createProtector('p').encrypt('new'), EncryptionLimitReachedError);
-    } finally {
-      await ring.close();
-    }
-
-    for (const modifiedMs of [Number.NaN, Number.POSITIVE_INFINITY, '5' as unknown as number]) {
-      const broken = Object.assign(new FakeKeyWrapper(), {
-        readKeyFileWithModified: async (file: string) => ({ wrapped: new Uint8Array(readFileSync(file)), modifiedMs }),
-      });
-      await assert.rejects(buildKeyRing({ ...base(new RecordingFactory()), keyWrapper: broken, keyFiles: { 1: path } }), InvalidKeyFileError, String(modifiedMs));
-    }
-  });
-
-  it('limits each key file to its age from the time it was last written, 365 days by default', async () => {
-    const path = keyFile('wrapped');
-    const written = statSync(path).mtimeMs;
-    for (const [maxAge, days] of [[undefined, 365], [30, 30]] as const) {
-      const ring = await buildKeyRing({ ...base(new RecordingFactory()), keyFiles: { 1: path }, keyFileMaxAgeDays: maxAge });
-      try {
-        const deadline = (ring.get(1) as DataEncryptionKey).deadline!;
-        assert.equal(deadline.refuseAt, written + days * DAY_MS);
-        assert.equal(deadline.warnAt, written + days * DAY_MS * 0.9);
-        assert.match(deadline.reason, new RegExp(`more than ${days} days ago`));
-      } finally {
-        await ring.close();
-      }
-    }
-  });
-
-  it('ages a key file written in the future from now, not from its timestamp', async () => {
-    const path = keyFile('wrapped', -3650); // dated ten years ahead
-    const before = Date.now();
-    const ring = await buildKeyRing({ ...base(new RecordingFactory()), keyFiles: { 1: path }, keyFileMaxAgeDays: 30 });
-    try {
-      const deadline = (ring.get(1) as DataEncryptionKey).deadline!;
-      assert.ok(deadline.refuseAt >= before + 30 * DAY_MS && deadline.refuseAt <= Date.now() + 30 * DAY_MS, `refuses at ${new Date(deadline.refuseAt).toISOString()}`);
-    } finally {
-      await ring.close();
-    }
-  });
-
-  it('reports a current key file nearing its age at startup, once, and keeps encrypting', async () => {
-    const { logger, withEventId } = capturingLogger();
-    const ring = await buildKeyRing({ ...base(new RecordingFactory()), keyFiles: { 1: keyFile('wrapped', 340) }, logger });
-    try {
-      assert.equal(withEventId(11).length, 1);
-      assert.equal(withEventId(11)[0]!.level, 'warn');
-      const protector = ring.createProtector('aging');
-      assert.equal(unprotect(protector, protector.encrypt('still fine')), 'still fine');
-      assert.equal(withEventId(11).length, 1);
-      assert.equal(withEventId(12).length, 0);
-    } finally {
-      await ring.close();
-    }
-  });
-
-  it('refuses to encrypt under a current key file past its age, reporting it at startup, but still decrypts', async () => {
-    const path = keyFile('wrapped', 20);
-    const factory = new RecordingFactory();
-    const before = await buildKeyRing({ ...base(factory), keyFiles: { 1: path }, keyFileMaxAgeDays: 30 });
-    const protector = before.createProtector('expiring');
-    const formatted = protector.encrypt('written in time');
-
-    const { logger, withEventId } = capturingLogger();
-    mock.timers.enable({ apis: ['Date'], now: Date.now() + 15 * DAY_MS }); // now 35 days old
-    try {
-      assert.throws(() => protector.encrypt('too late'), EncryptionLimitReachedError);
-      assert.equal(unprotect(protector, formatted), 'written in time');
-
-      const after = await buildKeyRing({ ...base(new RecordingFactory()), keyFiles: { 1: path }, keyFileMaxAgeDays: 30, logger });
-      try {
-        assert.equal(withEventId(12).length, 1);
-        assert.equal(withEventId(12)[0]!.attributes['log.level'], 'critical');
-        assert.throws(() => after.createProtector('expiring').encrypt('too late'), (e: unknown) => e instanceof EncryptionLimitReachedError && e.message.includes(path));
-        assert.equal(withEventId(12).length, 1);
-      } finally {
-        await after.close();
-      }
-    } finally {
-      mock.timers.reset();
-      await before.close();
-    }
-  });
-
-  it('never reports a superseded key file, which never encrypts', async () => {
-    const { logger, entries } = capturingLogger();
     const ring = await buildKeyRing({
-      ...base(new RecordingFactory()), keyFiles: { 1: keyFile('old', 400), 2: keyFile('new') }, logger,
+      ...base(factory), algorithm: AeadAlgorithm.ChaCha20Poly1305, disableEphemeralKeyRotation: true,
+      keyFiles: new Map<number, string | KeyFileConfig>([[1, 'one.key'], [2, { path: 'two.key', algorithm: AeadAlgorithm.Aes256Gcm }]]),
+      ephemeralKeys: [3, { version: 4, algorithm: AeadAlgorithm.Aes256Gcm }],
     });
     try {
-      assert.equal(ring.currentVersion, 2);
-      assert.deepEqual(entries, []);
-      const protector = ring.createProtector('rotated');
-      assert.equal(unprotect(protector, protector.encrypt('fine')), 'fine');
+      assert.deepEqual([1, 2, 3, 4].map((v) => ring.get(v).algorithm),
+        [AeadAlgorithm.ChaCha20Poly1305, AeadAlgorithm.Aes256Gcm, AeadAlgorithm.ChaCha20Poly1305, AeadAlgorithm.Aes256Gcm]);
     } finally {
       await ring.close();
     }
   });
 
-  it('puts no age limit on ephemeral keys', async () => {
-    const ring = await buildKeyRing({ ...base(new RecordingFactory()), ephemeralKeys: [1], disableEphemeralKeyRotation: true, keyFileMaxAgeDays: 1 });
-    try {
-      assert.equal((ring.get(1) as DataEncryptionKey).deadline, undefined);
-    } finally {
-      await ring.close();
-    }
-  });
-
-  it('reads every key file through the key wrapper, and fails with what it refuses', async () => {
-    const refusal = Object.assign(new Error('untrusted key file'), { code: 'EACCES' });
-    const paths: string[] = [];
-    const wrapper = new FakeKeyWrapper();
-    wrapper.readKeyFile = async (path: string) => {
-      paths.push(path);
-      if (path.endsWith('refused')) throw refusal;
-      return utf8('wrapped');
-    };
+  it('creates native ephemeral keys under the service name when asked, at build and at each rotation', async () => {
     const factory = new RecordingFactory();
-    const accepted = keyFile('ignored');
-    const ring = await buildKeyRing({ ...base(factory), keyWrapper: wrapper, keyFiles: { 1: accepted } });
-    await ring.close();
-    assert.deepEqual(paths, [accepted]);
-
-    const refused = join(dirname(accepted), 'refused');
-    writeFileSync(refused, 'wrapped');
-    await assert.rejects(buildKeyRing({ ...base(new RecordingFactory()), keyWrapper: wrapper, keyFiles: { 1: refused } }), refusal);
+    const ring = await buildKeyRingForTests({ ...base(factory), ephemeralKeys: [1], ephemeralKeyStorage: 'Native' }, { manualRotation: true });
+    try {
+      assert.ok(await ring.rotation!.rotate());
+      assert.deepEqual(factory.requests.map((r) => [r.kind, r.serviceName]), [['nativeEphemeral', 'test.service'], ['nativeEphemeral', 'test.service']]);
+    } finally {
+      await ring.close();
+    }
+    // Managed ephemeral keys alone need no service name.
+    const managed = await buildKeyRing({ cryptoProviderFactory: new RecordingFactory(), ephemeralKeys: [1] });
+    await managed.close();
   });
 
-  it('only reads a key file: its contents, mode and times are unchanged', { skip: process.platform === 'win32' }, async () => {
-    const path = keyFile('wrapped', 100);
-    chmodSync(path, 0o400);
-    const before = statSync(path);
-    const ring = await buildKeyRing({ ...base(new RecordingFactory()), keyFiles: { 1: path } });
-    await ring.close();
-    const after = statSync(path);
-    assert.equal(readFileSync(path, 'utf8'), 'wrapped');
-    assert.equal(after.mode, before.mode);
-    assert.equal(after.mtimeMs, before.mtimeMs);
-    assert.equal(after.uid, before.uid);
+  it("surfaces the factory's refusal of a key file, closing what it created", async () => {
+    const refusal = Object.assign(new Error("Key file 'k' was refused"), { code: 'EACCES' });
+    const factory = new (class extends RecordingFactory {
+      override async openKeyFile(serviceName: string, path: string, algorithm: AeadAlgorithm, signal?: AbortSignal) {
+        if (path.endsWith('refused.key')) throw refusal;
+        return super.openKeyFile(serviceName, path, algorithm, signal);
+      }
+    })();
+    await assert.rejects(buildKeyRing({ ...base(factory), keyFiles: { 1: 'fine.key', 2: 'refused.key' }, ephemeralKeys: [3] }), (e: unknown) => e === refusal);
+    assert.equal(factory.created.length, 1);
+    assert.equal(factory.created[0]!.closes, 1);
   });
 
   it('uses the configured format provider', async () => {
@@ -562,30 +427,25 @@ describe('buildKeyRing', () => {
   });
 
   it('closes every key it created when it fails partway', async () => {
-    const failing: Partial<KeyRingConfig>[] = [
-      { keyFiles: { 1: keyFile('wrapped') }, ephemeralKeys: [2, 1] },
-      { ephemeralKeys: [4], keyFiles: { 1: keyFile('wrapped'), 3: join(tmpdir(), 'missing-hkdfguard-key') } },
-    ];
-    for (const change of failing) {
-      const factory = new RecordingFactory();
-      await assert.rejects(buildKeyRing({ ...base(factory), ...change }));
-      assert.ok(factory.created.length > 0 && factory.created.every((p) => p.closes === 1));
-    }
+    const factory = new RecordingFactory();
+    await assert.rejects(buildKeyRing({ ...base(factory), keyFiles: { 1: 'one.key' }, ephemeralKeys: [2, 1] }), DuplicateVersionError);
+    assert.ok(factory.created.length === 3 && factory.created.every((p) => p.closes === 1));
   });
 
   it('creates nothing when the signal is already aborted', async () => {
     const factory = new RecordingFactory();
-    await assert.rejects(buildKeyRing({ ...base(factory), keyFiles: { 1: keyFile('wrapped') }, ephemeralKeys: [2], signal: AbortSignal.abort() }));
+    await assert.rejects(buildKeyRing({ ...base(factory), keyFiles: { 1: 'one.key' }, ephemeralKeys: [2], signal: AbortSignal.abort() }));
+    await assert.rejects(buildKeyRing({ ...base(factory), ephemeralKeys: [2], signal: AbortSignal.abort() }));
     assert.equal(factory.created.length, 0);
   });
-
 });
 
 describe('ephemeral key rotation', () => {
-  async function rotating(change: Partial<KeyRingConfig> = {}) {
+  async function rotating(change: Partial<KeyRingConfig> = {}, earlyRotationMinimumGapMs?: number) {
     const factory = new RecordingFactory();
     const log = capturingLogger();
-    const ring = await buildKeyRingForTests({ keyWrapper: new FakeKeyWrapper(), cryptoProviderFactory: factory, keyRefreshInterval: 60, ephemeralKeys: [1], logger: log.logger, ...change }, { manualRotation: true });
+    const ring = await buildKeyRingForTests({ cryptoProviderFactory: factory, ephemeralKeys: [1], logger: log.logger, ...change },
+      { manualRotation: true, earlyRotationMinimumGapMs });
     return { ring, factory, log, rotation: ring.rotation! };
   }
 
@@ -593,6 +453,7 @@ describe('ephemeral key rotation', () => {
     const { ring, rotation } = await rotating();
     assert.equal(ring.ephemeralKeyRotationIntervalMs, 24 * 3600 * 1000);
     assert.equal(rotation.retentionMs, 24 * 3600 * 1000);
+    assert.equal(rotation.earlyRotationMinimumGapMs, 60_000);
     await ring.close();
   });
 
@@ -610,38 +471,40 @@ describe('ephemeral key rotation', () => {
     await ring.close();
   });
 
-  it('never runs on a key-file ring, or when disabled', async () => {
+  it('gives each new key the algorithm of the version it replaces', async () => {
+    const { ring, factory, rotation } = await rotating({ ephemeralKeys: [{ version: 1, algorithm: AeadAlgorithm.ChaCha20Poly1305 }] });
+    assert.ok(await rotation.rotate());
+    assert.equal(ring.get(2).algorithm, AeadAlgorithm.ChaCha20Poly1305);
+    assert.equal(factory.requests.at(-1)!.algorithm, AeadAlgorithm.ChaCha20Poly1305);
+    await ring.close();
+  });
+
+  it('never runs on a key-file ring; with scheduled rotation disabled, rotates only early', async () => {
     const factory = new RecordingFactory();
-    const files = await buildKeyRing({ keyWrapper: new FakeKeyWrapper(), cryptoProviderFactory: factory, keyRefreshInterval: 60, keyFiles: { 4: keyFile('wrapped') } });
+    const files = await buildKeyRing({ cryptoProviderFactory: factory, serviceName: 'test.service', keyFiles: { 4: 'four.key' } });
     assert.equal(files.ephemeralKeyRotationIntervalMs, undefined);
-    const disabled = await buildKeyRing({ keyWrapper: new FakeKeyWrapper(), cryptoProviderFactory: factory, keyRefreshInterval: 60, ephemeralKeys: [1], disableEphemeralKeyRotation: true });
+    assert.equal(files.rotation, undefined);
+    const disabled = await buildKeyRing({ cryptoProviderFactory: factory, ephemeralKeys: [1], disableEphemeralKeyRotation: true });
     assert.equal(disabled.ephemeralKeyRotationIntervalMs, undefined);
+    assert.ok(disabled.rotation);
     await files.close();
     await disabled.close();
   });
 
-  it('refuses a key file above every ephemeral version before reading one, unless disabled', async () => {
+  it('refuses a key file above every ephemeral version before opening one, unless disabled', async () => {
     const factory = new RecordingFactory();
-    const reads: string[] = [];
-    const wrapper = Object.assign(new FakeKeyWrapper(), {
-      async readKeyFile(path: string): Promise<Uint8Array> {
-        reads.push(path);
-        return utf8('wrapped');
-      },
-    });
     const layout: KeyRingConfig = {
-      keyWrapper: wrapper, cryptoProviderFactory: factory, keyRefreshInterval: 60, keyFiles: { 1: keyFile('wrapped'), 3: keyFile('wrapped') }, ephemeralKeys: [2],
+      cryptoProviderFactory: factory, serviceName: 'test.service', keyFiles: { 1: 'one.key', 3: 'three.key' }, ephemeralKeys: [2],
     };
     await assert.rejects(buildKeyRing(layout),
       (e: unknown) => e instanceof HkdfGuardError && e.code === 'ERR_HKDFGUARD_INVALID_CONFIG' && e.message.startsWith('Key file version 3 is above every ephemeral version'));
-    assert.deepEqual(reads, []);
-    assert.equal(factory.created.length, 0);
+    assert.equal(factory.requests.length, 0);
 
     const disabled = await buildKeyRing({ ...layout, disableEphemeralKeyRotation: true });
     try {
       assert.equal(disabled.currentVersion, 3);
       assert.equal(disabled.ephemeralKeyRotationIntervalMs, undefined);
-      assert.equal(reads.length, 2);
+      assert.equal(factory.requests.filter((r) => r.kind === 'keyFile').length, 2);
     } finally {
       await disabled.close();
     }
@@ -695,7 +558,7 @@ describe('ephemeral key rotation', () => {
   });
 
   it('never retires key-file versions or the current key, and logs a failed close', async () => {
-    const { ring, rotation } = await rotating({ keyFiles: { 0: keyFile('wrapped') }, ephemeralKeyRetentionMinutes: 1 });
+    const { ring, rotation } = await rotating({ serviceName: 'test.service', keyFiles: { 0: 'zero.key' }, ephemeralKeyRetentionMinutes: 1 });
     await rotation.rotate();
     await rotation.retire(performance.now() + 24 * 3600_000);
     await rotation.retire(performance.now() + 48 * 3600_000);
@@ -737,5 +600,94 @@ describe('ephemeral key rotation', () => {
     assert.equal(await rotation.rotate(), false);
     assert.equal(ring.currentVersion, 1);
     assert.equal(ring.tryGet(2), undefined);
+  });
+
+  it('calls rotation callbacks on each rotation, before the old key is retired', async () => {
+    const { ring, rotation } = await rotating({ ephemeralKeyRetentionMinutes: 1 });
+    const seen: [number, boolean][] = [];
+    const onRotated = (version: number) => seen.push([version, ring.tryGet(version - 1) !== undefined]);
+    ring.addRotationCallback(onRotated);
+    await rotation.rotate();
+    await rotation.retire(performance.now() + 3600_000);
+    await rotation.rotate();
+    assert.deepEqual(seen, [[2, true], [3, true]]);
+    assert.equal(ring.tryGet(1), undefined);
+    await ring.close();
+  });
+});
+
+describe('early rotation', () => {
+  async function rotating(change: Partial<KeyRingConfig> = {}, earlyRotationMinimumGapMs?: number) {
+    const factory = new RecordingFactory();
+    const log = capturingLogger();
+    const ring = await buildKeyRingForTests({ cryptoProviderFactory: factory, ephemeralKeys: [1], logger: log.logger, ...change },
+      { manualRotation: true, earlyRotationMinimumGapMs });
+    return { ring, factory, log, rotation: ring.rotation! };
+  }
+
+  it('rotates once when the current ephemeral key can no longer encrypt; the failing call still throws', async () => {
+    const recorder = useSpanRecorder();
+    const { ring, factory, log, rotation } = await rotating({ disableEphemeralKeyRotation: true });
+    try {
+      const protector = ring.createProtector('early');
+      factory.created[0]!.encryptError = new EncryptionLimitReachedError('This key has reached its encryption limit of 2147483648.');
+      assert.throws(() => protector.encrypt('refused'), EncryptionLimitReachedError);
+      assert.throws(() => protector.encrypt('refused again'), EncryptionLimitReachedError); // merged into the same rotation
+      assert.equal(ring.currentVersion, 1, 'never on the caller\'s stack');
+      assert.equal(await rotation.earlyRotation, true);
+      assert.equal(ring.currentVersion, 2);
+      assert.ok(protector.encrypt('after').startsWith('enc::v2::'));
+      assert.equal(factory.ephemerals, 2);
+      const started = log.withEventId(14);
+      assert.equal(started.length, 1);
+      assert.equal(started[0]!.message, 'Early ephemeral key rotation started: version 1 can no longer encrypt (This key has reached its encryption limit of 2147483648.).');
+      const span = recorder.spans().find((s) => s.name === 'hkdfguard.data_protection.key_ring.rotate_ephemeral');
+      assert.equal(span?.attributes['hkdfguard.trigger'], 'limit');
+    } finally {
+      await ring.close();
+      await recorder.dispose();
+    }
+  });
+
+  it('starts at most once per minimum gap', async () => {
+    const { ring, factory, rotation } = await rotating({}, 60_000);
+    const protector = ring.createProtector('gap');
+    factory.created[0]!.encryptError = new EncryptionLimitReachedError('limit');
+    assert.throws(() => protector.encrypt('x'));
+    assert.ok(await rotation.earlyRotation);
+    factory.created[1]!.encryptError = new EncryptionLimitReachedError('limit');
+    assert.throws(() => protector.encrypt('x'));
+    assert.equal(rotation.earlyRotation, undefined);
+    assert.equal(ring.currentVersion, 2);
+
+    rotation.earlyRotationMinimumGapMs = 0;
+    assert.throws(() => protector.encrypt('x'));
+    assert.ok(await rotation.earlyRotation);
+    assert.equal(ring.currentVersion, 3);
+    await ring.close();
+  });
+
+  it('ignores a report from a version that is no longer current, and from a key file', async () => {
+    const { ring, factory, rotation } = await rotating({ serviceName: 'test.service', keyFiles: { 5: 'five.key' }, disableEphemeralKeyRotation: true }, 0);
+    // Version 5, a key file, is current.
+    factory.created[0]!.encryptError = new EncryptionLimitReachedError('limit');
+    assert.throws(() => ring.createProtector('files').encrypt('x'), EncryptionLimitReachedError);
+    assert.equal(rotation.earlyRotation, undefined);
+    // Version 1 reports, but isn't current.
+    factory.created[1]!.encryptError = new EncryptionLimitReachedError('limit');
+    assert.throws(() => ring.get(1).encrypt(utf8('x')), EncryptionLimitReachedError);
+    assert.equal(rotation.earlyRotation, undefined);
+    assert.equal(ring.currentVersion, 5);
+    await ring.close();
+  });
+
+  it('does nothing once the ring is closed', async () => {
+    const { ring, factory, rotation } = await rotating({}, 0);
+    const key = ring.get(1);
+    await ring.close();
+    factory.created[0]!.closes = 0; // let the provider encrypt, to reach the report
+    factory.created[0]!.encryptError = new EncryptionLimitReachedError('limit');
+    assert.throws(() => key.encrypt(utf8('x')), EncryptionLimitReachedError);
+    assert.equal(rotation.earlyRotation, undefined);
   });
 });

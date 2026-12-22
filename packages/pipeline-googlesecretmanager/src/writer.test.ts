@@ -5,7 +5,7 @@ import { protos, SecretManagerServiceClient } from '@google-cloud/secret-manager
 import * as grpc from '@grpc/grpc-js';
 import { InvalidArgumentError, isZero } from '@runsecure/hkdfguard-abstractions';
 import { crc32c } from '@runsecure/hkdfguard-abstractions/internal';
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-aesgcm256';
+import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { decryptPipelineValue, PIPELINE_FORMAT_LIMIT, secretPipelineWriterContract } from '@runsecure/hkdfguard-test-support';
 import { ResponseCapture, type AccessedSecretVersion } from './capture.js';

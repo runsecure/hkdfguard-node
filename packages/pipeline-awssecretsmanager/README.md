@@ -12,7 +12,7 @@ both from one call per secret. A SecretBinary is refused: the protector encrypts
 of the library's own and hands the SDK `{}` in its place, so the value never becomes a string.
 
 ```ts
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-aesgcm256';
+import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { AwsSecretsManagerSecretPipelineWriter } from '@runsecure/hkdfguard-pipeline-awssecretsmanager';
 

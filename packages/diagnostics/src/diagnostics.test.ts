@@ -24,7 +24,7 @@ describe('names', () => {
     assert.deepEqual(Object.values(Results), ['success', 'error', 'not_found']);
     assert.deepEqual(allComponents.map(([, c]) => c.sourceName), [
       'HkdfGuard', 'HkdfGuard.Cache', 'HkdfGuard.DataEncryptionKey', 'HkdfGuard.EncryptedConfiguration',
-      'HkdfGuard.CryptoProvider.AesGcm256', 'HkdfGuard.KeyWrapping.V1',
+      'HkdfGuard.CryptoProvider.Managed',
     ]);
   });
 });
@@ -113,13 +113,14 @@ describe('ComponentTelemetry', () => {
     }
   });
 
-  it('the crypto provider and key wrapping flags are independent of Root and each other', () => {
-    const { root, cryptoProviderAesGcm256, keyWrapping } = HkdfGuardTelemetry;
-    const restores = [withSensitiveLogging(root, true), withSensitiveLogging(cryptoProviderAesGcm256, false), withSensitiveLogging(keyWrapping, false)];
+  it('the managed crypto provider flag is independent of Root', () => {
+    const { root, cryptoProviderManaged } = HkdfGuardTelemetry;
+    const restores = [withSensitiveLogging(root, true), withSensitiveLogging(cryptoProviderManaged, false)];
     try {
-      assert.ok(!cryptoProviderAesGcm256.enableSensitiveLogging && !keyWrapping.enableSensitiveLogging);
-      cryptoProviderAesGcm256.enableSensitiveLogging = true;
-      assert.ok(!keyWrapping.enableSensitiveLogging);
+      assert.ok(!cryptoProviderManaged.enableSensitiveLogging);
+      cryptoProviderManaged.enableSensitiveLogging = true;
+      root.enableSensitiveLogging = false;
+      assert.ok(cryptoProviderManaged.enableSensitiveLogging);
     } finally {
       restores.reverse().forEach((restore) => restore());
     }
@@ -150,16 +151,17 @@ describe('HkdfGuardLog', () => {
   const cases: [string, (l: Logger) => void, string, number, string, boolean][] = [
     ['sensitiveOperationLogged', (l) => HkdfGuardLog.sensitiveOperationLogged(l, 'hkdfguard.cache.add', 'item'), 'debug', 1, 'hkdfguard.cache.add completed for item.', false],
     ['operationFailed', (l) => HkdfGuardLog.operationFailed(l, 'hkdfguard.cache.add', new Error('boom')), 'error', 2, 'hkdfguard.cache.add failed.', true],
-    ['keyRefreshFailed', (l) => HkdfGuardLog.keyRefreshFailed(l, 2, 'fail closed after 3 consecutive failures', new Error('KEK')), 'error', 3, 'Background key refresh failed (2 consecutive). Policy: fail closed after 3 consecutive failures.', true],
-    ['keyAccessSuspended', (l) => HkdfGuardLog.keyAccessSuspended(l, 3), 'error', 4, 'Key access suspended after 3 consecutive failed refreshes; the key has been zeroed and every operation under it fails until a refresh succeeds.', false],
-    ['keyAccessResumed', (l) => HkdfGuardLog.keyAccessResumed(l, 4), 'info', 5, 'Key access resumed: a background refresh succeeded after 4 consecutive failures.', false],
     ['ephemeralKeyRotated', (l) => HkdfGuardLog.ephemeralKeyRotated(l, 8), 'info', 6, 'Ephemeral key rotated: version 8 is now current.', false],
     ['ephemeralKeyRotationFailed', (l) => HkdfGuardLog.ephemeralKeyRotationFailed(l, 7, new Error('KEK')), 'error', 7, 'Ephemeral key rotation failed; version 7 stays current until the next attempt.', true],
     ['ephemeralKeyRetired', (l) => HkdfGuardLog.ephemeralKeyRetired(l, 5), 'info', 8, 'Ephemeral key retired: version 5 has been removed and its key zeroed; values encrypted under it no longer decrypt.', false],
     ['ephemeralKeyRetirementFailed', (l) => HkdfGuardLog.ephemeralKeyRetirementFailed(l, 5, new Error('x')), 'error', 9, 'Ephemeral key version 5 was removed from the ring, but disposing it failed.', true],
-    ['encryptionBudgetWarning', (l) => HkdfGuardLog.encryptionBudgetWarning(l, 100, 200), 'warn', 10, 'This key has performed 100 encryptions of its 200 AES-GCM limit; rotate it before the limit, when it stops encrypting.', false],
-    ['keyFileAgeWarning', (l) => HkdfGuardLog.keyFileAgeWarning(l, 3, '/etc/app/key.v3', new Date(Date.UTC(2027, 0, 2))), 'warn', 11, "Key file '/etc/app/key.v3' (version 3) stops encrypting at 2027-01-02T00:00:00.000Z, when it reaches its maximum age; deploy a new key file at a higher version before then.", false],
-    ['keyFileExpired', (l) => HkdfGuardLog.keyFileExpired(l, 3, '/etc/app/key.v3'), 'error', 12, "Key file '/etc/app/key.v3' (version 3) has passed its maximum age and no longer encrypts; values under it still decrypt. Deploy a new key file at a higher version.", false],
+    ['encryptionBudgetWarning', (l) => HkdfGuardLog.encryptionBudgetWarning(l, 100, 200), 'warn', 10, 'This key has performed 100 encryptions of its 200 limit; rotate it before the limit, when it stops encrypting.', false],
+    ['ephemeralKeyRotationStarted', (l) => HkdfGuardLog.ephemeralKeyRotationStarted(l, 7, 'encryption limit reached'), 'info', 14, 'Early ephemeral key rotation started: version 7 can no longer encrypt (encryption limit reached).', false],
+    ['nativeKeyAccessSuspended', (l) => HkdfGuardLog.nativeKeyAccessSuspended(l, 'key version 3'), 'error', 15, 'Key access suspended for key version 3: the native library could not refresh it and its policy fails closed. Calls fail until a refresh succeeds; see the native audit log.', false],
+    ['nativeKeyAccessResumed', (l) => HkdfGuardLog.nativeKeyAccessResumed(l, 'key version 3'), 'info', 16, 'Key access resumed for key version 3.', false],
+    ['nativeEncryptionLimitReached', (l) => HkdfGuardLog.nativeEncryptionLimitReached(l, 'key version 3'), 'error', 17, 'key version 3 has reached its encryption limit: it no longer encrypts; values under it still decrypt.', false],
+    ['nativeKeyRotationRequired', (l) => HkdfGuardLog.nativeKeyRotationRequired(l, 'key version 3', 'Deploy a new key file.'), 'error', 18, "key version 3 has passed the native policy's encrypt_max_age_seconds and no longer encrypts; values under it still decrypt. Deploy a new key file.", false],
+    ['nativePayloadExpired', (l) => HkdfGuardLog.nativePayloadExpired(l, 'key version 3'), 'error', 19, "key version 3 has passed the native policy's max_age_seconds, or its DEK is dated in the future: it no longer encrypts or decrypts.", false],
   ];
 
   for (const [name, call, level, eventId, message, carriesError] of cases) {
@@ -177,8 +179,19 @@ describe('HkdfGuardLog', () => {
 
   it('marks critical entries, which go to error', () => {
     const { logger, entries } = capture();
-    HkdfGuardLog.keyAccessSuspended(logger, 3);
+    HkdfGuardLog.nativeKeyAccessSuspended(logger, 'key version 3');
     assert.equal(entries[0]?.attributes[LogKeys.level], 'critical');
+    assert.equal(entries[0]?.attributes[LogKeys.key], 'key version 3');
+  });
+
+  it('does not reuse the removed event ids 3, 4, 5, 11 and 12', () => {
+    const ids = new Set<unknown>();
+    for (const [, call] of cases) {
+      const { logger, entries } = capture();
+      call(logger);
+      ids.add(entries[0]?.attributes[LogKeys.eventId]);
+    }
+    for (const removed of [3, 4, 5, 11, 12]) assert.ok(!ids.has(removed), `event ${removed}`);
   });
 
   it('writes nothing without a logger, or without the level', () => {

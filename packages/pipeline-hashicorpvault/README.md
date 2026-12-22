@@ -13,7 +13,7 @@ options every HkdfGuard Vault integration shares. The token comes from a `VaultT
 pipeline has no key ring to protect it with - copied into a buffer zeroed after each read.
 
 ```ts
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-aesgcm256';
+import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { HashiCorpVaultSecretPipelineWriter, StaticVaultTokenSource } from '@runsecure/hkdfguard-pipeline-hashicorpvault';
 

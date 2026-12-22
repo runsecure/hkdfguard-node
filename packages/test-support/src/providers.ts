@@ -1,59 +1,80 @@
-import { createCipheriv, createDecipheriv, randomBytes, randomFillSync } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes, randomFillSync, type CipherGCMTypes } from 'node:crypto';
 import {
-  AuthenticationFailedError, ClosedError, RefreshFailurePolicy, wipe,
-  type CryptoProvider, type CryptoProviderFactory, type CryptoProviderOptions, type DataEncryptionKey, type KeyWrapper,
+  AeadAlgorithm, aeadMaxPlaintextLength, aeadValueLength, AuthenticationFailedError, ClosedError, wipe,
+  type CryptoProvider, type CryptoProviderFactory, type DataEncryptionKey,
 } from '@runsecure/hkdfguard-abstractions';
 
+const NONCE = 12;
+const TAG = 16;
+
+function cipherName(algorithm: AeadAlgorithm): CipherGCMTypes | 'chacha20-poly1305' {
+  return algorithm === AeadAlgorithm.ChaCha20Poly1305 ? 'chacha20-poly1305' : 'aes-256-gcm';
+}
+
 /**
- * A minimal, real AES-256-GCM CryptoProvider with no refresh machinery - so the dek and cache
- * packages are tested against working crypto without depending on a cipher package. Records closes.
+ * A minimal, real AEAD CryptoProvider in the value form - so the dek and cache packages are tested
+ * against working crypto without depending on a provider package. AES-256-GCM by default; with
+ * ChaCha20-Poly1305 it uses `key` directly, with no key derivation, so its values are not
+ * interoperable with the managed or native providers' (AES-GCM values are). Records closes and
+ * encryptions; set `encryptError` to make encrypt fail (after zeroing the plaintext).
  */
 export class TestProvider implements CryptoProvider {
   readonly key = randomBytes(32);
   closes = 0;
   closeError: unknown;
-  /** Extra bytes encryptedAllocationLength over-allocates, to test trimming. */
+  encryptions = 0;
+  /** When set, encrypt zeroes its plaintext and throws this: an EncryptionLimitReachedError, say. */
+  encryptError: unknown;
+  /** Extra bytes valueBufferLength over-allocates, to test trimming. */
   overAllocate = 0;
 
-  encrypt(plaintext: Uint8Array, result: Uint8Array, aad?: Uint8Array): number {
+  constructor(readonly algorithm: AeadAlgorithm = AeadAlgorithm.Aes256Gcm) {}
+
+  encrypt(plaintext: Uint8Array, value: Uint8Array, aad?: Uint8Array): number {
     try {
       if (this.closes > 0) throw new ClosedError();
-      const nonce = randomFillSync(new Uint8Array(12));
-      const cipher = createCipheriv('aes-256-gcm', this.key, nonce);
+      if (this.encryptError !== undefined) throw this.encryptError;
+      this.encryptions++;
+      const nonce = randomFillSync(new Uint8Array(NONCE));
+      const cipher = createCipheriv(cipherName(this.algorithm) as CipherGCMTypes, this.key, nonce, { authTagLength: TAG });
       if (aad) cipher.setAAD(aad);
-      const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-      result.set(nonce, 0);
-      result.set(ciphertext, 12);
-      result.set(cipher.getAuthTag(), 12 + ciphertext.length);
-      return plaintext.length + 28;
+      const raw = Buffer.concat([nonce, cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
+      const length = aeadValueLength(plaintext.length);
+      if (value.length < length) throw new RangeError('value buffer too small');
+      return Buffer.from(value.buffer, value.byteOffset, value.byteLength).write(raw.toString('base64'), 'latin1');
     } finally {
       wipe(plaintext);
     }
   }
 
-  decrypt(ciphertext: Uint8Array, result: Uint8Array, aad?: Uint8Array): number {
+  decrypt(value: Uint8Array, result: Uint8Array, aad?: Uint8Array): number {
     if (this.closes > 0) throw new ClosedError();
-    const length = ciphertext.length - 28;
-    const decipher = createDecipheriv('aes-256-gcm', this.key, ciphertext.subarray(0, 12));
-    decipher.setAuthTag(ciphertext.subarray(12 + length));
+    const text = Buffer.from(value).toString('latin1');
+    const raw = Buffer.from(text, 'base64');
+    if (raw.toString('base64') !== text || raw.length < NONCE + TAG) throw new AuthenticationFailedError();
+    const length = raw.length - NONCE - TAG;
+    const decipher = createDecipheriv(cipherName(this.algorithm) as CipherGCMTypes, this.key, raw.subarray(0, NONCE), { authTagLength: TAG });
+    decipher.setAuthTag(raw.subarray(NONCE + length));
     if (aad) decipher.setAAD(aad);
-    const plaintext = decipher.update(ciphertext.subarray(12, 12 + length));
+    const plaintext = decipher.update(raw.subarray(NONCE, NONCE + length));
     try {
       decipher.final();
     } catch (error) {
+      wipe(plaintext);
       throw new AuthenticationFailedError(undefined, { cause: error });
     }
     if (result.length < length) throw new RangeError('result too small');
     result.set(plaintext);
+    wipe(plaintext);
     return length;
   }
 
-  encryptedAllocationLength(n: number): number {
-    return n + 28 + this.overAllocate;
+  valueBufferLength(plaintextLength: number): number {
+    return aeadValueLength(plaintextLength) + this.overAllocate;
   }
 
-  decryptedAllocationLength(n: number): number {
-    return Math.max(0, n - 28);
+  maxPlaintextLength(valueLength: number): number {
+    return aeadMaxPlaintextLength(valueLength);
   }
 
   async close(): Promise<void> {
@@ -64,20 +85,35 @@ export class TestProvider implements CryptoProvider {
 
 /** A DataEncryptionKey over a TestProvider, recording the AAD of every call. */
 export class RecordingKey implements DataEncryptionKey {
-  readonly provider = new TestProvider();
+  readonly provider: TestProvider;
   readonly encryptAads: Uint8Array[] = [];
   readonly decryptAads: Uint8Array[] = [];
 
-  encrypt(plaintext: Uint8Array, aad?: Uint8Array): Uint8Array {
-    this.encryptAads.push(Uint8Array.from(aad ?? []));
-    const result = new Uint8Array(plaintext.length + 28);
-    this.provider.encrypt(plaintext, result, aad);
-    return result;
+  constructor(algorithm: AeadAlgorithm = AeadAlgorithm.Aes256Gcm) {
+    this.provider = new TestProvider(algorithm);
   }
 
-  decrypt(ciphertext: Uint8Array, result: Uint8Array, aad?: Uint8Array): number {
+  get algorithm(): AeadAlgorithm {
+    return this.provider.algorithm;
+  }
+
+  encrypt(plaintext: Uint8Array, aad?: Uint8Array): Uint8Array {
+    const value = new Uint8Array(this.valueBufferLength(plaintext.length));
+    return value.subarray(0, this.encryptInto(plaintext, value, aad));
+  }
+
+  encryptInto(plaintext: Uint8Array, value: Uint8Array, aad?: Uint8Array): number {
+    this.encryptAads.push(Uint8Array.from(aad ?? []));
+    return this.provider.encrypt(plaintext, value, aad);
+  }
+
+  valueBufferLength(plaintextLength: number): number {
+    return this.provider.valueBufferLength(plaintextLength);
+  }
+
+  decrypt(value: Uint8Array, result: Uint8Array, aad?: Uint8Array): number {
     this.decryptAads.push(Uint8Array.from(aad ?? []));
-    return this.provider.decrypt(ciphertext, result, aad);
+    return this.provider.decrypt(value, result, aad);
   }
 
   close(): Promise<void> {
@@ -85,38 +121,53 @@ export class RecordingKey implements DataEncryptionKey {
   }
 }
 
-/** A CryptoProviderFactory creating TestProviders, recording what it was asked for. */
+/** One request a RecordingFactory served. */
+export interface FactoryRequest {
+  kind: 'keyFile' | 'nativeEphemeral' | 'ephemeral';
+  algorithm: AeadAlgorithm;
+  serviceName?: string;
+  keyFilePath?: string;
+}
+
+/**
+ * A CryptoProviderFactory creating TestProviders, recording what it was asked for. Key files and
+ * native ephemeral keys are TestProviders too: nothing here touches the file system.
+ */
 export class RecordingFactory implements CryptoProviderFactory {
   readonly created: TestProvider[] = [];
-  readonly wrapped: Uint8Array[] = [];
-  readonly options: CryptoProviderOptions[] = [];
+  readonly requests: FactoryRequest[] = [];
   ephemerals = 0;
   failNext: unknown;
-  /** Called inside createEphemeral, before it resolves. */
+  /** Called on each ephemeral creation (managed or native), before it returns. */
   onCreate: (() => void) | undefined;
 
-  async create(_wrapper: KeyWrapper, wrapped: Uint8Array, options: CryptoProviderOptions): Promise<CryptoProvider> {
-    options.signal?.throwIfAborted();
-    this.wrapped.push(wrapped);
-    return this.#record(options);
+  async openKeyFile(serviceName: string, keyFilePath: string, algorithm: AeadAlgorithm, signal?: AbortSignal): Promise<CryptoProvider> {
+    signal?.throwIfAborted();
+    return this.#record({ kind: 'keyFile', serviceName, keyFilePath, algorithm });
   }
 
-  async createEphemeral(_wrapper: KeyWrapper, options: CryptoProviderOptions): Promise<CryptoProvider> {
-    options.signal?.throwIfAborted();
+  async createNativeEphemeral(serviceName: string, algorithm: AeadAlgorithm, signal?: AbortSignal): Promise<CryptoProvider> {
+    signal?.throwIfAborted();
     this.ephemerals++;
     this.onCreate?.();
-    return this.#record(options);
+    return this.#record({ kind: 'nativeEphemeral', serviceName, algorithm });
   }
 
-  #record(options: CryptoProviderOptions): TestProvider {
+  createEphemeral(algorithm: AeadAlgorithm): CryptoProvider {
+    this.ephemerals++;
+    this.onCreate?.();
+    return this.#record({ kind: 'ephemeral', algorithm });
+  }
+
+  #record(request: FactoryRequest): TestProvider {
     if (this.failNext !== undefined) {
       const error = this.failNext;
       this.failNext = undefined;
       throw error;
     }
-    const provider = new TestProvider();
+    const provider = new TestProvider(request.algorithm);
     this.created.push(provider);
-    this.options.push({ ...options, refreshFailurePolicy: options.refreshFailurePolicy ?? RefreshFailurePolicy.default });
+    this.requests.push(request);
     return provider;
   }
 }

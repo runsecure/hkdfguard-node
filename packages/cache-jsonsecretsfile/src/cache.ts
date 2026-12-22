@@ -3,7 +3,7 @@ import { statSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import {
-  configurationAad, InvalidArgumentError, wipe, type EncryptedFormatProvider, type KeyRing, type KeyTrackingValue, type ProtectedReadOnlyCache,
+  aeadMaxPlaintextLength, configurationAad, InvalidArgumentError, wipe, type EncryptedFormatProvider, type KeyRing, type KeyTrackingValue, type ProtectedReadOnlyCache,
 } from '@runsecure/hkdfguard-abstractions';
 import { JsonReader, JsonToken, MalformedJsonError, untilAborted } from '@runsecure/hkdfguard-abstractions/internal';
 import { FilePerSecretCache, InvalidSecretDataError } from '@runsecure/hkdfguard-cache';
@@ -163,7 +163,8 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
    * @throws InvalidSecretDataError, AuthenticationFailedError, KeyFileError, KeyNotFoundError (rejecting) as decrypt, when the file is loaded
    */
   async maxDecryptedLength(name: string, signal?: AbortSignal): Promise<number | undefined> {
-    return (await this.#value(name, signal))?.value.length;
+    const value = await this.#value(name, signal);
+    return value === undefined ? undefined : aeadMaxPlaintextLength(value.value.length);
   }
 
   #decryptValue(name: string, value: KeyTrackingValue, result: Uint8Array): number {
@@ -299,8 +300,7 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
   // Decrypts value once into a buffer that is zeroed at once, so only values that authenticate under
   // their names - and key versions the ring holds - are ever kept.
   #authenticate(name: string, value: KeyTrackingValue): void {
-    // AEAD ciphertext is always at least as long as the plaintext it encloses.
-    const plaintext = new Uint8Array(value.value.length);
+    const plaintext = new Uint8Array(aeadMaxPlaintextLength(value.value.length));
     try {
       this.#decryptValue(name, value, plaintext);
     } finally {

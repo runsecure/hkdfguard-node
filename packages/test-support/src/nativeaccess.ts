@@ -1,5 +1,4 @@
 import { spawn } from 'node:child_process';
-import { MAX_WRAPPED_KEY_BYTES } from '@runsecure/hkdfguard-abstractions';
 
 /*
  * macOS: in the native library's legacy keychain mode a KEK's access list names the binary that
@@ -34,7 +33,7 @@ const checked = new Map<string, Promise<void>>();
 
 /**
  * Resolves once a native call under `service` has returned - on macOS, from a child process that
- * loads @runsecure/hkdfguard-keywrapping-native-v1 from `packageEntry` (its main module) - and
+ * loads `packageEntry` (native-interop's wrapper module, exporting NativeKeyWrapperV1) - and
  * rejects, explaining the unanswered keychain dialog, when it has not after `timeoutMs`. Once per
  * service per process. Resolves at once off macOS.
  */
@@ -51,7 +50,7 @@ export function awaitNativeAccess(service: string, packageEntry: string, timeout
 /** The probe itself, on any platform and uncached: one generateAndWrap in a child process, with a deadline. */
 export function probeNativeAccess(service: string, packageEntry: string, timeoutMs = NATIVE_ACCESS_TIMEOUT_MS): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    const child = spawn(process.execPath, ['-e', PROBE, packageEntry, service, String(MAX_WRAPPED_KEY_BYTES)], { stdio: 'ignore' });
+    const child = spawn(process.execPath, ['-e', PROBE, packageEntry, service, '512'], { stdio: 'ignore' });
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       reject(new Error(`The first native call under service '${service}' has not returned after ${timeoutMs / 1000}s. `

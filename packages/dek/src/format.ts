@@ -1,4 +1,6 @@
-import { HkdfGuardError, InvalidArgumentError, type EncryptedFormatProvider, type KeyTrackingValue } from '@runsecure/hkdfguard-abstractions';
+import {
+  aeadMaxPlaintextLength, HkdfGuardError, InvalidArgumentError, type EncryptedFormatProvider, type KeyTrackingValue,
+} from '@runsecure/hkdfguard-abstractions';
 import { AttributeNames, HkdfGuardTelemetry, SpanNames } from '@runsecure/hkdfguard-diagnostics';
 
 /** The longest formatted value, in characters, unless configured otherwise - room for about 3 KB of UTF-8 plaintext. */
@@ -16,10 +18,12 @@ const INT32_MIN = -(2 ** 31);
 const INT32_MAX = 2 ** 31 - 1;
 
 /**
- * The enc::v<version>::<base64> wire format, identical across ports. Formatted values are capped at
- * {@link maxEncryptedLength} characters: parse rejects anything longer before decoding it, so
- * oversized input can't force a large allocation ahead of any cryptographic check, and format
- * refuses to produce a value parse would then reject.
+ * The enc::v<version>::<base64> wire format, identical across ports. The text after the version is
+ * the value form itself - the canonical base64 a key's encrypt returns, as ASCII bytes - so format
+ * and parse only copy it between bytes and the string; neither decodes it. Formatted values are
+ * capped at {@link maxEncryptedLength} characters: parse rejects anything longer, so oversized input
+ * can't force a large allocation ahead of any cryptographic check, and format refuses to produce a
+ * value parse would then reject. parse refuses anything but canonical, padded, standard base64.
  */
 export class DefaultFormatProvider implements EncryptedFormatProvider {
   /** @param maxEncryptedLength The longest formatted value, in characters; positive. */
@@ -29,13 +33,20 @@ export class DefaultFormatProvider implements EncryptedFormatProvider {
     }
   }
 
-  format(value: KeyTrackingValue): string {
+  format(keyVersion: number, value: Uint8Array): string {
     const telemetry = HkdfGuardTelemetry.dataProtection;
     return telemetry.withSpan(SpanNames.dataProtection.formatProviderFormat, (span) => {
       telemetry.logSensitiveOperation(span, SpanNames.dataProtection.formatProviderFormat, {
-        [AttributeNames.keyVersion]: value.keyVersion, [AttributeNames.valueLength]: value.value.length,
+        [AttributeNames.keyVersion]: keyVersion, [AttributeNames.valueLength]: value.length,
       });
-      const formatted = `enc::v${value.keyVersion}::${Buffer.from(value.value.buffer, value.value.byteOffset, value.value.byteLength).toString('base64')}`;
+      const prefix = `enc::v${keyVersion}::`;
+      if (prefix.length + value.length > this.maxEncryptedLength) {
+        throw new InvalidFormatError(`The formatted value would be ${prefix.length + value.length} characters, over the ${this.maxEncryptedLength}-character limit.`);
+      }
+      const payload = Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('latin1');
+      // Only a value a key produced belongs here; anything else would format into a string parse refuses.
+      if (decodedLength(payload) === undefined) throw new InvalidFormatError('The value is not canonical, padded, standard base64.');
+      const formatted = prefix + payload;
       if (formatted.length > this.maxEncryptedLength) {
         throw new InvalidFormatError(`The formatted value would be ${formatted.length} characters, over the ${this.maxEncryptedLength}-character limit.`);
       }
@@ -49,18 +60,21 @@ export class DefaultFormatProvider implements EncryptedFormatProvider {
       telemetry.logSensitiveOperation(span, SpanNames.dataProtection.formatProviderParse, { [AttributeNames.encryptedLength]: encrypted.length });
       const { version, payload } = this.#segments(encrypted);
       if (decodedLength(payload) === undefined) throw new InvalidFormatError('Encrypted value is not valid base64.');
-      return { keyVersion: version, value: new Uint8Array(Buffer.from(payload, 'base64')) };
+      // The payload is ASCII once validated, so latin1 narrows it to the value's bytes one for one.
+      const value = new Uint8Array(payload.length);
+      Buffer.from(value.buffer).write(payload, 'latin1');
+      return { keyVersion: version, value };
     });
   }
 
-  /** The decoded payload's length - an upper bound on the plaintext - without decoding it. */
+  /** An upper bound on the plaintext, from the payload's length alone: aeadMaxPlaintextLength. */
   maxDecryptedLength(encrypted: string): number {
     const telemetry = HkdfGuardTelemetry.dataProtection;
     return telemetry.withSpan(SpanNames.dataProtection.formatProviderGetMaxDecryptedLength, (span) => {
       telemetry.logSensitiveOperation(span, SpanNames.dataProtection.formatProviderGetMaxDecryptedLength, { [AttributeNames.encryptedLength]: encrypted.length });
-      const length = decodedLength(this.#segments(encrypted).payload);
-      if (length === undefined) throw new InvalidFormatError('Encrypted value is not valid base64.');
-      return length;
+      const payload = this.#segments(encrypted).payload;
+      if (decodedLength(payload) === undefined) throw new InvalidFormatError('Encrypted value is not valid base64.');
+      return aeadMaxPlaintextLength(payload.length);
     });
   }
 

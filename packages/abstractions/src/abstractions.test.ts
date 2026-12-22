@@ -1,10 +1,11 @@
 import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
 import {
+  AEAD_NONCE_SIZE, AEAD_OVERHEAD, AEAD_TAG_SIZE, AeadAlgorithm, aeadAlgorithmName, aeadMaxPlaintextLength, aeadValueLength,
   AuthenticationFailedError, CACHE_AAD_PREFIX, cacheAad, CONFIGURATION_PURPOSE_PREFIX, configurationAad, configurationPurpose,
-  DEFAULT_MAX_REFRESH_FAILURES, HkdfGuardError, InvalidCacheNameError, InvalidConfigurationKeyError, InvalidServiceNameError,
-  isValidServiceName, isZero, jsonErrorLocation, jsonKind, KeyNotFoundError, MAX_ALLOWED_REFRESH_FAILURES, MAX_SERVICE_NAME_LENGTH, MAX_WRAPPED_KEY_BYTES, RefreshFailurePolicy,
-  serviceNameProblem, validateServiceName, wipe,
+  HkdfGuardError, InvalidArgumentError, InvalidCacheNameError, InvalidConfigurationKeyError, InvalidServiceNameError, isAeadAlgorithm,
+  isEphemeralKeyStorage, isValidServiceName, isZero, jsonErrorLocation, jsonKind, KeyNotFoundError, MAX_SERVICE_NAME_LENGTH,
+  parseAeadAlgorithm, serviceNameProblem, UnsupportedPlatformError, validateServiceName, wipe,
 } from './index.js';
 
 const utf8 = (s: string) => new TextEncoder().encode(s);
@@ -99,28 +100,43 @@ describe('service names', () => {
   });
 });
 
-describe('RefreshFailurePolicy', () => {
-  it('defaults to failing closed after three failures', () => {
-    assert.equal(DEFAULT_MAX_REFRESH_FAILURES, 3);
-    assert.equal(RefreshFailurePolicy.default.maxFailures, 3);
-    assert.ok(RefreshFailurePolicy.default.failsClosed);
-    assert.equal(String(RefreshFailurePolicy.default), 'fail closed after 3 consecutive failures');
+describe('AEAD algorithms', () => {
+  it('numbers them as every port does', () => {
+    assert.equal(AeadAlgorithm.Aes256Gcm, 1);
+    assert.equal(AeadAlgorithm.ChaCha20Poly1305, 2);
+    assert.ok(isAeadAlgorithm(1) && isAeadAlgorithm(2));
+    for (const n of [0, 3, -1, 1.5, '1', undefined]) assert.ok(!isAeadAlgorithm(n));
   });
 
-  it('fails closed after a chosen count, from one to one hundred', () => {
-    assert.equal(RefreshFailurePolicy.failClosedAfter(5).toString(), 'fail closed after 5 consecutive failures');
-    assert.equal(MAX_ALLOWED_REFRESH_FAILURES, 100);
-    assert.equal(RefreshFailurePolicy.failClosedAfter(100).maxFailures, 100);
-    for (const n of [0, -1, 1.5, Number.NaN, 101, 2 ** 31]) {
-      assert.throws(() => RefreshFailurePolicy.failClosedAfter(n), (e: unknown) => e instanceof HkdfGuardError && e.code === 'ERR_HKDFGUARD_INVALID_REFRESH_FAILURE_POLICY');
+  it('names them, and parses the names case-insensitively', () => {
+    assert.equal(aeadAlgorithmName(AeadAlgorithm.Aes256Gcm), 'Aes256Gcm');
+    assert.equal(aeadAlgorithmName(AeadAlgorithm.ChaCha20Poly1305), 'ChaCha20Poly1305');
+    assert.equal(parseAeadAlgorithm('aes256gcm'), AeadAlgorithm.Aes256Gcm);
+    assert.equal(parseAeadAlgorithm('CHACHA20POLY1305'), AeadAlgorithm.ChaCha20Poly1305);
+    assert.throws(() => aeadAlgorithmName(3 as AeadAlgorithm), (e: unknown) => e instanceof InvalidArgumentError && e.code === 'ERR_HKDFGUARD_INVALID_ALGORITHM');
+  });
+
+  it('knows the two ephemeral key storages', () => {
+    assert.ok(isEphemeralKeyStorage('Managed') && isEphemeralKeyStorage('Native'));
+    assert.ok(!isEphemeralKeyStorage('managed') && !isEphemeralKeyStorage(undefined));
+  });
+});
+
+describe('the value form', () => {
+  it('is the base64 of nonce, ciphertext and tag', () => {
+    assert.equal(AEAD_NONCE_SIZE + AEAD_TAG_SIZE, AEAD_OVERHEAD);
+    for (const n of [0, 1, 2, 3, 100, 1 << 20]) {
+      assert.equal(aeadValueLength(n), Buffer.alloc(n + AEAD_OVERHEAD).toString('base64').length, `n=${n}`);
     }
+    assert.equal(aeadValueLength(0), 40);
   });
 
-  it('fails open only when asked', () => {
-    const policy = RefreshFailurePolicy.failOpen();
-    assert.equal(policy.maxFailures, undefined);
-    assert.ok(!policy.failsClosed);
-    assert.equal(policy.toString(), 'fail open (the last good key stays in use)');
+  it('bounds the plaintext a value can hold, never below the truth', () => {
+    for (let n = 0; n < 200; n++) {
+      const m = aeadValueLength(n);
+      assert.ok(aeadMaxPlaintextLength(m) >= n && aeadMaxPlaintextLength(m) <= n + 2, `n=${n}`);
+    }
+    for (const m of [0, 3, 39]) assert.equal(aeadMaxPlaintextLength(m), 0);
   });
 });
 
@@ -139,10 +155,6 @@ describe('memory and limits', () => {
     last[63] = 1;
     assert.ok(!isZero(last));
   });
-
-  it('caps a wrapped key at 512 bytes', () => {
-    assert.equal(MAX_WRAPPED_KEY_BYTES, 512);
-  });
 });
 
 describe('errors', () => {
@@ -154,6 +166,7 @@ describe('errors', () => {
     assert.equal(error.name, 'KeyNotFoundError');
     assert.equal(error.cause, cause);
     assert.equal(new AuthenticationFailedError().code, 'ERR_HKDFGUARD_AUTHENTICATION_FAILED');
+    assert.equal(new UnsupportedPlatformError('no ChaCha20-Poly1305 here').code, 'ERR_HKDFGUARD_UNSUPPORTED_PLATFORM');
   });
 });
 

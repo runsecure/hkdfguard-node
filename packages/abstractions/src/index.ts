@@ -8,5 +8,4 @@
  */
 export * from './errors.js';
 export * from './rules.js';
-export * from './policy.js';
 export type * from './interfaces.js';

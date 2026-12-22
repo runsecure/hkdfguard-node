@@ -13,7 +13,7 @@ import {
 /*
  * The Windows key-file location rules. The rules themselves run on every platform, against security
  * descriptors built here; the tests that need Windows to parse SDDL, canonicalize a SID or name an
- * account run on Windows only. trustedkeyfile.test.ts runs the rules against real files.
+ * account run on Windows only. trustedfile.test.ts runs the rules against real files.
  */
 
 const isWindows = process.platform === 'win32';

@@ -153,13 +153,12 @@ const root = new ComponentTelemetry('HkdfGuard');
 /**
  * One {@link ComponentTelemetry} per component in the library. Root, Cache, DataProtection, and
  * EncryptedConfiguration share one sensitive-logging flag (set any of them, all four read the new
- * value); CryptoProviderAesGcm256 and KeyWrapping each keep their own.
+ * value); CryptoProviderManaged keeps its own.
  */
 export const HkdfGuardTelemetry = {
   root,
   cache: new ComponentTelemetry('HkdfGuard.Cache', root),
   dataProtection: new ComponentTelemetry('HkdfGuard.DataEncryptionKey', root),
   encryptedConfiguration: new ComponentTelemetry('HkdfGuard.EncryptedConfiguration', root),
-  cryptoProviderAesGcm256: new ComponentTelemetry('HkdfGuard.CryptoProvider.AesGcm256'),
-  keyWrapping: new ComponentTelemetry('HkdfGuard.KeyWrapping.V1'),
+  cryptoProviderManaged: new ComponentTelemetry('HkdfGuard.CryptoProvider.Managed'),
 } as const;

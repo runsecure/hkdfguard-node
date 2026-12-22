@@ -345,7 +345,7 @@ describe('FilePerSecretCache: keys', () => {
   it('refuses a value under a key version the ring doesn\'t hold', async (t) => {
     const f = fixture(t);
     if (f === undefined) return;
-    writeFileSync(join(f.folder, 'item'), new DefaultFormatProvider().format({ keyVersion: 7, value: new Uint8Array(randomBytes(40)) }));
+    writeFileSync(join(f.folder, 'item'), new DefaultFormatProvider().format(7, new TextEncoder().encode(randomBytes(40).toString('base64'))));
 
     await assert.rejects(f.cache().decrypt('item', new Uint8Array(64)), KeyNotFoundError);
   });

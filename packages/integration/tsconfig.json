@@ -5,10 +5,10 @@
   "references": [
     { "path": "../abstractions" },
     { "path": "../cache" },
-    { "path": "../cryptoprovider-aesgcm256" },
+    { "path": "../cryptoprovider-managed" },
     { "path": "../dek" },
     { "path": "../encryptedconfig" },
-    { "path": "../keywrapping-native-v1" },
+    { "path": "../native-interop" },
     { "path": "../test-support" }
   ]
 }

@@ -8,13 +8,13 @@ import {
   AuthenticationFailedError, configurationPurpose, InvalidArgumentError, KeyNotFoundError, type PipelineDataProtector, type ProtectedReadOnlyCache,
 } from '@runsecure/hkdfguard-abstractions';
 import { ProtectedCacheCollection } from '@runsecure/hkdfguard-cache';
-import { AesGcmCryptoProviderFactory, AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-aesgcm256';
+import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DataEncryptionKey, DefaultFormatProvider, KeyRing } from '@runsecure/hkdfguard-dek';
 import { AttributeNames, HkdfGuardTelemetry, MetricNames, SpanNames } from '@runsecure/hkdfguard-diagnostics';
 import { SecretPipelineWriter, type SecretRequest } from '@runsecure/hkdfguard-pipeline';
 import { FILE_TOO_LARGE, KeyFileError, KeyFileTrust } from '@runsecure/hkdfguard-securefile';
 import {
-  capturingLogger, FakeKeyWrapper, keyFileDirectory, RecordingKey, useMetricRecorder, useSpanRecorder, windowsCurrentUserSid,
+  capturingLogger, keyFileDirectory, RecordingKey, TestProvider, useMetricRecorder, useSpanRecorder, windowsCurrentUserSid,
 } from '@runsecure/hkdfguard-test-support';
 import { InvalidSecretDataError, JsonSecretsFileReadOnlyCache, type JsonSecretsFileCacheOptions } from './index.js';
 
@@ -122,7 +122,8 @@ describe('JsonSecretsFileReadOnlyCache: loading', () => {
 
     // What the application holds once the pipeline's key has been wrapped and unwrapped.
     const key = new Uint8Array(Buffer.from(new TextDecoder().decode(protector.keyBase64()), 'base64'));
-    const provider = await new AesGcmCryptoProviderFactory().create(new FakeKeyWrapper(key), utf8('wrapped'), { expirySeconds: 60 });
+    const provider = new TestProvider(); // AES-256-GCM over the key, as a key file's provider would be
+    provider.key.set(key);
     const ring = new KeyRing(new DefaultFormatProvider());
     ring.add(1, new DataEncryptionKey(provider));
     t.after(() => ring.close());
@@ -331,7 +332,7 @@ describe('JsonSecretsFileReadOnlyCache: refusals', () => {
     if (f === undefined) return;
     f.writeRaw(JSON.stringify({
       item: f.encrypt('item', 'fine'),
-      old: new DefaultFormatProvider().format({ keyVersion: 7, value: new Uint8Array(randomBytes(40)) }),
+      old: new DefaultFormatProvider().format(7, new TextEncoder().encode(randomBytes(40).toString('base64'))),
     }));
 
     await assert.rejects(f.cache().decrypt('item', new Uint8Array(16)), KeyNotFoundError);

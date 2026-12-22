@@ -5,7 +5,7 @@ import {
   GetSecretValueCommand, SecretsManagerClient, SecretsManagerServiceException, type SecretsManagerClientConfig,
 } from '@aws-sdk/client-secrets-manager';
 import { HkdfGuardError, InvalidArgumentError, isZero, type PipelineDataProtector } from '@runsecure/hkdfguard-abstractions';
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-aesgcm256';
+import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { decryptPipelineValue, PIPELINE_FORMAT_LIMIT, secretPipelineWriterContract } from '@runsecure/hkdfguard-test-support';
 import { AwsSecretsManagerSecretPipelineWriter, InvalidSecretDataError, SecretsNotFoundError, type GetSecretValueClient } from './index.js';

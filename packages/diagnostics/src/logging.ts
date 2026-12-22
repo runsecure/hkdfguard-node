@@ -18,8 +18,8 @@ export const LogKeys = {
   eventName: 'event.name',
   error: 'error',
   level: 'log.level',
-  refreshFailurePolicy: 'hkdfguard.refresh_failure_policy',
-  keyFilePath: 'hkdfguard.key_file.path',
+  /** The key a native-key event is about: its version and key file, never its payload. */
+  key: 'hkdfguard.key',
 } as const;
 
 type Level = 'debug' | 'info' | 'warn' | 'error' | 'critical';
@@ -72,33 +72,6 @@ export const HkdfGuardLog = {
     }, error);
   },
 
-  /**
-   * Error: a background attempt to re-reveal a key through its key wrapper failed - the KEK may
-   * have been revoked or become unreachable. Log it on every failure, whatever the policy: under
-   * fail-open it is the only sign the KEK is gone.
-   */
-  keyRefreshFailed(logger: Logger | undefined, consecutiveFailures: number, refreshFailurePolicy: string, error: unknown): void {
-    logEvent(logger, 'error', 3, 'KeyRefreshFailed',
-      () => `Background key refresh failed (${consecutiveFailures} consecutive). Policy: ${refreshFailurePolicy}.`, {
-        [AttributeNames.consecutiveFailures]: consecutiveFailures,
-        [LogKeys.refreshFailurePolicy]: refreshFailurePolicy,
-      }, error);
-  },
-
-  /** Critical: the refresh-failure limit was reached; the key is zeroed and every operation fails until a refresh succeeds. */
-  keyAccessSuspended(logger: Logger | undefined, consecutiveFailures: number): void {
-    logEvent(logger, 'critical', 4, 'KeyAccessSuspended',
-      () => `Key access suspended after ${consecutiveFailures} consecutive failed refreshes; the key has been zeroed and every operation under it fails until a refresh succeeds.`,
-      { [AttributeNames.consecutiveFailures]: consecutiveFailures });
-  },
-
-  /** Info: a refresh succeeded after key access had been suspended; operations resume. */
-  keyAccessResumed(logger: Logger | undefined, consecutiveFailures: number): void {
-    logEvent(logger, 'info', 5, 'KeyAccessResumed',
-      () => `Key access resumed: a background refresh succeeded after ${consecutiveFailures} consecutive failures.`,
-      { [AttributeNames.consecutiveFailures]: consecutiveFailures });
-  },
-
   /** Info: a scheduled rotation added a fresh ephemeral key, which is now current. */
   ephemeralKeyRotated(logger: Logger | undefined, keyVersion: number): void {
     logEvent(logger, 'info', 6, 'EphemeralKeyRotated',
@@ -130,29 +103,56 @@ export const HkdfGuardLog = {
   /** Warning: a key crossed the warning threshold of its encryption budget; rotate it before the limit. */
   encryptionBudgetWarning(logger: Logger | undefined, encryptionCount: number, encryptionLimit: number): void {
     logEvent(logger, 'warn', 10, 'EncryptionBudgetWarning',
-      () => `This key has performed ${encryptionCount} encryptions of its ${encryptionLimit} AES-GCM limit; rotate it before the limit, when it stops encrypting.`,
+      () => `This key has performed ${encryptionCount} encryptions of its ${encryptionLimit} limit; rotate it before the limit, when it stops encrypting.`,
       { [AttributeNames.encryptionCount]: encryptionCount, [AttributeNames.encryptionLimit]: encryptionLimit });
   },
 
   /**
-   * Warning: the current key file is nearing its maximum age, after which it stops encrypting.
-   * Logged once per key. Every port logs it with the same message: event 11 here and in .NET, Go
-   * and Python; Java, whose 11 was already taken, numbers it 12.
+   * Info: the current ephemeral key refused to encrypt - its encryption budget, or the native
+   * policy's encrypt_max_age_seconds, ran out - so an early rotation has started ahead of the
+   * schedule. EphemeralKeyRotated or EphemeralKeyRotationFailed follows. Event 14 in every port;
+   * events 11 and 12 (the removed key-file age events) are not reused.
    */
-  keyFileAgeWarning(logger: Logger | undefined, keyVersion: number, path: string, refuseAt: Date): void {
-    logEvent(logger, 'warn', 11, 'KeyFileAgeWarning',
-      () => `Key file '${path}' (version ${keyVersion}) stops encrypting at ${refuseAt.toISOString()}, when it reaches its maximum age; deploy a new key file at a higher version before then.`,
-      { [AttributeNames.keyVersion]: keyVersion, [LogKeys.keyFilePath]: path });
+  ephemeralKeyRotationStarted(logger: Logger | undefined, keyVersion: number, reason: string): void {
+    logEvent(logger, 'info', 14, 'EphemeralKeyRotationStarted',
+      () => `Early ephemeral key rotation started: version ${keyVersion} can no longer encrypt (${reason}).`,
+      { [AttributeNames.keyVersion]: keyVersion });
   },
 
-  /**
-   * Critical: the current key file has passed its maximum age and no longer encrypts; decryption
-   * still works. Logged once per key. Every port logs it with the same message: event 12 here and
-   * in .NET, Go and Python; Java numbers it 13 (see {@link keyFileAgeWarning}).
-   */
-  keyFileExpired(logger: Logger | undefined, keyVersion: number, path: string): void {
-    logEvent(logger, 'critical', 12, 'KeyFileExpired',
-      () => `Key file '${path}' (version ${keyVersion}) has passed its maximum age and no longer encrypts; values under it still decrypt. Deploy a new key file at a higher version.`,
-      { [AttributeNames.keyVersion]: keyVersion, [LogKeys.keyFilePath]: path });
+  // Events 15-19: a native key's state, logged by the native crypto provider - once per change,
+  // never per call. The native library audits each of these too. `key` describes the key (its
+  // version and key file, never its payload).
+
+  /** Critical: the native library suspended access to a key; every call fails until a refresh succeeds. */
+  nativeKeyAccessSuspended(logger: Logger | undefined, key: string): void {
+    logEvent(logger, 'critical', 15, 'NativeKeyAccessSuspended',
+      () => `Key access suspended for ${key}: the native library could not refresh it and its policy fails closed. Calls fail until a refresh succeeds; see the native audit log.`,
+      { [LogKeys.key]: key });
+  },
+
+  /** Info: a call under a key the native library had suspended succeeded again. */
+  nativeKeyAccessResumed(logger: Logger | undefined, key: string): void {
+    logEvent(logger, 'info', 16, 'NativeKeyAccessResumed', () => `Key access resumed for ${key}.`, { [LogKeys.key]: key });
+  },
+
+  /** Error: a native key reached its encryption budget: it no longer encrypts, and still decrypts. */
+  nativeEncryptionLimitReached(logger: Logger | undefined, key: string): void {
+    logEvent(logger, 'error', 17, 'NativeEncryptionLimitReached',
+      () => `${key} has reached its encryption limit: it no longer encrypts; values under it still decrypt.`,
+      { [LogKeys.key]: key });
+  },
+
+  /** Critical: a native key passed the policy's encrypt_max_age_seconds: it no longer encrypts, and still decrypts. */
+  nativeKeyRotationRequired(logger: Logger | undefined, key: string, remedy: string): void {
+    logEvent(logger, 'critical', 18, 'NativeKeyRotationRequired',
+      () => `${key} has passed the native policy's encrypt_max_age_seconds and no longer encrypts; values under it still decrypt. ${remedy}`,
+      { [LogKeys.key]: key });
+  },
+
+  /** Critical: a native key is past the policy's max_age_seconds, or dated in the future: it neither encrypts nor decrypts. */
+  nativePayloadExpired(logger: Logger | undefined, key: string): void {
+    logEvent(logger, 'critical', 19, 'NativePayloadExpired',
+      () => `${key} has passed the native policy's max_age_seconds, or its DEK is dated in the future: it no longer encrypts or decrypts.`,
+      { [LogKeys.key]: key });
   },
 };

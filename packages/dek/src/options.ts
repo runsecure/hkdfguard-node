@@ -1,8 +1,11 @@
 import {
-  HkdfGuardError, InvalidArgumentError, jsonErrorLocation, jsonKind, MAX_ALLOWED_REFRESH_FAILURES, RefreshFailurePolicy, serviceNameProblem,
-  type CryptoProviderFactory, type KeyWrapper,
+  HkdfGuardError, InvalidArgumentError, isAeadAlgorithm, isEphemeralKeyStorage, jsonErrorLocation, jsonKind, parseAeadAlgorithm, serviceNameProblem,
+  type AeadAlgorithm, type CryptoProviderFactory, type EphemeralKeyStorage,
 } from '@runsecure/hkdfguard-abstractions';
-import { keyFileSupersededProblem, MAX_EPHEMERAL_KEY_ROTATION_HOURS, MAX_KEY_FILE_MAX_AGE_DAYS, type KeyRingConfig } from './build.js';
+import { keyFileSupersededProblem, MAX_EPHEMERAL_KEY_ROTATION_HOURS, type KeyRingConfig } from './build.js';
+
+/** The longest EphemeralKeyRetentionHours accepted: ten years, as in every port. */
+export const MAX_EPHEMERAL_KEY_RETENTION_HOURS = 87_600;
 
 /** Options that break one or more rules; the message lists every rule broken. */
 export class InvalidOptionsError extends HkdfGuardError {
@@ -11,78 +14,79 @@ export class InvalidOptionsError extends HkdfGuardError {
   }
 }
 
-/** One key file: a version paired with the path of its wrapped DEK. */
+/** One key file: a version paired with the path of its wrapped DEK, and the key's algorithm when not the ring's. */
 export interface KeyFileOptions {
   Version: number;
   Path: string;
+  Algorithm?: AeadAlgorithm;
 }
 
 /**
  * The file-loadable form of {@link KeyRingConfig}: plain data with the field names and units of the
  * .NET port's HkdfGuardOptions, so one "HkdfGuard" section of an appsettings.json configures every
- * port. It carries no behavior - the key wrapper and crypto provider factory a ring needs are given
- * to {@link keyRingConfigFromOptions}.
+ * port. It carries no behavior - the crypto provider factory a ring needs is given to
+ * {@link keyRingConfigFromOptions}.
  */
 export interface KeyRingOptions {
-  /** Identifies this ring's KEK to the native KMS library. Required. */
+  /** Identifies this ring's KEK to the native library. Required with key files, and with native ephemeral keys. */
   ServiceName?: string;
-  /**
-   * Seconds (1-300) between re-reveals of each key through the KEK, and each reveal's deadline (see
-   * KeyRingConfig.keyRefreshInterval: 10 or more for TPM-backed keys).
-   */
-  KeyRefreshInterval?: number;
-  /** Consecutive failed refreshes before a key fails closed; 1-100. Can't be combined with FailOpenOnRefreshFailure. */
-  MaxRefreshFailures?: number;
-  /** Keeps the last good key in use however many refreshes fail. */
-  FailOpenOnRefreshFailure?: boolean;
-  /** Hours (1-596) between ephemeral key rotations. Can't be combined with DisableEphemeralKeyRotation. */
+  /** The ring's default algorithm, used by every key without one of its own; AES-256-GCM when unset. */
+  Algorithm?: AeadAlgorithm;
+  /** Where ephemeral keys live: 'Managed' (unset) or 'Native', which needs ServiceName and a KEK for it on the host. */
+  EphemeralKeyStorage?: EphemeralKeyStorage;
+  /** Hours (1-596) between scheduled ephemeral key rotations. Can't be combined with DisableEphemeralKeyRotation. */
   EphemeralKeyRotationHours?: number;
-  /** Keeps the ephemeral key built at startup current. Required when a KeyFiles version is above every EphemeralKeys version. */
+  /** Turns scheduled rotation off (early rotation still happens). Required when a KeyFiles version is above every EphemeralKeys version. */
   DisableEphemeralKeyRotation?: boolean;
-  /** Hours (at least 1) a superseded ephemeral key stays registered for decryption. */
+  /** Hours (1-87,600) a superseded ephemeral key stays registered for decryption. */
   EphemeralKeyRetentionHours?: number;
-  /** Days (1-3650) after a key file was last written that it stops encrypting; 365 when unset. Every port reads this field. */
-  KeyFileMaxAgeDays?: number;
-  /** Versions whose wrapped DEK is read from a file. */
+  /** Versions whose DEK is in a key file, opened by the native library. */
   KeyFiles?: KeyFileOptions[];
   /** Versions whose DEK is generated at startup and never written to disk. */
   EphemeralKeys?: number[];
 }
 
 const FIELDS: (keyof KeyRingOptions)[] = [
-  'ServiceName', 'KeyRefreshInterval', 'MaxRefreshFailures', 'FailOpenOnRefreshFailure', 'EphemeralKeyRotationHours',
-  'DisableEphemeralKeyRotation', 'EphemeralKeyRetentionHours', 'KeyFileMaxAgeDays', 'KeyFiles', 'EphemeralKeys',
+  'ServiceName', 'Algorithm', 'EphemeralKeyStorage', 'EphemeralKeyRotationHours', 'DisableEphemeralKeyRotation',
+  'EphemeralKeyRetentionHours', 'KeyFiles', 'EphemeralKeys',
 ];
+const ALGORITHMS = 'Aes256Gcm or ChaCha20Poly1305';
 
 /**
  * Every rule {@link keyRingConfigFromOptions} enforces, as the .NET port's validator words them - a
- * valid ServiceName, every range, no contradictory settings, at least one key, a path for every key
- * file, no version registered twice, and, unless rotation is disabled, no key file above every
- * ephemeral version. Empty when the options are valid.
+ * valid ServiceName, and one wherever a KEK is needed, every range, known algorithms and storage, no
+ * contradictory settings, at least one key, a path for every key file, no version registered twice,
+ * and, unless rotation is disabled, no key file above every ephemeral version. Empty when the
+ * options are valid.
  */
 export function validateKeyRingOptions(options: KeyRingOptions): string[] {
   const failures: string[] = [];
-  const problem = serviceNameProblem(options.ServiceName?.trim() === '' ? undefined : options.ServiceName);
+  const serviceName = options.ServiceName?.trim() === '' ? undefined : options.ServiceName;
+  // Validated when set; required only where a KEK is used (below).
+  const problem = serviceName === undefined ? undefined : serviceNameProblem(serviceName);
   if (problem !== undefined) failures.push(`ServiceName is invalid: ${problem}`);
 
   const outside = (value: number | undefined, min: number, max = Infinity) => value !== undefined && !(Number.isInteger(value) && value >= min && value <= max);
-  if (outside(options.KeyRefreshInterval, 1, 300)) failures.push('KeyRefreshInterval must be between 1 and 300 seconds.');
-  if (outside(options.MaxRefreshFailures, 1, MAX_ALLOWED_REFRESH_FAILURES)) failures.push(`MaxRefreshFailures must be between 1 and ${MAX_ALLOWED_REFRESH_FAILURES}.`);
   if (outside(options.EphemeralKeyRotationHours, 1, MAX_EPHEMERAL_KEY_ROTATION_HOURS)) failures.push(`EphemeralKeyRotationHours must be between 1 and ${MAX_EPHEMERAL_KEY_ROTATION_HOURS}.`);
-  if (outside(options.EphemeralKeyRetentionHours, 1)) failures.push('EphemeralKeyRetentionHours must be at least 1.');
-  if (outside(options.KeyFileMaxAgeDays, 1, MAX_KEY_FILE_MAX_AGE_DAYS)) failures.push(`KeyFileMaxAgeDays must be between 1 and ${MAX_KEY_FILE_MAX_AGE_DAYS}.`);
+  if (outside(options.EphemeralKeyRetentionHours, 1, MAX_EPHEMERAL_KEY_RETENTION_HOURS)) failures.push(`EphemeralKeyRetentionHours must be between 1 and ${MAX_EPHEMERAL_KEY_RETENTION_HOURS}.`);
   if (options.DisableEphemeralKeyRotation && options.EphemeralKeyRotationHours !== undefined) {
     failures.push("DisableEphemeralKeyRotation and EphemeralKeyRotationHours can't both be set: one turns rotation off, the other schedules it.");
-  }
-  if (options.FailOpenOnRefreshFailure && options.MaxRefreshFailures !== undefined) {
-    failures.push("FailOpenOnRefreshFailure and MaxRefreshFailures can't both be set: one fails open, the other fails closed.");
   }
 
   const keyFiles = options.KeyFiles ?? [];
   const ephemeral = options.EphemeralKeys ?? [];
   if (keyFiles.length === 0 && ephemeral.length === 0) failures.push('At least one key file or ephemeral key is required.');
+  if (keyFiles.length > 0 && serviceName === undefined) failures.push('ServiceName is required with key files: it names the KEK they are wrapped under.');
+  if (options.Algorithm !== undefined && !isAeadAlgorithm(options.Algorithm)) failures.push(`Algorithm must be ${ALGORITHMS}.`);
+  if (options.EphemeralKeyStorage !== undefined && !isEphemeralKeyStorage(options.EphemeralKeyStorage)) failures.push('EphemeralKeyStorage must be Managed or Native.');
+  if (options.EphemeralKeyStorage === 'Native' && ephemeral.length > 0 && serviceName === undefined) {
+    failures.push('ServiceName is required with native ephemeral keys: it names the KEK they are wrapped under.');
+  }
   for (const keyFile of keyFiles) {
     if ((keyFile.Path ?? '').trim() === '') failures.push(`KeyFiles version ${keyFile.Version} is missing a path.`);
+    if (keyFile.Algorithm !== undefined && !isAeadAlgorithm(keyFile.Algorithm)) {
+      failures.push(`KeyFiles version ${keyFile.Version} has an unknown algorithm; it must be ${ALGORITHMS}.`);
+    }
   }
   const seen = new Map<number, number>();
   for (const version of [...keyFiles.map((k) => k.Version), ...ephemeral]) {
@@ -101,25 +105,22 @@ export function validateKeyRingOptions(options: KeyRingOptions): string[] {
  *
  * @throws InvalidOptionsError listing every rule broken.
  */
-export function keyRingConfigFromOptions(options: KeyRingOptions, keyWrapper: KeyWrapper, cryptoProviderFactory: CryptoProviderFactory): KeyRingConfig {
+export function keyRingConfigFromOptions(options: KeyRingOptions, cryptoProviderFactory: CryptoProviderFactory): KeyRingConfig {
   const failures = validateKeyRingOptions(options);
   if (failures.length > 0) throw new InvalidOptionsError(failures);
 
+  const serviceName = options.ServiceName?.trim() === '' ? undefined : options.ServiceName;
   const config: KeyRingConfig = {
-    keyWrapper,
     cryptoProviderFactory,
-    // Unset, buildKeyRing reports it as missing - the same as the other ports.
-    keyRefreshInterval: options.KeyRefreshInterval ?? Number.NaN,
-    serviceName: options.ServiceName,
-    keyFiles: Object.fromEntries((options.KeyFiles ?? []).map((k) => [k.Version, k.Path])),
+    keyFiles: new Map((options.KeyFiles ?? []).map((k) => [k.Version, { path: k.Path, algorithm: k.Algorithm }])),
     ephemeralKeys: [...(options.EphemeralKeys ?? [])],
   };
-  if (options.FailOpenOnRefreshFailure) config.refreshFailurePolicy = RefreshFailurePolicy.failOpen();
-  else if (options.MaxRefreshFailures !== undefined) config.refreshFailurePolicy = RefreshFailurePolicy.failClosedAfter(options.MaxRefreshFailures);
+  if (serviceName !== undefined) config.serviceName = serviceName;
+  if (options.Algorithm !== undefined) config.algorithm = options.Algorithm;
+  if (options.EphemeralKeyStorage !== undefined) config.ephemeralKeyStorage = options.EphemeralKeyStorage;
   if (options.DisableEphemeralKeyRotation) config.disableEphemeralKeyRotation = true;
   if (options.EphemeralKeyRotationHours !== undefined) config.ephemeralKeyRotationHours = options.EphemeralKeyRotationHours;
   if (options.EphemeralKeyRetentionHours !== undefined) config.ephemeralKeyRetentionMinutes = options.EphemeralKeyRetentionHours * 60;
-  if (options.KeyFileMaxAgeDays !== undefined) config.keyFileMaxAgeDays = options.KeyFileMaxAgeDays;
   return config;
 }
 
@@ -159,6 +160,20 @@ export function keyRingOptionsFromJson(document: string, section = 'HkdfGuard'):
     if (typeof value === 'string' && /^(true|false)$/i.test(value.trim())) return value.trim().toLowerCase() === 'true';
     throw fail(`'${at(field)}' must be true or false, got ${jsonKind(value)}.`);
   };
+  // As .NET's binder reads an enum: its name, ignoring case, or its number.
+  const algorithm = (value: unknown, field: string): AeadAlgorithm => {
+    const parsed = typeof value === 'string'
+      ? (/^\s*\d+\s*$/.test(value) ? Number(value) : parseAeadAlgorithm(value))
+      : value;
+    if (!isAeadAlgorithm(parsed)) throw fail(`'${at(field)}' must be ${ALGORITHMS}, got ${jsonKind(value)}.`);
+    return parsed;
+  };
+  const storage = (value: unknown, field: string): EphemeralKeyStorage => {
+    const lower = typeof value === 'string' ? value.trim().toLowerCase() : undefined;
+    if (lower === 'managed' || lower === '0') return 'Managed';
+    if (lower === 'native' || lower === '1') return 'Native';
+    throw fail(`'${at(field)}' must be Managed or Native, got ${jsonKind(value)}.`);
+  };
   const array = (value: unknown, field: string): unknown[] => {
     if (Array.isArray(value)) return value;
     // .NET configuration has no arrays: they arrive as objects keyed "0", "1", ... - accept those too.
@@ -177,7 +192,12 @@ export function keyRingOptionsFromJson(document: string, section = 'HkdfGuard'):
         if (typeof value !== 'string') throw fail(`'${at(field)}' must be a string.`);
         options.ServiceName = value;
         break;
-      case 'FailOpenOnRefreshFailure':
+      case 'Algorithm':
+        options.Algorithm = algorithm(value, field);
+        break;
+      case 'EphemeralKeyStorage':
+        options.EphemeralKeyStorage = storage(value, field);
+        break;
       case 'DisableEphemeralKeyRotation':
         options[field] = boolean(value, field);
         break;
@@ -185,7 +205,10 @@ export function keyRingOptionsFromJson(document: string, section = 'HkdfGuard'):
         options.KeyFiles = array(value, field).map((entry, i) => {
           if (!isObject(entry)) throw fail(`'${at(`${field}:${i}`)}' must be an object with Version and Path.`);
           const path = memberIgnoringCase(entry, 'Path');
-          return { Version: integer(memberIgnoringCase(entry, 'Version'), `${field}:${i}:Version`), Path: typeof path === 'string' ? path : '' };
+          const keyFile: KeyFileOptions = { Version: integer(memberIgnoringCase(entry, 'Version'), `${field}:${i}:Version`), Path: typeof path === 'string' ? path : '' };
+          const own = memberIgnoringCase(entry, 'Algorithm');
+          if (own !== undefined && own !== null) keyFile.Algorithm = algorithm(own, `${field}:${i}:Algorithm`);
+          return keyFile;
         });
         break;
       case 'EphemeralKeys':

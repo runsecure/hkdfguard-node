@@ -2,7 +2,9 @@ import {
   AlreadyExistsError, cacheMatchKey, type KeyRing, type KeyTrackingValue, type ProtectedCache as ProtectedCacheContract,
   type ProtectedReadOnlyCache,
 } from '@runsecure/hkdfguard-abstractions';
-import { AttributeNames, CacheMetrics, HkdfGuardLog, HkdfGuardTelemetry, Results, SpanNames, type Logger } from '@runsecure/hkdfguard-diagnostics';
+import {
+  AttributeNames, CacheMetrics, HkdfGuardLog, HkdfGuardTelemetry, recordException, Results, SpanNames, type Logger,
+} from '@runsecure/hkdfguard-diagnostics';
 import { Store, type CacheSource } from './store.js';
 
 /** Options for a {@link ProtectedCache}. */
@@ -17,6 +19,10 @@ export interface ProtectedCacheOptions {
  * The read/write protected cache: values are encrypted under the key ring's current key when
  * stored and bound to their names; names match ignoring ASCII case only. Nothing here holds
  * plaintext beyond a single call. The key ring is the caller's: the cache never closes keys.
+ *
+ * When the ring rotates, the cache re-encrypts every value under the new key while the old one still
+ * decrypts (KeyRing.addRotationCallback), so values outlive the key they were stored under. A value
+ * that fails to re-encrypt is logged, keeps its old key, and expires once that key is retired.
  */
 // Set by ProtectedCache's static block.
 let entriesOf: (cache: ProtectedCache) => Map<string, KeyTrackingValue>;
@@ -32,10 +38,29 @@ export function cacheEntriesForTests(cache: ProtectedCache): Map<string, KeyTrac
 export class ProtectedCache implements ProtectedCacheContract {
   readonly #store: Store;
   readonly #logger: Logger | undefined;
+  // Held here: the ring holds its callbacks weakly, so this lives exactly as long as the cache.
+  readonly #onRotated = (): void => this.#reEncryptAfterRotation();
 
   constructor(ring: KeyRing, options: ProtectedCacheOptions = {}) {
     this.#store = new Store(ring, options.source);
     this.#logger = options.logger;
+    ring.addRotationCallback?.(this.#onRotated);
+  }
+
+  #reEncryptAfterRotation(): void {
+    const telemetry = HkdfGuardTelemetry.cache;
+    const operation = SpanNames.cache.reEncrypt;
+    let failures: unknown[] = [];
+    telemetry.withSpan(operation, (span) => {
+      failures = this.#store.reEncryptUnderCurrentKey();
+      for (const failure of failures) {
+        try { recordException(span, failure); } catch { /* the application's tracer */ }
+        try { HkdfGuardLog.operationFailed(this.#logger, operation, failure); } catch { /* the application's logger */ }
+      }
+    });
+    try {
+      CacheMetrics.operations.add(1, { [AttributeNames.operationName]: operation, [AttributeNames.result]: failures.length === 0 ? Results.success : Results.error });
+    } catch { /* the application's meter */ }
   }
 
   /**

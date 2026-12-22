@@ -66,7 +66,7 @@ provisioned host at every step that touches native code.
 
 ### Step 0. Baseline
 
-**Status (2026-12-21): done, uncommitted.**
+**Status (2026-12-21): done, committed.**
 - L7/L8: recovered from the saved source diff, and its tests and docs rewritten. 18 writer tests
   and 2 resolver tests fail without the source change.
 - Corpus: `packages/dek/src/compatibility/corpus-node-0.9.2.json` (25 entries) was generated at
@@ -84,6 +84,21 @@ provisioned host at every step that touches native code.
    tests, with a note naming its source commit.
 
 ### Step 1. Abstractions, managed keys and the ring (spec §7, §8.1-§8.4, §12)
+
+**Status (2026-12-21): done, uncommitted.**
+- Full suite: 2186 pass, 0 fail, 8 skipped. The native end-to-end tests in `packages/integration`
+  are one skipped placeholder until step 2 rewrites them, and `testservice.ts` is gone.
+- `NativeKeyWrapperV1` stays in native-interop for now: internal (not exported) and no longer a
+  `KeyWrapper`. Step 2 replaces it.
+- `quietly` stays in cryptoprovider-managed; the session uses it for span and log calls.
+- Node has no `HasFormatMarker`: encryptedconfig parses every value, so that item does not apply.
+- M3 needed no new hook: the store already expires entries under retired keys (§7).
+- `ProtectedCache` re-encrypts its entries on rotation, and the store still treats an entry
+  under a retired key as missing (where .NET throws on a ring that does not notify).
+- `scripts/check.sh`, `build.yml` and `release.yml` name the renamed packages. These docs still
+  describe key wrappers, and step 5 rewrites them: README.md, docs/README.md,
+  docs/getting-started.md, docs/reference/cli.md, docs/how-to/use-hashicorp-vault-client.md and
+  packages/integration-hashicorpvault/README.md.
 
 - **abstractions**: add `AeadAlgorithm` (`Aes256Gcm = 1`, `ChaCha20Poly1305 = 2`) and
   `EphemeralKeyStorage`. Rewrite `CryptoProvider` in value form: `algorithm`,

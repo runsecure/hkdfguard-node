@@ -16,8 +16,8 @@ import {
 
 /**
  * Reads the file at `path`, refusing it unless only the operating system's administrators and
- * `trust` could have written or replaced it - the same symbolic-link, ownership and permission checks
- * {@link readTrustedKeyFile} applies - or if it is longer than `maxBytes`, and with none of a key
+ * `trust` could have written or replaced it - the symbolic-link, ownership and permission checks
+ * the native library makes on a key file - or if it is longer than `maxBytes`, and with none of a key
  * file's rules about its contents: for secret files, certificates and anything else that must come
  * from where only administrators and {@link KeyFileTrust} principals could have put it. What the
  * contents must look like is the caller's to check. For contents that are not themselves secret - a
@@ -26,7 +26,7 @@ import {
  * At most one byte past `maxBytes` is read, whatever the file reports as its length, so a wrong path
  * (a log, a device) can't make it read without end; the buffer is allocated at that size up front,
  * so keep it close to the largest file expected. The checks and the read are made on the calling
- * thread, as {@link readTrustedKeyFile}'s are.
+ * thread.
  *
  * @param path The file's path, absolute or relative to the working directory.
  * @param trust Who besides administrators is trusted; {@link KeyFileTrust.administratorsOnly} for no one.
@@ -87,7 +87,7 @@ export const SHARING_RETRY_DELAYS_MS: readonly number[] = [25, 50, 100, 200];
  * `attempt`'s result, trying again after each of {@link SHARING_RETRY_DELAYS_MS} while it fails only
  * because another process has the file open without sharing it (Windows); the last such failure is
  * thrown. Anything else it throws, and the abort of `signal` while waiting, ends it at once.
- * Exported from this module for trustedkeyfile.ts and the tests, never from the package index.
+ * Exported from this module for the tests, never from the package index.
  */
 export async function whileNotShared<T>(attempt: () => T, signal: AbortSignal | undefined): Promise<T> {
   for (let retry = 0; ; retry++) {
@@ -142,7 +142,7 @@ export interface TrustedFile {
  * Opens `path` for reading once the platform's checks have passed - refusing it if another process
  * has it open for writing or without sharing it, and while it's open no one can open it for writing - hands it to `use`,
  * and closes it whatever `use` does. The arguments must already be valid. Exported from this module
- * for trustedkeyfile.ts and the tests, which check the platform dispatch, never from the package index.
+ * for the tests, which check the platform dispatch, never from the package index.
  *
  * @throws KeyFileError 'ENOENT', 'EACCES', 'EBUSY' or the system's code, as {@link readTrustedFile}.
  * @throws InvalidArgumentError `trust` names a Windows principal that can't be trusted.

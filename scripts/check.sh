@@ -8,7 +8,7 @@
 #
 # Usage (from the repository root, or anywhere):
 #   scripts/check.sh                                 # every package
-#   scripts/check.sh packages/keywrapping-native-v1  # one or more package directories (tests only)
+#   scripts/check.sh packages/native-interop        # one or more package directories (tests only)
 #
 # Needs Node.js 22 or later. With an older node on PATH:
 #   npx -y -p node@22 -c scripts/check.sh
@@ -17,30 +17,14 @@
 #   HKDFGUARD_CHECK_INSTALL 0 skips the clean install (npm ci), keeping node_modules as it is.
 #   HKDFGUARD_CHECK_AUDIT   0 skips npm audit (no network).
 #   HKDFGUARD_TEST_SERVICE  a provisioned native service: the native round trips then run too.
-#   HKDFGUARD_TEST_AWS_KMS_KEY_ID  a symmetric AWS KMS key: the AWS KMS integration tests then run too.
-#   HKDFGUARD_TEST_AZURE_WRAP_KEY_ID, HKDFGUARD_TEST_AZURE_SIGN_KEY_ID  an RSA and an EC P-256 Azure Key
-#                                  Vault key (or azure.test.properties): the Azure integration tests run too.
-#   HKDFGUARD_TEST_GOOGLE_KMS_KEY_NAME  a symmetric Google Cloud KMS key (or google.test.properties): the
-#                                  Google Cloud KMS integration tests run too.
-#   HKDFGUARD_TEST_VAULT_TRANSIT_KEY  a Vault transit key (or vault.test.properties; the token only from
-#                                  HKDFGUARD_TEST_VAULT_TOKEN): the Vault transit integration tests run too.
 #   HKDFGUARD_TEST_AWS_SECRET_NAME, HKDFGUARD_TEST_AZURE_SECRET_ID, HKDFGUARD_TEST_GOOGLE_SECRET_NAME,
 #   HKDFGUARD_TEST_VAULT_SECRET_NAME  a secret in that store (or its .test.properties file; the
 #                                  Vault token only from HKDFGUARD_TEST_VAULT_TOKEN): that secret
 #                                  cache's integration tests run too.
 #
-# The native round trips (keywrapping-native-v1, and the end-to-end tests in packages/integration)
-# are reported as skipped unless this host has a provisioned test service; see
-# packages/keywrapping-native-v1/scripts. The AWS KMS integration tests (packages/keywrapping-awskms)
-# are reported as skipped unless HKDFGUARD_TEST_AWS_KMS_KEY_ID names a KMS key; see
-# docs/how-to/run-aws-kms-integration-tests.md. The Azure Key Vault integration tests
-# (packages/keywrapping-azurekeyvault) are reported as skipped unless both Azure keys are named, in
-# the environment or azure.test.properties; see docs/how-to/run-azure-key-vault-integration-tests.md.
-# The Google Cloud KMS integration tests (packages/keywrapping-googlekms) are reported as skipped
-# unless the key is named, in the environment or google.test.properties; see
-# docs/how-to/run-google-kms-integration-tests.md. The HashiCorp Vault transit integration tests
-# (packages/keywrapping-hashicorpvault) are reported as skipped unless the transit key is named, in the
-# environment or vault.test.properties; see docs/how-to/run-hashicorp-vault-transit-integration-tests.md.
+# The native round trips (native-interop, and the end-to-end tests in packages/integration) are
+# reported as skipped unless this host has a provisioned test service; see
+# packages/native-interop/scripts.
 # Each secret cache's integration tests (packages/cache-*) are reported as skipped unless its secret
 # is named; see docs/how-to/run-*-cache-integration-tests.md.
 
@@ -60,13 +44,9 @@ readonly PUBLISHED_PACKAGES=(
     packages/diagnostics
     packages/abstractions
     packages/securefile
-    packages/cryptoprovider-aesgcm256
-    packages/keywrapping-native-v1
-    packages/keywrapping-awskms
-    packages/keywrapping-azurekeyvault
-    packages/keywrapping-googlekms
+    packages/cryptoprovider-managed
+    packages/native-interop
     packages/integration-hashicorpvault
-    packages/keywrapping-hashicorpvault
     packages/dek
     packages/cache
     packages/cache-awssecretsmanager
@@ -83,7 +63,7 @@ readonly PUBLISHED_PACKAGES=(
     packages/integration-configurationresolver
     packages/options-certificate
 )
-# Tested, never published: the end-to-end tests across the packages over the native KEK.
+# Tested, never published: the end-to-end tests across the packages over the native library.
 readonly TEST_ONLY_PACKAGES=(packages/integration)
 packages=("$@")
 [[ ${#packages[@]} -gt 0 ]] || packages=("${PUBLISHED_PACKAGES[@]}" "${TEST_ONLY_PACKAGES[@]}")
@@ -99,7 +79,7 @@ if [[ ${HKDFGUARD_CHECK_INSTALL:-1} == 1 ]]; then
     # lockfile are this repository's own add-on builds, run by name next - npm still runs a script
     # named on the command line under --ignore-scripts, but not its pre- or post- scripts.
     npm ci --ignore-scripts
-    npm run install --ignore-scripts --workspace packages/keywrapping-native-v1 --workspace packages/securefile \
+    npm run install --ignore-scripts --workspace packages/native-interop --workspace packages/securefile \
         --workspace packages/options-certificate
 fi
 

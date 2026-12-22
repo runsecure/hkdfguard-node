@@ -42,8 +42,8 @@ describe('ResolvingProtectedCacheCollection', () => {
   it('caches the resolved value encrypted, not as the sources hold its parts', async () => {
     const maxLength = await create().collection.maxDecryptedLength('conn');
 
-    // An AEAD bound: longer than the 32-byte resolved value it encloses.
-    assert.ok(maxLength !== undefined && maxLength > CONN.length);
+    // The value form's bound on the 32-byte resolved value it encloses: never below it, at most two over.
+    assert.ok(maxLength !== undefined && maxLength >= CONN.length && maxLength <= CONN.length + 2);
   });
 
   it('answers a value without items from its source, which it remembers', async () => {

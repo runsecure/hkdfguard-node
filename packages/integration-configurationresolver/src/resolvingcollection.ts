@@ -1,5 +1,5 @@
 import {
-  cacheAad, InvalidArgumentError, wipe, type KeyRing, type KeyTrackingValue, type ProtectedReadOnlyCache,
+  aeadMaxPlaintextLength, cacheAad, InvalidArgumentError, wipe, type KeyRing, type KeyTrackingValue, type ProtectedReadOnlyCache,
 } from '@runsecure/hkdfguard-abstractions';
 import { AttributeNames, HkdfGuardTelemetry, SpanNames } from '@runsecure/hkdfguard-diagnostics';
 import { DestinationTooSmallError, ResolvedValueTooLongError } from './errors.js';
@@ -334,9 +334,10 @@ class ResolvedStore {
     return entry === undefined ? 0 : this.ring.get(entry.keyVersion).decrypt(entry.value, result, cacheAad(key));
   }
 
-  /** The stored ciphertext's length - an upper bound on the plaintext - or undefined when nothing is stored. */
+  /** An upper bound on the stored value's plaintext, from its length, or undefined when nothing is stored. */
   maxDecryptedLength(key: string): number | undefined {
-    return this.#cached(key)?.value.length;
+    const entry = this.#cached(key);
+    return entry === undefined ? undefined : aeadMaxPlaintextLength(entry.value.length);
   }
 
   /** The entry stored under `key`, or undefined - dropping it first if its key has been retired. */

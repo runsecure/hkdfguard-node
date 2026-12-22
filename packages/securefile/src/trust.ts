@@ -25,20 +25,16 @@ export interface KeyFileTrustOptions {
 }
 
 /**
- * Who, besides the operating system's administrators, {@link readTrustedKeyFile} trusts to have
- * written a key file it reads. A key file and every folder above it must be owned by a trusted
- * principal, and no one else may write, replace, rename or re-permission any of them: whoever can
- * replace a key file - and can also wrap under the KEK, as anyone allowed to encrypt with a network
- * KMS key can - chooses the DEK new data is encrypted under.
+ * Who, besides the operating system's administrators, {@link readTrustedFile} trusts to have
+ * written a file it reads. The file and every folder above it must be owned by a trusted principal,
+ * and no one else may write, replace, rename or re-permission any of them: whoever can replace a
+ * file chooses what the application reads from it.
  *
  * Always trusted: SYSTEM, Administrators and TrustedInstaller on Windows; root on Linux and macOS.
  * {@link KeyFileTrust.administratorsOnly} trusts no one else, which is the default. Add the account
- * or group your deployment writes key files as - never the account the application runs as, unless
- * it is a developer machine: an application that can rewrite its own key files can be made to roll
- * back to an older one.
- *
- * {@link readTrustedFile} holds secret files, certificates and any other file it reads to the same
- * rules, with the same trust.
+ * or group your deployment writes these files as - never the account the application runs as, unless
+ * it is a developer machine: an application that can rewrite its own files can be made to roll back
+ * to an older one.
  *
  * Immutable, and every list is copied, so a list changed afterwards doesn't change what is trusted:
  *

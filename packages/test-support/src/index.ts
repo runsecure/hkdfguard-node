@@ -1,6 +1,6 @@
 export { useFailingTracer, useMetricRecorder, useSpanRecorder } from './otel.js';
-export { capturingLogger, FakeKeyWrapper, TestFormatProvider, type CapturedEntry } from './fakes.js';
-export { RecordingFactory, RecordingKey, TestProvider } from './providers.js';
+export { capturingLogger, TestFormatProvider, type CapturedEntry } from './fakes.js';
+export { RecordingFactory, RecordingKey, TestProvider, type FactoryRequest } from './providers.js';
 export { keyFileDirectory, linuxKeyFileRoot, trustedFixtureCopy, untrustedDirectoryChain } from './keyfiles.js';
 export { icacls, windowsCurrentUserSid, windowsShortPath } from './windowsaccounts.js';
 export { awaitNativeAccess, NATIVE_ACCESS_TIMEOUT_MS, probeNativeAccess } from './nativeaccess.js';
