@@ -121,6 +121,10 @@ unchanged; the repository's compatibility corpora check it.
 
 ### Fixes
 
+- **The Linux native loader works on arm64.** On arm64, glibc's dependency listing starts with an
+  entry that has no name (the listed library itself). The loader refused it as a line it couldn't
+  read, so it refused the native library on every arm64 Linux host. That entry, exactly
+  `(0x<hex>)`, is now skipped; every other line is read as before.
 - **`ProtectedCache` values no longer expire with their key.** A value the application added was
   encrypted under the current ephemeral key and was reported missing once that key retired. Now the
   cache re-encrypts every value under the new key each time the ring rotates, while the old key

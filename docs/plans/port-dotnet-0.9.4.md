@@ -323,9 +323,11 @@ Tests (spec §14.2-§14.3, unit level):
   `cryptoprovider-managed` if npm treats them as new names); after publish, `npm deprecate` the
   four `keywrapping-*` cloud packages, `keywrapping-native-v1` and `cryptoprovider-aesgcm256`,
   pointing to `docs/how-to/deliver-a-dek.md` or the new name.
-- **Not done, and not on this branch:** §7 items 1-7 (step "S"). Item 1 is confirmed still present:
-  `linuxParseListing` refuses glibc's nameless arm64 entry, so the loader likely refuses the
-  native library on every arm64 Linux host. The release notes don't claim any of these fixes.
+- §7 item 1 (arm64 loader): **done, uncommitted.** `linuxParseListing` skips a line that is exactly
+  `(0x<hex>)`, as .NET's `IsNamelessEntry` does. New tests: an Ubuntu arm64 listing (fails without
+  the fix) and lines that only look like the entry (refused). Not yet run on an arm64 host. In
+  the release notes.
+- **Not done:** §7 items 2-7. The release notes don't claim them.
 
 - New how-tos: `deliver-a-dek.md` (plaintext and signed `seal-dek` delivery, the key-file roots,
   the envelope replay rule, and "Name the secrets" from names §4) and

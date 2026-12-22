@@ -363,16 +363,26 @@ export function linuxListingEnvironment(initialEnvironment: Uint8Array): Record<
 }
 
 /**
+ * Whether `line` (trimmed) is exactly "(0x<hex digits>)": the first entry glibc's aarch64 list mode
+ * prints with no name - the listed object itself, which is the library being checked, not something
+ * more to load. Anything else in that shape ("(0x)", a non-hex digit, text after it) is not.
+ */
+function isNamelessEntry(line: string): boolean {
+  return /^\(0x[0-9A-Fa-f]+\)$/.test(line);
+}
+
+/**
  * Every file path in the output of the dynamic linker's list mode, in order. Its lines are
- * "\tname => /path (0xaddress)", "\t/path (0xaddress)" (the linker itself and preloaded objects) and
- * "\tname (0xaddress)" (the vDSO, which has no file). A name it couldn't find ("=> not found"), or
- * any line in another form, refuses: what can't be read can't be checked.
+ * "\tname => /path (0xaddress)", "\t/path (0xaddress)" (the linker itself and preloaded objects),
+ * "\tname (0xaddress)" (the vDSO, which has no file) and, on arm64, a first "\t (0xaddress)" with no
+ * name at all (the listed object itself, skipped). A name it couldn't find ("=> not found"), or any
+ * line in another form, refuses: what can't be read can't be checked.
  */
 export function linuxParseListing(library: string, output: string): string[] {
   const paths: string[] = [];
   for (const raw of output.split('\n')) {
     const line = raw.trim();
-    if (line === '') continue;
+    if (line === '' || isNamelessEntry(line)) continue;
     if (line.endsWith(' => not found')) {
       throw new UntrustedError(`The dynamic linker can't find '${line.slice(0, -' => not found'.length)}', which '${library}' needs; refusing to load it.`);
     }

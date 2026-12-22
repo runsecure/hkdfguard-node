@@ -261,6 +261,24 @@ describe("Linux dynamic linker's list mode", () => {
       ['/lib/x86_64-linux-gnu/libtss2-esys.so.0', '/usr/lib/libpreloaded.so', '/lib/x86_64-linux-gnu/libc.so.6', '/lib64/ld-linux-x86-64.so.2']);
   });
 
+  it("skips the nameless first entry glibc's arm64 list mode prints", () => {
+    // ld-linux-aarch64.so.1 --list, as on Ubuntu 24.04 arm64: the listed object comes first, unnamed.
+    const output = '\t (0x0000ffff8a0f0000)\n'
+      + '\tlinux-vdso.so.1 (0x0000ffff8a2e0000)\n'
+      + '\tlibtss2-esys.so.0 => /lib/aarch64-linux-gnu/libtss2-esys.so.0 (0x0000ffff89f00000)\n'
+      + '\tlibc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000ffff89d00000)\n'
+      + '\t/lib/ld-linux-aarch64.so.1 (0x0000ffff8a2a0000)\n';
+    assert.deepEqual(linuxParseListing('lib', output),
+      ['/lib/aarch64-linux-gnu/libtss2-esys.so.0', '/lib/aarch64-linux-gnu/libc.so.6', '/lib/ld-linux-aarch64.so.1']);
+    assert.deepEqual(linuxParseListing('lib', '\t(0xABCDEF0123456789)\n'), []);
+  });
+
+  it('refuses a line that only looks like the nameless entry', () => {
+    for (const line of ['(0x)', '(0x12g4)', '(0x1000', '0x1000)', '( 0x1000)', '(0x1000) extra', '(0X1000)', 'x (0x1000) (0x2000)']) {
+      assert.throws(() => linuxParseListing('lib', `\t${line}\n`), UntrustedError, `'${line}' should be refused`);
+    }
+  });
+
   it('refuses a name it cannot find, or a line it cannot read', () => {
     untrusted(() => linuxParseListing('lib', '\tlibmissing.so.1 => not found\n'), "can't find 'libmissing.so.1'");
     untrusted(() => linuxParseListing('lib', '\tstatically linked\n'), "doesn't understand");
