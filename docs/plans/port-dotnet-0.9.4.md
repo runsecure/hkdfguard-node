@@ -7,6 +7,38 @@
 ("names §n"), [security-review-findings](../../../hkdfguard-dotnet/docs/security-review-findings.md) and
 the 0.9.4 [release notes](../../../hkdfguard-dotnet/docs/release-notes.md).
 
+## Status (2026-12-22)
+
+Every step (0-5) and every §7 item, the optional ones included, is done and committed on
+`feature/AddNativeEncryptDecrypt`. The full suite on macOS with native library 0.9.4: 2402 tests,
+2385 pass, 0 fail, 17 skipped. What is left is not code:
+
+- **Release (step 5, §8).**
+  - Publish `@runsecure/hkdfguard-native` for the first time, staged. Run
+    `scripts/configure-trusted-publishing.sh` for it, and for `native-interop` and
+    `cryptoprovider-managed` if npm treats the renamed packages as new names.
+  - After publish, `npm deprecate` the four `keywrapping-*` cloud packages, `keywrapping-native-v1`
+    and `cryptoprovider-aesgcm256`, pointing to the delivery how-to or the new name.
+  - Release 0.9.4 alongside the native 0.9.4 packages.
+- **GitHub settings (§7 item 10),** to check by hand: the `v*` tag ruleset, and required reviewers
+  on the `release` environment.
+- **Other hosts.** Nothing has run off macOS yet:
+  - Linux: the native runtime and protected-secret round trips, and the strict environment decoding.
+  - Linux arm64: the arm64 loader fix (tested only against sample listings).
+  - Windows: the native runtime.
+  - The opt-in suites: the policy-gated tests in `integration/src/native-policy.test.ts`, opt-in
+    hardening, and `HKDFGUARD_TEST_KEY_FILE_ROOTS=1` on each platform.
+- **Corpus (N4).** `corpus-node-0.9.2.json` was copied, unchanged, beside
+  `corpus-dotnet-0.9.2.json` in `hkdfguard-dotnet`
+  (`test/HkdfGuard.DataEncryptionKey.Test/Compatibility/`), uncommitted there. .NET's
+  `CompatibilityCorpusTests` reads only its own file, so the Node values aren't checked by .NET until
+  that test reads every corpus in the folder.
+- **Maintainer TODOs** in the docs (search for "TODO (maintainer)"): download locations and file
+  names in `docs/getting-started.md`, the published package names, the keychain steps in
+  `docs/how-to/use-certificate-options.md`, and the CLI options in `docs/reference/cli.md`.
+
+§1 and §2 below describe the tree when the plan was written; each step's status says what was done.
+
 ## 1. Where things stand
 
 | | .NET | Node |
@@ -17,7 +49,7 @@ the 0.9.4 [release notes](../../../hkdfguard-dotnet/docs/release-notes.md).
 | Algorithms | AES-256-GCM and ChaCha20-Poly1305, per key | AES-256-GCM only |
 | Ciphertext in memory | Value form: canonical base64 ASCII bytes (D6a) | Raw `nonce ‖ ct ‖ tag` |
 | Certificate passwords | `NativeSecretSource` (`hkdfguard protect` files, Linux) | Any `ProtectedReadOnlyCache` (no systemd source to remove) |
-| Pipeline names / template escapes (L7, L8) | Done | Was ported but uncommitted. It is **not on this branch** (see §6) |
+| Pipeline names / template escapes (L7, L8) | Done | Was ported but uncommitted. It is **not on this branch** (see §6). Since recovered in step 0 |
 | Security findings M3, L1-L15, minor notes | Fixed | See §7 |
 
 There are 34 dotnet commits since Node's last sync (`de19ea6` Bump/0.9.2 → `6d6fdbe`). No other port
@@ -31,7 +63,7 @@ spec ambiguities back to .NET.
 | N1 | Should native encrypt/decrypt be synchronous? `DataEncryptionKey`, `DataProtector` and every cache are synchronous today. A call that has to reopen a session (idle eviction, key file change) does a TPM open, tens to hundreds of ms, which blocks the event loop. | **Keep encrypt/decrypt synchronous** (a sync addon call), matching .NET's blocking behaviour (spec §6.3 "Blocking") and today's API. Document the stall, and tell operators to keep `idle_seconds` above the app's quiet periods. Session open (the §6.2 probe), `generate_and_wrap_dek` and `wrapped_key_release` run as async addon work. Going async everywhere would break every cache and protector API. |
 | N2 | Package layout | Mirror .NET: rename `keywrapping-native-v1` → **`@runsecure/hkdfguard-native-interop`** (the addon, loaders, `HkdfGuardNative` façade, `NativeStatus`, capabilities, hardening). Add **`@runsecure/hkdfguard-native`** (`NativeCryptoProviderFactory`, `NativeCryptoProvider`, `NativeSecretSource`). Expose only the D2 surface through `package.json` `exports`; loaders and the raw addon stay unexported. |
 | N3 | `cryptoprovider-aesgcm256` → **`@runsecure/hkdfguard-cryptoprovider-managed`**, as in .NET | Rename. At release, `npm deprecate` the old name and the four `keywrapping-*` packages with a pointer to the delivery how-to. |
-| N4 | Compatibility corpus (spec §14.3) | Generate `corpus-node-0.9.2.json` from **the current code, before any change** (step 0). Commit it, never edit it, delete the generator. Offer it to `hkdfguard-dotnet` beside `corpus-dotnet-0.9.2.json`, and read the .NET corpus in Node's tests too. |
+| N4 | Compatibility corpus (spec §14.3) | Generate `corpus-node-0.9.2.json` from **the current code, before any change** (step 0). Commit it, never edit it, delete the generator. Offer it to `hkdfguard-dotnet` beside `corpus-dotnet-0.9.2.json`, and read the .NET corpus in Node's tests too. **Done:** generated in step 0, and Node reads both. Copied to `hkdfguard-dotnet` on 2026-12-22, uncommitted there. |
 | N5 | The L7/L8 work missing from this branch | Recover it if it's still somewhere (another clone or an editor's local history). Otherwise redo it from names §7 as step 1 (§6). |
 
 ## 3. Node-specific technical notes
@@ -85,7 +117,7 @@ provisioned host at every step that touches native code.
 
 ### Step 1. Abstractions, managed keys and the ring (spec §7, §8.1-§8.4, §12)
 
-**Status (2026-12-21): done, uncommitted.**
+**Status (2026-12-21): done, committed.**
 - Full suite: 2186 pass, 0 fail, 8 skipped. The native end-to-end tests in `packages/integration`
   are one skipped placeholder until step 2 rewrites them, and `testservice.ts` is gone.
 - `NativeKeyWrapperV1` stays in native-interop for now: internal (not exported) and no longer a
@@ -153,7 +185,7 @@ Tests (spec §14.2-§14.3, unit level):
 
 ### Step 2. Native runtime (spec §5, §6, §8.5, §11, §12)
 
-**Status (2026-12-21): done, uncommitted.**
+**Status (2026-12-21): done, committed.**
 - Full suite on macOS with native library 0.9.4: 2317 tests, 2305 pass, 0 fail, 12 skipped. The
   skipped tests need Linux or Windows, opt-in hardening, `HKDFGUARD_TEST_KEY_FILE_ROOTS=1`, or a
   changed policy (the three in `integration/src/native-policy.test.ts`). With
@@ -238,7 +270,7 @@ Tests (spec §14.2-§14.3, unit level):
 
 ### Step 3. Pipeline (spec §9)
 
-**Status (2026-12-21): done, uncommitted.**
+**Status (2026-12-21): done, committed.**
 - Full suite on macOS with native library 0.9.4: 2322 tests, 2310 pass, 0 fail, 12 skipped.
 - `AesGcmPipelineDataProtector` is now `PipelineDataProtector`, the same name as the abstractions
   interface. The managed module imports the interface as `PipelineDataProtectorContract`. Tests
@@ -272,7 +304,7 @@ Tests (spec §14.2-§14.3, unit level):
 
 ### Step 4. Certificate passwords (spec §10)
 
-**Status (2026-12-21): done, uncommitted.**
+**Status (2026-12-21): done, committed.**
 - Full suite on macOS with native library 0.9.4: 2344 tests, 2327 pass, 0 fail, 17 skipped. The
   five new skips are the Linux-only protected-secret round trips in
   `integration/src/native-secrets.test.ts`. They are not yet run on Linux.
@@ -302,7 +334,7 @@ Tests (spec §14.2-§14.3, unit level):
 
 ### Step 5. Documentation and release (spec §15)
 
-**Status (2026-12-21): done, uncommitted.**
+**Status (2026-12-21): done, committed.**
 - Full suite on macOS with native library 0.9.4: 2344 tests, 2327 pass, 0 fail, 17 skipped (as in
   step 4). The main doc samples (delivery, host, ring, getting started, certificate password)
   type-check against the packages.
@@ -323,11 +355,12 @@ Tests (spec §14.2-§14.3, unit level):
   `cryptoprovider-managed` if npm treats them as new names); after publish, `npm deprecate` the
   four `keywrapping-*` cloud packages, `keywrapping-native-v1` and `cryptoprovider-aesgcm256`,
   pointing to `docs/how-to/deliver-a-dek.md` or the new name.
-- §7 item 1 (arm64 loader): **done, uncommitted.** `linuxParseListing` skips a line that is exactly
+- §7 item 1 (arm64 loader): **done, committed.** `linuxParseListing` skips a line that is exactly
   `(0x<hex>)`, as .NET's `IsNamelessEntry` does. New tests: an Ubuntu arm64 listing (fails without
   the fix) and lines that only look like the entry (refused). Not yet run on an arm64 host. In
   the release notes.
-- **Not done:** §7 items 2-7. The release notes don't claim them.
+- §7 items 2-7, and the optional items: done and committed after this step, with their release
+  notes; see §7's status.
 
 - New how-tos: `deliver-a-dek.md` (plaintext and signed `seal-dek` delivery, the key-file roots,
   the envelope replay rule, and "Name the secrets" from names §4) and
@@ -361,6 +394,8 @@ Tests (spec §14.2-§14.3, unit level):
   64 KiB, whose value is over the format's 4096-character limit.
 
 ## 6. Pipeline names and template escapes (names spec)
+
+**Status:** done in step 0, recovered from the saved source diff; see step 0.
 
 Node's port of this was done (the findings doc records it as "Done, uncommitted, in Go, Java, Node
 and Python"), but it isn't on `feature/AddNativeEncryptDecrypt` and there's no stash. A partial copy
@@ -439,7 +474,8 @@ fake library that writes output and then fails.
 ## 8. Suggested sequencing
 
 1. **S (on `develop`, before the native work):** §7 items 1-7, then §6 (L7/L8). Release as 0.9.3 if
-   arm64 hosts matter now.
+   arm64 hosts matter now. (As done: all of it landed on `feature/AddNativeEncryptDecrypt`, with no
+   0.9.3, so these fixes ship in 0.9.4.)
 2. Steps 0-5 of §4 on `feature/AddNativeEncryptDecrypt`, with §7 item 8 inside step 1 and item 9
    during step 5.
 3. Release 0.9.4 alongside the native 0.9.4 packages. Host requirements are as in the .NET notes:
