@@ -1,5 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { Readable } from 'node:stream';
+import { inspect } from 'node:util';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { ClosedError, HkdfGuardError } from '@runsecure/hkdfguard-abstractions';
 import { readBody } from './body.js';
@@ -393,6 +394,38 @@ describe('VaultClient requests', () => {
     await assert.rejects(client.read('a'), (error: VaultResponseError) => {
       assert.equal(error.message, '404 Not Found');
       assert.ok(Buffer.from(error.rawResponseBytes!).toString().includes('payroll'));
+      return true;
+    });
+  });
+
+  it('keeps the body out of JSON, its own keys and inspect, and keeps at most 64 KiB of it', async () => {
+    const secret = '{"data":{"metadata":{"custom_metadata":{"password":"hunter2-secret"}}}}';
+    h.vault.answer(404, secret);
+    h.vault.answer(502, 'x'.repeat(VaultResponseError.MAX_RAW_RESPONSE_BYTES + 10));
+    h.vault.answer(400, `{"errors":["bad\\nline ${'e'.repeat(5000)}"]}`);
+    const client = h.client({ retry: { retryMax: 0 } });
+    await assert.rejects(client.read('a'), (error: VaultResponseError) => {
+      const json = JSON.stringify(error);
+      assert.ok(!json.includes('hunter2') && !json.includes('rawResponseBytes'), json);
+      assert.deepEqual(JSON.parse(json), {
+        name: error.name, code: 'ERR_HKDFGUARD_VAULT_REQUEST', message: '404 Not Found', statusCode: 404,
+        requestMethod: 'GET', requestUrl: error.requestUrl, errors: [],
+      });
+      assert.ok(!Object.keys(error).includes('rawResponseBytes'));
+      assert.ok(!inspect(error).includes('hunter2'));
+      assert.equal(Buffer.from(error.rawResponseBytes!).toString(), secret);
+      assert.throws(() => { (error as { rawResponseBytes: unknown }).rawResponseBytes = undefined; }, TypeError);
+      return true;
+    });
+    await assert.rejects(client.read('a'), (error: VaultResponseError) => {
+      assert.equal(error.rawResponseBytes!.length, VaultResponseError.MAX_RAW_RESPONSE_BYTES);
+      return true;
+    });
+    await assert.rejects(client.read('a'), (error: VaultResponseError) => {
+      const errors = JSON.parse(JSON.stringify(error)).errors as string[];
+      assert.equal(errors.length, 1);
+      assert.ok(errors[0]!.length < 1000 && !errors[0]!.includes('\n'), errors[0]);
+      assert.equal(error.errors[0]!.length, 5009);
       return true;
     });
   });

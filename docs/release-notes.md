@@ -89,7 +89,8 @@ const ring = await buildKeyRing({
   interval below `encrypt_max_age_seconds`.
 - **Session limits.** Each native ephemeral key is one wrapped-key session, and the policy's
   `[session] max_wrapped_sessions` (16 by default) caps them per process: keep it above the
-  process's total, about `retention / interval + 1` per ring.
+  process's total, at most `retention / interval` (rounded up) `+ 2` per ring while a rotation
+  creates its key (3 with the defaults).
 
 ### Values
 
@@ -193,6 +194,59 @@ unchanged; the repository's compatibility corpora check it.
   `invalidate('conn')` left `CONN`'s old value in place. It now forgets every spelling that differs
   only in ASCII case. At most eight spellings of one name are kept, the oldest forgotten first,
   so lookups can't cache one template once per spelling.
+- **A superseded ephemeral key is retired when its retention runs out.** Retirement ran only inside
+  a rotation, and the rotation after a key's supersession could miss its retention by milliseconds,
+  so with the defaults a key could stay decryptable, and its native session open, for 48 hours
+  instead of 24. With scheduled rotation disabled it was never retired. Now a timer retires it on
+  time. The `max_wrapped_sessions` sizing rule, which was one short, is corrected.
+- **On Windows, a held-up trusted-file open no longer stalls the process.** Any account that may
+  read a trusted file can take an opportunistic lock on it, and the open then waited up to five
+  seconds on the JavaScript thread, on every lookup. `readTrustedFile` and `readTrustedFileWith`
+  now open on a worker thread, and a path whose open timed out is refused with `EBUSY` for 30
+  seconds without waiting again. `readTrustedFileSync` still opens on the calling thread. Limit who
+  may read a trusted file's folder to the service and its deployers.
+- **On Windows, nothing on a trusted file's path is followed before it's checked.** The file was
+  opened, following any link, before its folders were checked, so a link on the path to
+  `\\host\share` made the service authenticate to that server even though the read was then
+  refused. Now every folder is checked from the drive's root down first, the file is opened with a
+  link in its last component opened as the link and refused (as is a pipe or a device), and a pipe
+  reached anyway can only identify the process. A trusted file that is any reparse point,
+  including a deduplicated or cloud-placeholder file, is now refused, as its folders already were.
+- **The Linux native loader refuses a bare-name `LD_AUDIT` entry.** An audit module named without
+  a path was found by the linker's own search and never checked: unlike a preloaded object, it lives
+  in a namespace the post-load check can't see. Such an entry is now refused with `UntrustedError`;
+  name the module by its full path, which is checked as before.
+- **Trusted files aren't read from 9P, VirtualBox shared folders or kAFS.** These hold files whose
+  write access the host or server decides, not the owner, mode and ACL the checks read. WSL2's
+  `/mnt/c` is 9P. They join NFS, SMB and the others already refused.
+- **A PKCS#12 key bag with malformed attributes leaves no key behind.** A key bag's attributes were
+  read after its key was decrypted (or copied, for a plain bag), so one that failed to parse left
+  the plaintext key unwiped. They're now read first.
+- **A refused protected-secret path or name isn't quoted.** `NativeSecretSource` quoted a path
+  that wasn't fully qualified, so a map from names to the secrets themselves put a secret in the
+  error. It now gives the value's type and length.
+- **The Vault client no longer replays a write that may have been made.** The default retry policy
+  retried every request, as vault-client-go does, so a write whose answer was lost was sent again:
+  `auth.tokenCreate` could make three tokens, and a lost unwrap's replay failed as if the wrapping
+  token had been stolen. A write (PUT, POST, DELETE) is now retried only when the connection was
+  never made or Vault answered 412, 429 or 503, and `sys/wrapping/unwrap` is never retried. Reads
+  are retried as before. `RetryPolicy` takes a third argument, the attempt's `method`, `path` and
+  `mayHaveReachedVault`; a policy of your own that calls `defaultRetryPolicy` should pass it along,
+  since without it every request is treated as a write.
+- **A Vault error's body stays out of logs.** `VaultResponseError.rawResponseBytes` was an
+  ordinary property, so `JSON.stringify(error)`, or a logger writing out an error's properties,
+  wrote the response body: a KV v2 secret's custom metadata, or anything in a proxy's page. It's
+  now not enumerable, holds at most the body's first 64 KiB, and the new `toJSON()` writes the
+  status, method, URL and errors (as the message quotes them), never the body.
+- **A Vault client's options can't be changed after it's created.** `rateLimiter`,
+  `followRedirects` and `allowUnencryptedHttp` were read from the caller's object on every request,
+  so code that could reach it could turn redirects on and send the token elsewhere. The client now
+  copies its options once, and `client.options` is that frozen copy.
+- **Read-your-writes echoes only a replication state from Vault's own answer.** Any response's
+  `X-Vault-Index`, including an error's, a redirect target's, or one that wasn't a state at all,
+  was stored and sent with every later request; a far-future one made every request fail with 412.
+  Now only a 2xx answer from the configured address is recorded, only if it parses as a state, and
+  a request still answered 412 after its retries drops the states.
 
 ### Telemetry and logging
 
@@ -224,3 +278,6 @@ unchanged; the repository's compatibility corpora check it.
 5. If you used a cloud KMS key wrapper, deliver the DEK to the host's `hkdfguard wrap` instead.
 6. In a `ResolvingProtectedCacheCollection`, add each source whose values are templates with
    `addTemplateSource` instead of `add`. A source added with `add` now returns its values as stored.
+7. If a Vault client's `retry.checkRetry` calls `defaultRetryPolicy`, pass it the third argument
+   (the attempt) as well. Without it, every request is treated as a write, which is retried only
+   when Vault provably didn't act on it.

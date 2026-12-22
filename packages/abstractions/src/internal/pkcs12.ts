@@ -485,12 +485,15 @@ function readSafeContents(contents: Pkcs12Contents, safe: Buffer, password: Uint
       if (refusePlaintextKeys) {
         throw new Pkcs12Error('unencryptedKey', "holds a private key that isn't encrypted: export it with the key encrypted (not -keypbe NONE).");
       }
+      // Attributes first: one that is malformed throws before there is a key to leave unwiped.
+      const attributes = attributesOf(items[2]);
       const key = Buffer.alloc(value.encoding.length);
       value.encoding.copy(key);
-      contents.keys.push({ der: key, ...attributesOf(items[2]) });
+      contents.keys.push({ der: key, ...attributes });
     } else if (type === SHROUDED_KEY_BAG) {
       if (!options.readKeys) continue;
-      contents.keys.push({ der: decryptPrivateKeyInfo(value.encoding, password, budget, options.noun), ...attributesOf(items[2]) });
+      const attributes = attributesOf(items[2]);
+      contents.keys.push({ der: decryptPrivateKeyInfo(value.encoding, password, budget, options.noun), ...attributes });
     } else if (type === SAFE_CONTENTS_BAG) {
       readSafeContents(contents, value.encoding, password, budget, depth + 1, refusePlaintextKeys, options);
     }

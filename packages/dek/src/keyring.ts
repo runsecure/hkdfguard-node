@@ -211,11 +211,17 @@ export type EphemeralKeyCreator = (algorithm: AeadAlgorithm, signal: AbortSignal
 /** A key ring's ephemeral-key rotation: on a schedule (when it has an interval), and early (always). @internal */
 export class Rotation {
   readonly ephemeral: Set<number>;
-  /** Version -> when a rotation first saw it superseded (performance.now(): monotonic). */
+  /**
+   * Version -> when it stopped being current (performance.now(): monotonic): recorded by the rotation
+   * that superseded it, or - for a key superseded otherwise - by the first {@link retire} after.
+   */
   readonly supersededAt = new Map<number, number>();
   /** The least time between two early rotations' starts; tests shorten it. */
   earlyRotationMinimumGapMs = EARLY_ROTATION_MINIMUM_GAP_MS;
   #timer: NodeJS.Timeout | undefined;
+  // Fires when the next superseded key's retention runs out.
+  #retirementTimer: NodeJS.Timeout | undefined;
+  readonly #manual: boolean;
   #scheduled: Promise<boolean> | undefined;
   #early: Promise<boolean> | undefined;
   #lastEarlyStart: number | undefined;
@@ -226,7 +232,8 @@ export class Rotation {
 
   /**
    * @param intervalMs how often to rotate on a schedule; undefined for no schedule (early rotation only)
-   * @param manual tests only: never start the timer, even with an interval
+   * @param manual tests only: never start a timer - neither the rotation's, even with an interval,
+   *   nor retirement's
    */
   constructor(
     private readonly ring: KeyRing,
@@ -238,6 +245,7 @@ export class Rotation {
     manual = false,
   ) {
     this.ephemeral = new Set(ephemeralVersions);
+    this.#manual = manual;
     // Node clamps a longer delay to 1 ms rather than failing, which would rotate without end.
     if (intervalMs !== undefined && (!Number.isInteger(intervalMs) || intervalMs < 1 || intervalMs > MAX_TIMER_DELAY_MS)) {
       throw new InvalidArgumentError(`A rotation interval must be 1 to ${MAX_TIMER_DELAY_MS} ms; it is ${intervalMs}.`, 'ERR_HKDFGUARD_INVALID_ROTATION');
@@ -338,6 +346,9 @@ export class Rotation {
       try {
         key = await this.createKey(algorithm, this.#shutdown.signal);
         this.ring.add(next, key);
+        // Its retention runs from now, when it stopped being current - not from when the next
+        // rotation notices, which would keep it up to a whole interval longer.
+        if (this.ephemeral.has(current) && !this.supersededAt.has(current)) this.supersededAt.set(current, performance.now());
       } catch (error) {
         // Not added, so not owned by the ring: release its key here.
         if (isClosable(key)) await Promise.resolve(key.close()).catch(() => undefined);
@@ -365,12 +376,22 @@ export class Rotation {
   }
 
   /**
-   * Removes and closes every ephemeral key that stopped being current at least the retention ago. A
-   * key is first seen as superseded by the rotation after the one that replaced it, so it is kept for
-   * at least the retention. Key-file versions are never touched. `now` is a performance.now() reading.
+   * Removes and closes every ephemeral key that stopped being current at least the retention ago,
+   * then sets a timer for the next one due. Every rotation calls it, and so does that timer - so a
+   * key is retired when its retention runs out, whether or not a rotation comes then, and with
+   * scheduled rotation disabled as well. Key-file versions are never touched. `now` is a
+   * performance.now() reading.
    */
   async retire(now: number): Promise<void> {
     if (this.retentionMs <= 0) return;
+    try {
+      await this.#retireDue(now);
+    } finally {
+      this.#scheduleRetirement();
+    }
+  }
+
+  async #retireDue(now: number): Promise<void> {
     const current = this.ring.currentVersion;
     for (const version of this.ephemeral) {
       if (version !== current && !this.supersededAt.has(version)) this.supersededAt.set(version, now);
@@ -388,10 +409,31 @@ export class Rotation {
     }
   }
 
-  /** Stops the timer and early rotation, cancelling and awaiting any rotation in flight. */
+  // An unref'd timer for when the next superseded key's retention runs out (at most Node's longest
+  // delay away: one that fires early retires nothing and sets the next), retiring it in turn with
+  // the rotations.
+  #scheduleRetirement(): void {
+    clearTimeout(this.#retirementTimer);
+    this.#retirementTimer = undefined;
+    if (this.#manual || this.#stopped || this.retentionMs <= 0) return;
+    let due = Infinity;
+    for (const since of this.supersededAt.values()) due = Math.min(due, since + this.retentionMs);
+    if (due === Infinity) return;
+    const delayMs = Math.min(MAX_TIMER_DELAY_MS, Math.max(1, Math.ceil(due - performance.now())));
+    this.#retirementTimer = setTimeout(() => {
+      this.#retirementTimer = undefined;
+      void this.#serialized(async () => {
+        await this.retire(performance.now());
+        return false;
+      }).catch(() => undefined);
+    }, delayMs).unref();
+  }
+
+  /** Stops the timers and early rotation, cancelling and awaiting any rotation in flight. */
   async stop(): Promise<void> {
     this.#stopped = true;
     clearInterval(this.#timer);
+    clearTimeout(this.#retirementTimer);
     this.#shutdown.abort();
     await Promise.all([this.#scheduled?.catch(() => undefined), this.#early, this.#gate]);
   }

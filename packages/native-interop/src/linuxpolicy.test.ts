@@ -180,7 +180,7 @@ describe('Linux environment', () => {
 
   it('checks preloaded and audited objects', () => {
     for (const [variable, value] of [['LD_PRELOAD', 'libjemalloc.so.2'], ['LD_PRELOAD', '/usr/lib/x86_64-linux-gnu/libc.so.6'],
-      ['LD_PRELOAD', 'libjemalloc.so.2 /lib/x86_64-linux-gnu/libc.so.6'], ['LD_PRELOAD', '   '], ['LD_AUDIT', '/usr/lib/x86_64-linux-gnu/libc.so.6:libaudit.so']] as const) {
+      ['LD_PRELOAD', 'libjemalloc.so.2 /lib/x86_64-linux-gnu/libc.so.6'], ['LD_PRELOAD', '   '], ['LD_AUDIT', '/usr/lib/x86_64-linux-gnu/libc.so.6']] as const) {
       verifyEnv(standardHost(), variable, value);
     }
     for (const [variable, value] of [['LD_PRELOAD', '/home/dev/lib/libtss2-esys.so.0'], ['LD_PRELOAD', 'libjemalloc.so.2 /home/dev/lib/libtss2-esys.so.0'],
@@ -188,6 +188,8 @@ describe('Linux environment', () => {
       ['LD_AUDIT', '/home/dev/lib/libtss2-esys.so.0'], ['LD_AUDIT', 'lib/evil.so']] as const) {
       untrusted(() => verifyEnv(standardHost(), variable, value), variable);
     }
+    // An audit module isn't among the objects checked after loading, so a bare name is refused.
+    for (const value of ['libaudit.so', '/usr/lib/x86_64-linux-gnu/libc.so.6:libaudit.so']) untrusted(() => verifyEnv(standardHost(), 'LD_AUDIT', value), 'bare name');
   });
 
   it('refuses LD_PROFILE and LD_DYNAMIC_WEAK, set now or at startup, whatever their value', () => {

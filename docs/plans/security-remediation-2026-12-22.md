@@ -7,11 +7,16 @@ still hold.
 
 ## Status (2026-12-22)
 
-Phase 1 is done, not yet committed: W2 (M1, L6), W3's LM1 in both places, W4's LM2, and W1's code
-(the `workflow_dispatch` release, H9's job split, the `latest` guard, H11, the `check.sh` lists).
-`scripts/check.sh` passes: 2416 tests, 0 failures, 17 skipped. Phase 0, the GitHub and npm
-settings, is still yours, and M2 rests on it. The new release workflow is untested on GitHub: try
-it with a pre-release before 0.9.4.
+Phase 1 is committed (`42186ba`): W2 (M1, L6), W3's LM1 in both places, W4's LM2, and W1's code.
+Phase 0, the GitHub and npm settings, is still yours, and M2 rests on it. The new release workflow
+is untested on GitHub: try it with a pre-release before 0.9.4.
+
+Phase 2 is done, not yet committed: W4's L1-L4, W5's L5 and L8, W3's L7, W7's L11, and W6's L13,
+L14, L9 and L10, and W8's L12. What couldn't run here:
+- L13 compiles for Linux, but a zero-size ACL can't be produced on mainline filesystems.
+- L9 and L10's C compiles for Windows with mingw-w64, and their TypeScript wiring is tested with a
+  fake add-on; neither has run on Windows.
+- L12's script parses and its C# compiles as C# 5; it hasn't run on Windows.
 
 ## 1. Summary
 

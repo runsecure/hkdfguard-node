@@ -17,8 +17,14 @@ export interface WindowsAddon {
   driveType(root: string): number;
   /** GetFileAttributesW, a link not followed; INVALID_FILE_ATTRIBUTES when it can't be read. */
   fileAttributes(path: string): number;
-  /** CreateFileW for reading with read sharing only, or the Windows error. */
+  /**
+   * CreateFileW for reading with read sharing only, a link in the last component opened as itself
+   * (and refused, as ERROR_REPARSE_POINT_ENCOUNTERED, as is anything but a file on disk, as
+   * ERROR_BAD_FILE_TYPE), at identification level should it be a pipe - or the Windows error.
+   */
   openFile(path: string): OpenFileHandle | number;
+  /** openFile, made on a worker thread. Missing from an add-on built before 0.9.4. */
+  openFileAsync?(path: string): Promise<OpenFileHandle | number>;
   /** GetFinalPathNameByHandleW (\\?\C:\...). @throws Error when it fails. */
   finalPath(file: OpenFileHandle): string;
   /** The opened file's owner and DACL, through its handle (GetSecurityInfo), or the Windows error. */

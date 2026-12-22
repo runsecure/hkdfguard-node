@@ -113,12 +113,14 @@ export class NativeSecretSource implements ProtectedReadOnlyCache {
       ? [...(protectedSecretFiles as ReadonlyMap<string, string>).entries()]
       : Object.entries(protectedSecretFiles);
     for (const [name, path] of entries) {
+      // Neither a name nor a path is quoted when refused: a map from names to the secrets
+      // themselves, instead of to their files, would otherwise put a secret in the message.
       if (!isValidSecretName(name)) {
         throw new InvalidArgumentError(
-          `'${name}' isn't a secret name: 1 to ${SECRET_NAME_MAX_LENGTH} lowercase ASCII letters, digits, '.', '_' and '-', exactly as given to hkdfguard protect -sid.`);
+          `${capitalized(describe(name))} isn't a secret name: 1 to ${SECRET_NAME_MAX_LENGTH} lowercase ASCII letters, digits, '.', '_' and '-', exactly as given to hkdfguard protect -sid.`);
       }
       if (typeof path !== 'string' || path.length === 0 || path.includes('\0') || !isFullyQualified(path, platform)) {
-        throw new InvalidArgumentError(`The protected-secret file for '${name}' must be a fully qualified path, not '${String(path)}'.`);
+        throw new InvalidArgumentError(`The protected-secret file for '${name}' must be a fully qualified path, not ${describe(path)}.`);
       }
       this.#files.set(cacheMatchKey(name), { name, path });
     }
@@ -184,4 +186,15 @@ export class NativeSecretSource implements ProtectedReadOnlyCache {
     signal?.throwIfAborted();
     return this.#files.has(cacheMatchKey(name)) ? SECRET_MAX_LENGTH : undefined;
   }
+}
+
+// A value described by its type and length, never quoted: "a string of 12 characters".
+function describe(value: unknown): string {
+  if (typeof value === 'string') return value.length === 0 ? 'an empty string' : `a string of ${value.length} character${value.length === 1 ? '' : 's'}`;
+  if (value === null) return 'null';
+  return typeof value === 'object' ? 'an object' : typeof value === 'undefined' ? 'undefined' : `a ${typeof value}`;
+}
+
+function capitalized(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }

@@ -282,6 +282,10 @@ describe('verifyLocalFilesystem', () => {
     refused(() => verifyLocalFilesystem(KEY_FILE, KEY_FILE, typesOf({ [KEY_FILE]: NFS })), 'EACCES', 'is not trusted', `'${KEY_FILE}' is on NFS`);
     refused(() => verifyLocalFilesystem(KEY_FILE, KEY_FILE, typesOf({ '/etc/hkdfguard': NFS })), 'EACCES', "'/etc/hkdfguard' is on NFS");
     for (const [type, name] of NETWORK_FILESYSTEMS) refused(() => verifyLocalFilesystem(KEY_FILE, KEY_FILE, () => type), 'EACCES', `is on ${name},`);
+    // 9P (WSL2's /mnt/c, virtual machine shares), VirtualBox shared folders and the kernel's own AFS.
+    for (const [type, name] of [[0x01021997, '9P'], [0x786f4256, 'vboxsf'], [0x6b414653, 'kAFS']] as const) {
+      refused(() => verifyLocalFilesystem(KEY_FILE, KEY_FILE, () => type), 'EACCES', name);
+    }
     // As a 32-bit long gives CIFS's magic number: negative.
     refused(() => verifyLocalFilesystem(KEY_FILE, KEY_FILE, () => 0xff534d42 | 0), 'EACCES', 'is on CIFS (SMB)');
   });

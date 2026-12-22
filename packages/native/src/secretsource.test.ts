@@ -155,6 +155,21 @@ describe('NativeSecretSource construction', () => {
     for (const path of ['', 'relative.secret', '/a\0b']) {
       assert.throws(() => source(native, { 'tls-pfx-password': path }), { message: /must be a fully qualified path/ }, JSON.stringify(path));
     }
+  });
+
+  it('quotes neither a refused path nor a refused name, which may be a secret given in its place', () => {
+    const native = linuxNative();
+    assert.throws(() => source(native, { 'tls-pfx-password': 'correct-horse-battery' }), (error: Error) => {
+      assert.ok(!error.message.includes('correct-horse'), error.message);
+      assert.match(error.message, /'tls-pfx-password' must be a fully qualified path, not a string of 21 characters\./);
+      return true;
+    });
+    assert.throws(() => source(native, { 'tls-pfx-password': 7 as unknown as string }), { message: /not a number\./ });
+    assert.throws(() => source(native, { 'Hunter2-Secret': PATH }), (error: Error) => {
+      assert.ok(!error.message.includes('Hunter2'), error.message);
+      assert.match(error.message, /^A string of 14 characters isn't a secret name/);
+      return true;
+    });
     assert.equal(isValidSecretName('x'.repeat(64)), true);
     assert.equal(isValidSecretName('db.pass_word-1'), true);
   });

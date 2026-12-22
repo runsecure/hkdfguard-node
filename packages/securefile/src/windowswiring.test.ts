@@ -1,0 +1,149 @@
+import { strict as assert } from 'node:assert';
+import { afterEach, describe, it } from 'node:test';
+import { KeyFileError } from './errors.js';
+import type { OpenFileHandle, WindowsAddon } from './native.js';
+import { KeyFileTrust } from './trust.js';
+import { forgetTimedOutOpens, OPEN_TIMEOUT_BACKOFF_MS, readFileContents, withWindowsFile, withWindowsFileAsync } from './trustedfile.js';
+import { FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES, SYSTEM, type WinSecurity } from './windows.js';
+
+/*
+ * The Windows wiring - which add-on call comes when - driven by a fake add-on, so it runs on every
+ * platform. The Windows-only real-file tests (windows.test.ts, trustedfile.test.ts) drive the real one.
+ */
+
+const FILE = 'C:\\keys\\app\\secret.txt';
+const DIRECTORY = 0x10;
+const TRUSTED: WinSecurity = { owner: SYSTEM, daclAbsent: false, aces: [] };
+const SOMEONE: WinSecurity = { owner: 'S-1-5-21-1-2-3-1001', daclAbsent: false, aces: [] };
+const ERROR_PATH_NOT_FOUND = 3;
+const ERROR_OPERATION_ABORTED = 995;
+const ERROR_REPARSE_POINT_ENCOUNTERED = 4395;
+const ERROR_BAD_FILE_TYPE = 222;
+
+interface Fake {
+  addon: WindowsAddon;
+  calls: string[];
+}
+
+// A fake add-on: every folder a trusted, plain directory and the file "secret" unless `change` says otherwise.
+function fake(change: Partial<WindowsAddon> = {}): Fake {
+  const calls: string[] = [];
+  const contents = Buffer.from('secret');
+  const handle = {} as OpenFileHandle;
+  let offset = 0;
+  const addon: WindowsAddon = {
+    fullPath: (path) => path,
+    longPath: (path) => path,
+    driveType: () => 3,
+    fileAttributes: (path) => { calls.push(`attributes ${path}`); return DIRECTORY; },
+    openFile: (path) => { calls.push(`open ${path}`); return handle; },
+    openFileAsync: async (path) => { calls.push(`openAsync ${path}`); return handle; },
+    finalPath: () => `\\\\?\\${FILE}`,
+    fileSecurity: () => TRUSTED,
+    fileTime: () => 0,
+    readFile: (_file, view) => {
+      const count = contents.copy(view, 0, offset);
+      offset += count;
+      return count;
+    },
+    closeFile: () => { calls.push('close'); },
+    namedSecurity: (path) => { calls.push(`security ${path}`); return TRUSTED; },
+    sddlSecurity: () => null,
+    canonicalSid: (sid) => sid,
+    accountName: () => null,
+  };
+  // Each replacement still records its call.
+  for (const [name, replacement] of Object.entries(change) as [keyof WindowsAddon, (...args: unknown[]) => unknown][]) {
+    (addon as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
+      if (name === 'fileAttributes') calls.push(`attributes ${String(args[0])}`);
+      if (name === 'namedSecurity') calls.push(`security ${String(args[0])}`);
+      if (name === 'openFile') calls.push(`open ${String(args[0])}`);
+      if (name === 'openFileAsync') calls.push(`openAsync ${String(args[0])}`);
+      return replacement(...args);
+    };
+  }
+  return { addon, calls };
+}
+
+const read = (addon: WindowsAddon) => withWindowsFile(addon, FILE, KeyFileTrust.administratorsOnly, (file) => Buffer.from(readFileContents(file.read, file.path, 100)).toString());
+
+function refused(fn: () => unknown, code: string, ...contains: string[]): void {
+  assert.throws(fn, (error: unknown) => {
+    assert.ok(error instanceof KeyFileError, String(error));
+    assert.equal(error.code, code);
+    for (const text of contains) assert.ok(error.message.includes(text), `'${error.message}' does not contain '${text}'`);
+    return true;
+  });
+}
+
+afterEach(() => forgetTimedOutOpens());
+
+describe('the Windows wiring, before the file is opened', () => {
+  it('checks every folder from the drive root down, attributes before permissions, then opens', () => {
+    const { addon, calls } = fake();
+    assert.equal(read(addon), 'secret');
+    const opened = calls.indexOf(`open ${FILE}`);
+    assert.deepEqual(calls.slice(0, opened), [
+      'security C:\\', 'attributes C:\\keys', 'security C:\\keys', 'attributes C:\\keys\\app', 'security C:\\keys\\app',
+    ]);
+  });
+
+  it('refuses a folder that is a link before reading through it or opening anything', () => {
+    const { addon, calls } = fake({ fileAttributes: (path: string) => (path === 'C:\\keys' ? DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT : DIRECTORY) });
+    refused(() => read(addon), 'EACCES', "'C:\\keys' is a symbolic link, junction or other reparse point");
+    assert.deepEqual(calls, ['security C:\\', 'attributes C:\\keys']);
+  });
+
+  it('refuses an untrusted folder before opening anything', () => {
+    const { addon, calls } = fake({ namedSecurity: (path: string) => (path === 'C:\\keys' ? SOMEONE : TRUSTED) });
+    refused(() => read(addon), 'EACCES', 'C:\\keys');
+    assert.ok(!calls.some((call) => call.startsWith('open')));
+  });
+
+  it("answers 'not found' for a missing folder, once the folders above it are trusted", () => {
+    const missing = fake({
+      fileAttributes: (path: string) => (path === 'C:\\keys\\app' ? INVALID_FILE_ATTRIBUTES : DIRECTORY),
+      openFile: () => ERROR_PATH_NOT_FOUND,
+    });
+    refused(() => read(missing.addon), 'ENOENT');
+    assert.ok(!missing.calls.includes('security C:\\keys\\app'));
+
+    const untrustedAbove = fake({
+      fileAttributes: (path: string) => (path === 'C:\\keys\\app' ? INVALID_FILE_ATTRIBUTES : DIRECTORY),
+      namedSecurity: (path: string) => (path === 'C:\\keys' ? SOMEONE : TRUSTED),
+      openFile: () => ERROR_PATH_NOT_FOUND,
+    });
+    refused(() => read(untrustedAbove.addon), 'EACCES');
+  });
+});
+
+describe('the Windows wiring, opening the file', () => {
+  it('refuses a file that is a link, or that is not a file on disk', () => {
+    refused(() => read(fake({ openFile: () => ERROR_REPARSE_POINT_ENCOUNTERED }).addon), 'EACCES', 'reparse point');
+    refused(() => read(fake({ openFile: () => ERROR_BAD_FILE_TYPE }).addon), 'EACCES', 'not a file on disk');
+  });
+
+  it('opens on a worker thread for the async API, and on the calling thread without one', async () => {
+    const { addon, calls } = fake();
+    const text = await withWindowsFileAsync(addon, FILE, KeyFileTrust.administratorsOnly, (file) => Buffer.from(readFileContents(file.read, file.path, 100)).toString());
+    assert.equal(text, 'secret');
+    assert.ok(calls.includes(`openAsync ${FILE}`) && !calls.includes(`open ${FILE}`));
+
+    const old = fake();
+    delete (old.addon as { openFileAsync?: unknown }).openFileAsync;
+    await withWindowsFileAsync(old.addon, FILE, KeyFileTrust.administratorsOnly, () => undefined);
+    assert.ok(old.calls.includes(`open ${FILE}`));
+  });
+
+  it('refuses a path whose open timed out at once, for a while, without opening it again', async () => {
+    let opens = 0;
+    const { addon } = fake({ openFile: () => { opens++; return ERROR_OPERATION_ABORTED; }, openFileAsync: async () => { opens++; return ERROR_OPERATION_ABORTED; } });
+    refused(() => read(addon), 'EBUSY', 'within 5 seconds');
+    refused(() => read(addon), 'EBUSY', `${OPEN_TIMEOUT_BACKOFF_MS / 1000} seconds`);
+    await assert.rejects(withWindowsFileAsync(addon, FILE.toUpperCase(), KeyFileTrust.administratorsOnly, () => undefined), { code: 'EBUSY' });
+    assert.equal(opens, 1);
+    forgetTimedOutOpens();
+    refused(() => read(addon), 'EBUSY', 'within 5 seconds');
+    assert.equal(opens, 2);
+  });
+});

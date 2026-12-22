@@ -73,6 +73,41 @@ describe('readPkcs12', () => {
   });
 });
 
+describe('key bags with malformed attributes', () => {
+  // A version 3 PFX, no MAC, holding one bag whose attributes name an OID that isn't one (06 01 80).
+  const pfxWith = (bagType: string, value: Buffer) => {
+    const badAttributes = der.encode(der.SET, der.encode(der.SEQUENCE, Buffer.from([0x06, 0x01, 0x80]), der.encode(der.SET)));
+    const bag = der.encode(der.SEQUENCE, der.encodeOid(bagType), der.encode(der.CONTEXT_0, value), badAttributes);
+    const data = (content: Buffer) => der.encode(der.SEQUENCE, der.encodeOid('1.2.840.113549.1.7.1'), der.encode(der.CONTEXT_0, der.encode(der.OCTET_STRING, content)));
+    return der.encode(der.SEQUENCE, der.encodeInteger(3), data(der.encode(der.SEQUENCE, data(der.encode(der.SEQUENCE, bag)))));
+  };
+
+  it('refuses a plain key bag before copying its key, so no copy is left unwiped', () => {
+    const key = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ format: 'der', type: 'pkcs8' });
+    const pfx = pfxWith('1.2.840.113549.1.12.10.1.1', key);
+    const allocated: Buffer[] = [];
+    const alloc = Buffer.alloc;
+    Buffer.alloc = ((size: number, ...rest: unknown[]) => {
+      const buffer = (alloc as (...a: unknown[]) => Buffer)(size, ...rest);
+      allocated.push(buffer);
+      return buffer;
+    }) as typeof Buffer.alloc;
+    try {
+      assert.throws(() => readPkcs12(pfx, undefined, { requireIntegrity: false }), kind('malformed'));
+    } finally {
+      Buffer.alloc = alloc;
+    }
+    assert.ok(!allocated.some((buffer) => buffer.includes(key)), 'a copy of the key was left in memory');
+  });
+
+  it('refuses a shrouded key bag before decrypting its key', () => {
+    // Encrypted under an algorithm nobody supports: decrypting it would fail as unsupported.
+    const encrypted = der.encode(der.SEQUENCE, der.encode(der.SEQUENCE, der.encodeOid('1.2.3.4')), der.encode(der.OCTET_STRING, Buffer.alloc(16)));
+    const pfx = pfxWith('1.2.840.113549.1.12.10.1.2', encrypted);
+    assert.throws(() => readPkcs12(pfx, utf8('x'), { requireIntegrity: false }), kind('malformed'));
+  });
+});
+
 describe('the DER reader', () => {
   it("refuses what isn't DER", () => {
     for (const data of [[0x30], [0x30, 0x05, 0x02, 0x01], [0x04, 0x80, 0x00, 0x00], [0x30, 0x80, 0x02, 0x01, 0x01], [0x30, 0x85, 0xff, 0xff, 0xff, 0xff, 0xff],

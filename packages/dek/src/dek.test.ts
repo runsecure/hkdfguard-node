@@ -557,6 +557,28 @@ describe('ephemeral key rotation', () => {
     await ring.close();
   });
 
+  it('retires a superseded key when its retention runs out, with no rotation to follow', async () => {
+    const ring = new KeyRing();
+    const first = newKey();
+    ring.add(1, first.key);
+    // No interval: scheduled rotation disabled, as disableEphemeralKeyRotation does.
+    const rotation = new Rotation(ring, undefined, 50, [1], async () => newKey().key, undefined);
+    try {
+      assert.ok(await rotation.rotate());
+      const since = rotation.supersededAt.get(1);
+      assert.ok(since !== undefined && ring.tryGet(1) !== undefined);
+      const giveUp = performance.now() + 5000;
+      while (ring.tryGet(1) !== undefined && performance.now() < giveUp) await new Promise((resolve) => setTimeout(resolve, 5));
+      assert.equal(ring.tryGet(1), undefined);
+      assert.ok(performance.now() - since >= 50);
+      assert.equal(ring.currentVersion, 2);
+      assert.equal(rotation.supersededAt.size, 0);
+    } finally {
+      ring.rotation = rotation;
+      await ring.close();
+    }
+  });
+
   it('never retires key-file versions or the current key, and logs a failed close', async () => {
     const { ring, rotation } = await rotating({ serviceName: 'test.service', keyFiles: { 0: 'zero.key' }, ephemeralKeyRetentionMinutes: 1 });
     await rotation.rotate();

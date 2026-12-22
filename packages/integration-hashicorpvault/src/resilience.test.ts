@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { KeyFileTrust } from '@runsecure/hkdfguard-securefile';
 import { capturingLogger, trustedFixtureCopy, windowsCurrentUserSid } from '@runsecure/hkdfguard-test-support';
 import { VaultRedirectError, VaultResponseError } from './client-errors.js';
+import type { VaultClientOptions } from './client-options.js';
 import { VaultClient } from './client.js';
 import { DROP, harness, makeProtector, TOKEN, type Harness } from './fake-vault.test-support.js';
 import { defaultRetryPolicy, linearJitterBackoff, VaultRateLimiter } from './retry.js';
@@ -78,12 +79,88 @@ describe('VaultClient retries', () => {
     assert.equal(linearJitterBackoff(300, 100, 1, 0), 600);
   });
 
-  it('retries by default what another attempt may not meet', () => {
-    for (const status of [0, 412, 429, 500, 502, 503]) assert.equal(defaultRetryPolicy(status, undefined), true, `${status}`);
-    for (const status of [200, 400, 403, 404, 501]) assert.equal(defaultRetryPolicy(status, undefined), false, `${status}`);
-    assert.equal(defaultRetryPolicy(0, Object.assign(new Error('reset'), { code: 'ECONNRESET' })), true);
-    assert.equal(defaultRetryPolicy(0, Object.assign(new Error('bad cert'), { code: 'SELF_SIGNED_CERT_IN_CHAIN' })), false);
-    assert.equal(defaultRetryPolicy(0, new Error('outer', { cause: Object.assign(new Error('x'), { code: 'CERT_HAS_EXPIRED' }) })), false);
+  it('retries a read by default when another attempt may be answered differently', () => {
+    const get = { method: 'GET', path: '/v1/secret/a', mayHaveReachedVault: true };
+    for (const status of [0, 412, 429, 500, 502, 503]) assert.equal(defaultRetryPolicy(status, undefined, get), true, `${status}`);
+    for (const status of [200, 400, 403, 404, 501]) assert.equal(defaultRetryPolicy(status, undefined, get), false, `${status}`);
+    assert.equal(defaultRetryPolicy(0, Object.assign(new Error('reset'), { code: 'ECONNRESET' }), get), true);
+    assert.equal(defaultRetryPolicy(0, Object.assign(new Error('bad cert'), { code: 'SELF_SIGNED_CERT_IN_CHAIN' }), get), false);
+    assert.equal(defaultRetryPolicy(0, new Error('outer', { cause: Object.assign(new Error('x'), { code: 'CERT_HAS_EXPIRED' }) }), get), false);
+    assert.equal(defaultRetryPolicy(500, undefined, { ...get, method: 'list' }), true);
+  });
+
+  it("retries a write by default only when Vault provably didn't act on it", () => {
+    const reset = Object.assign(new Error('reset'), { code: 'ECONNRESET' });
+    for (const method of ['POST', 'PUT', 'DELETE', 'PATCH']) {
+      const write = { method, path: '/v1/auth/token/create', mayHaveReachedVault: true };
+      for (const status of [412, 429, 503]) assert.equal(defaultRetryPolicy(status, undefined, write), true, `${method} ${status}`);
+      for (const status of [0, 400, 500, 502, 504]) assert.equal(defaultRetryPolicy(status, undefined, write), false, `${method} ${status}`);
+      assert.equal(defaultRetryPolicy(0, reset, write), false, method);
+      assert.equal(defaultRetryPolicy(0, reset, { ...write, mayHaveReachedVault: false }), true, method);
+    }
+    // A policy of its own that drops the attempt: every request is a write.
+    assert.equal(defaultRetryPolicy(500, undefined), false);
+    assert.equal(defaultRetryPolicy(0, reset), false);
+    assert.equal(defaultRetryPolicy(503, undefined), true);
+  });
+
+  it('never retries an unwrap, however its path is spelled', () => {
+    const refused = Object.assign(new Error('refused'), { code: 'ECONNREFUSED' });
+    for (const path of ['/v1/sys/wrapping/unwrap', '/v1/sys//wrapping/unwrap/', '/v1/sys/wrapping/%75nwrap']) {
+      const unwrap = { method: 'PUT', path, mayHaveReachedVault: false };
+      for (const status of [412, 429, 503]) assert.equal(defaultRetryPolicy(status, undefined, unwrap), false, `${path} ${status}`);
+      assert.equal(defaultRetryPolicy(0, refused, unwrap), false, path);
+    }
+    assert.equal(defaultRetryPolicy(503, undefined, { method: 'PUT', path: '/v1/sys/wrapping/rewrap', mayHaveReachedVault: true }), true);
+  });
+
+  it('sends a write whose connection drops once, not three times', async () => {
+    h.vault.respond = () => DROP;
+    await assert.rejects(h.client().auth.tokenCreate({}), (error: NodeJS.ErrnoException) => typeof error.code === 'string');
+    assert.equal(h.vault.requests.length, 1);
+  });
+
+  it('sends a write answered 500 once, and one answered 503 until the retries run out', async () => {
+    h.vault.respond = () => ({ status: 500 });
+    await assert.rejects(h.client().write('secret/a', { x: 1 }), { statusCode: 500 });
+    assert.equal(h.vault.requests.length, 1);
+    h.vault.respond = () => ({ status: 503 });
+    await assert.rejects(h.client().write('secret/a', { x: 1 }), { statusCode: 503 });
+    assert.equal(h.vault.requests.length, 4);
+  });
+
+  it('sends an unwrap once, even when Vault answers 503', async () => {
+    h.vault.respond = () => ({ status: 503 });
+    const client = h.client();
+    await assert.rejects(client.unwrap(client.protectToken('hvs.wrapping')), { statusCode: 503 });
+    assert.equal(h.vault.requests.length, 1);
+  });
+
+  it('retries a write that never reached Vault, telling the policy so', async () => {
+    const closed = await harness();
+    const address = closed.vault.address;
+    await closed.closeAll();
+    const seen: boolean[] = [];
+    const client = h.client({
+      address,
+      retry: { retryWaitMinMs: 1, retryWaitMaxMs: 1, checkRetry: (status, failure, attempt) => {
+        seen.push(attempt.mayHaveReachedVault);
+        return defaultRetryPolicy(status, failure, attempt);
+      } },
+    });
+    await assert.rejects(client.write('secret/a', { x: 1 }), { code: 'ECONNREFUSED' });
+    assert.deepEqual(seen, [false, false]);
+  });
+
+  it('tells the policy the method, the path without the query, and that an answer reached Vault', async () => {
+    const seen: unknown[] = [];
+    h.vault.answer(500);
+    const client = h.client({ retry: { retryWaitMinMs: 1, retryWaitMaxMs: 1, checkRetry: (status, failure, attempt) => {
+      seen.push(attempt);
+      return defaultRetryPolicy(status, failure, attempt);
+    } } });
+    await client.read('secret/a', { queryParameters: [['version', '2']] });
+    assert.deepEqual(seen, [{ method: 'GET', path: '/v1/secret/a', mayHaveReachedVault: true }, { method: 'GET', path: '/v1/secret/a', mayHaveReachedVault: true }]);
   });
 });
 
@@ -128,6 +205,30 @@ describe('VaultClient redirects', () => {
   it('refuses a redirect over http off loopback', async () => {
     h.vault.answer(307, '', { Location: 'http://vault.example.com/v1/b' });
     await assert.rejects(h.client({ followRedirects: true }).read('a'), { reason: 'the redirect would send the token over unencrypted http' });
+  });
+
+  it("reads the options once: changing the caller's object later changes nothing", async () => {
+    const options: { -readonly [K in keyof VaultClientOptions]: VaultClientOptions[K] } = {
+      address: h.vault.address, followRedirects: false, retry: { retryMax: 0 },
+    };
+    const client = new VaultClient(h.protector, options);
+    client.setToken(TOKEN);
+    try {
+      options.followRedirects = true;
+      options.allowUnencryptedHttp = true;
+      options.rateLimiter = new VaultRateLimiter(0.001, 1);
+      (options.retry as { retryMax: number }).retryMax = 5;
+      h.vault.answer(307, '', { Location: '/v1/elsewhere' });
+      await assert.rejects(client.read('a'), { reason: 'redirects are disabled' });
+      assert.equal(h.vault.requests.length, 1);
+      assert.ok(Object.isFrozen(client.options) && Object.isFrozen(client.options.retry));
+      assert.equal(client.options.followRedirects, false);
+      assert.equal(client.options.rateLimiter, undefined);
+      assert.equal(client.options.retry?.retryMax, 0);
+      assert.throws(() => { (client.options as { followRedirects: boolean }).followRedirects = true; }, TypeError);
+    } finally {
+      client.close();
+    }
   });
 
   it('refuses a redirect without a location', async () => {
@@ -222,6 +323,42 @@ describe('VaultClient read-your-writes', () => {
     assert.deepEqual(h.vault.requests.map((r) => r.header('X-Vault-Index')), [undefined, state(1), state(1)]);
     await copy.read('a');
     assert.equal(h.vault.requests[3]!.header('X-Vault-Index'), state(2));
+  });
+
+  it("echoes no state that isn't one, nor one from an error or a redirect's target", async () => {
+    const client = h.client({ enforceReadYourWritesConsistency: true, followRedirects: true });
+    h.vault.answer(200, '{"data":{}}', { 'X-Vault-Index': 'bogus-state-from-server' });
+    await client.read('a');
+    h.vault.answer(403, '{"errors":["denied"]}', { 'X-Vault-Index': state(5) });
+    await assert.rejects(client.read('a'), { statusCode: 403 });
+    h.vault.answer(307, '', { Location: `http://localhost:${h.vault.port}/v1/b` });
+    h.vault.answer(200, '{"data":{}}', { 'X-Vault-Index': state(6) });
+    await client.read('a');
+    await client.read('a');
+    assert.deepEqual(h.vault.requests.map((r) => r.header('X-Vault-Index')), [undefined, undefined, undefined, undefined, undefined]);
+  });
+
+  it('drops the states seen once a request is still answered 412 after its retries', async () => {
+    const { logger, entries } = capturingLogger();
+    const client = new VaultClient(h.protector, {
+      address: h.vault.address, enforceReadYourWritesConsistency: true, retry: { retryWaitMinMs: 1, retryWaitMaxMs: 1 },
+    }, logger);
+    client.setToken(TOKEN);
+    try {
+      // A far-future index no node will reach.
+      h.vault.answer(200, '{"data":{}}', { 'X-Vault-Index': state(999_999_999) });
+      await client.write('a', {});
+      h.vault.answer(412).answer(412).answer(412);
+      await assert.rejects(client.read('a'), { statusCode: 412 });
+      await client.read('a');
+      assert.deepEqual(h.vault.requests.map((r) => r.header('X-Vault-Index')),
+        [undefined, state(999_999_999), state(999_999_999), state(999_999_999), undefined]);
+      const dropped = entries.find((e) => e.attributes['event.id'] === 3);
+      assert.ok(dropped);
+      assert.match(dropped.message, /GET \/v1\/a 412 after every retry/);
+    } finally {
+      client.close();
+    }
   });
 
   it('sends no states without read-your-writes', async () => {

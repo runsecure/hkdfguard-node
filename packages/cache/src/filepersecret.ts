@@ -46,8 +46,8 @@ const decoder = new TextDecoder();
  * ignoring case on Windows and, by default, macOS. Of the spellings of one name that differ only in
  * ASCII case, {@link MAX_CACHED_SPELLINGS} are cached; any other is read from its file each time. A file longer than {@link MAX_FILE_LENGTH} bytes
  * is refused with a KeyFileError ERR_HKDFGUARD_FILE_TOO_LARGE, reading no more than one byte past
- * that; any other failure to read it propagates, and nothing is cached. A file is read on the
- * calling thread, as readTrustedFile reads; concurrent lookups of a name not yet cached may each
+ * that; any other failure to read it propagates, and nothing is cached. A file is read as
+ * readTrustedFile reads (the Windows open on a worker thread); concurrent lookups of a name not yet cached may each
  * read its file, and the first value stored is the one kept.
  *
  * A cached value is kept for the life of the instance: a file changed after its secret was loaded

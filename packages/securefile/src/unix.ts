@@ -268,15 +268,17 @@ export function readLink(path: string): string | undefined {
 }
 
 /**
- * The Linux filesystems a trusted file is never read from, by statfs's f_type: network filesystems
- * whose own access control - an NFSv4 ACL, a share's permissions on its server - isn't what lstat
- * and the POSIX ACL show, so an account the checks never see could write there. (Windows refuses
- * every drive but a local fixed one for the same reason.) A filesystem that keeps POSIX permissions
- * and ACLs itself - CephFS, Lustre - and FUSE, which a rootless container's own root can be, aren't
- * among them.
+ * The Linux filesystems a trusted file is never read from, by statfs's f_type: network and host-share
+ * filesystems whose own access control - an NFSv4 ACL, a share's permissions on its server, the
+ * host's for a virtual machine's share (9p, as WSL2's /mnt/c, and VirtualBox's vboxsf) - isn't what
+ * lstat and the POSIX ACL show, so an account the checks never see could write there. (Windows
+ * refuses every drive but a local fixed one for the same reason.) A filesystem that keeps POSIX
+ * permissions and ACLs itself - CephFS, Lustre - and FUSE, which a rootless container's own root can
+ * be, aren't among them.
  */
 export const NETWORK_FILESYSTEMS: ReadonlyMap<number, string> = new Map([
-  [0x6969, 'NFS'], [0xff534d42, 'CIFS (SMB)'], [0xfe534d42, 'SMB2'], [0x517b, 'SMB'], [0x564c, 'NCP'], [0x5346414f, 'AFS'], [0x73757245, 'Coda'],
+  [0x6969, 'NFS'], [0xff534d42, 'CIFS (SMB)'], [0xfe534d42, 'SMB2'], [0x517b, 'SMB'], [0x564c, 'NCP'], [0x5346414f, 'AFS'],
+  [0x6b414653, 'AFS (kAFS)'], [0x73757245, 'Coda'], [0x01021997, '9P'], [0x786f4256, 'VirtualBox shared folder (vboxsf)'],
 ]);
 
 /**

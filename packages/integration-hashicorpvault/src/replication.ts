@@ -146,11 +146,26 @@ export class ReplicationStateCache {
     this.#states = [...states];
   }
 
-  /** Merges the state `headers` carry, if any, into those seen. */
+  /**
+   * Merges the state `headers` carry, if any, into those seen - if it is one: anything
+   * {@link VaultReplicationState.parse} refuses is ignored, never echoed back.
+   */
   record(headers: IncomingHttpHeaders): void {
     const state = header(headers, INDEX_HEADER);
     if (state === undefined || state === '') return;
+    try {
+      VaultReplicationState.parse(state);
+    } catch {
+      return;
+    }
     this.#states = VaultReplication.mergeReplicationStates(this.#states, state);
+  }
+
+  /** Forgets the states seen; whether there were any. */
+  clear(): boolean {
+    const had = this.#states.length > 0;
+    this.#states = [];
+    return had;
   }
 
   /** The states seen so far, to require of the next request. */

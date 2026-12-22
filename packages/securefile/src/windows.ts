@@ -10,6 +10,11 @@ import type { KeyFileTrust } from './trust.js';
  *
  * - The path names a file on a local fixed drive. UNC paths, device paths (\\?\, \\.\) and network
  *   drives are refused before anything is opened, so no server named in a path is ever contacted.
+ *   Every folder on the path is then checked from the drive's root down - its attributes, read
+ *   without following a link, before its permissions - before the file is opened, and the file is
+ *   opened with a link in its last component opened as itself and refused. So no link on the path
+ *   is followed to a server, a pipe or a device - unless one is swapped in after its folder was
+ *   checked, which the final-path check below then refuses, nothing read.
  * - The opened file's final path - with every symbolic link, junction, mount point and substituted
  *   drive resolved - is the path that was asked for, once the full path has expanded any 8.3 short
  *   name (it expands each one that exists on disk; a path still spelled with a short name doesn't

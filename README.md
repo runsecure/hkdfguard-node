@@ -115,8 +115,9 @@ policy's `encrypt_max_age_seconds` to enforce it.
 | Ephemeral keys | Every 24 hours by default, on every restart, and early when the current one can no longer encrypt | The ring generates a new one and adds it as the next version, so every later encrypt uses it. |
 
 A rotation keeps the key it replaced for a **retention** period (24 hours by default), so values
-encrypted just before it still decrypt; then the next rotation retires it, closing the key, and
-anything still encrypted under it fails with `KeyNotFoundError`. Set
+encrypted just before it still decrypt. When the retention runs out the key is retired, closing it,
+and anything still encrypted under it fails with `KeyNotFoundError`. That happens on time, whether
+or not a rotation comes then. Set
 `ephemeralKeyRotationHours` (1-596; the JSON `EphemeralKeyRotationHours`),
 `ephemeralKeyRetentionMinutes` (the JSON `EphemeralKeyRetentionHours`) or
 `disableEphemeralKeyRotation`. Key files are never retired, and a ring of key files only never
@@ -160,8 +161,8 @@ What this means in practice:
   early rotation stays the exception, and the retention below `max_age_seconds`. Managed ephemeral
   keys have no age limit; rotation bounds them.
 - **Keep `max_wrapped_sessions` above the process's total.** Each native ephemeral key the rings
-  in a process hold is one wrapped-key session, about `retention / interval + 1` per ring, and the
-  policy's `[session] max_wrapped_sessions` (16 by default) caps them. Past it, creating a key
+  in a process hold is one wrapped-key session, at most `retention / interval` (rounded up) `+ 2`
+  per ring while a rotation creates its key (3 with the defaults), and the policy's `[session] max_wrapped_sessions` (16 by default) caps them. Past it, creating a key
   fails with a message naming `max_wrapped_sessions`. Key files have a limit of their own,
   `max_sessions` (8 by default), per process and caller identity.
 - **Expect the cache to be empty after a restart.** Treat values cached under an ephemeral key as
@@ -452,8 +453,11 @@ or empty file and a missing folder all resolve to 0, so the cache can sit in a
 the lookup); a missing secret isn't remembered, so a file added later is found. A file over 64 KiB
 is refused with a `KeyFileError` whose `code` is `ERR_HKDFGUARD_FILE_TOO_LARGE`, read no more than
 one byte past that; any other read failure rejects with the `KeyFileError` `readTrustedFile` reports.
-A file is read on the calling thread, as key files are. A cached value isn't refreshed: a changed
-file is picked up by a new cache instance.
+A file is read as `readTrustedFile` reads it: on the calling thread, except on Windows, where the
+open is made on a worker thread. Any account that may read a file can hold its open up for five
+seconds with an opportunistic lock; after that the path is refused with `EBUSY` for 30 seconds
+without being opened again. Limit who may read the folder to the service and its deployers. A cached
+value isn't refreshed: a changed file is picked up by a new cache instance.
 
 ### All the secrets in one JSON file
 

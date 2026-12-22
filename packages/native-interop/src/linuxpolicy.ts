@@ -14,7 +14,7 @@ import { ENOENT, ENOTDIR, FileType, PERM_GROUP_WRITE, PERM_OTHER_WRITE, type Fil
  *  2. Path integrity. Every directory walked through, every symbolic link followed, and the file
  *     itself must be owned by root, and no directory or file may be writable by group or others.
  *  3. Environment. Every location LD_LIBRARY_PATH, LD_PRELOAD or LD_AUDIT names must pass the same
- *     path checks, in both the environment the process started with and the current one; and
+ *     path checks (an LD_AUDIT entry must be a full path; a bare name is refused), in both the environment the process started with and the current one; and
  *     LD_PROFILE and LD_DYNAMIC_WEAK, which change how the linker binds the library's symbols and
  *     have no use in production, must be unset. The environment the process started with is
  *     /proc/self/environ; if that can't be read, the load is refused, since the current environment
@@ -358,13 +358,17 @@ export function linuxVerifyEnvironment(environment: ReadonlyMap<string, readonly
   }
   // Objects to preload or audit: separated by spaces or colons (LD_PRELOAD), or colons (LD_AUDIT). A
   // bare name can't be checked here - the linker searched for it at startup, in places (the
-  // executable's own RUNPATH among them) this can't reproduce - so where each preloaded one was
-  // found is checked once the library is loaded (linuxVerifyPreloaded).
+  // executable's own RUNPATH among them) this can't reproduce. Where each preloaded one was found
+  // is checked once the library is loaded (linuxVerifyPreloaded); an audit module lives in a
+  // namespace of its own, which that check can't see, so a bare-name one is refused here.
   for (const [variable, separators] of [[ENV_PRELOAD, /[ :]/], [ENV_AUDIT, /:/]] as const) {
     for (const value of environment.get(variable) ?? []) {
       for (const entry of value.split(separators)) {
-        if (entry !== '' && (entry.includes('/') || entry.includes('$'))) {
+        if (entry === '') continue;
+        if (entry.includes('/') || entry.includes('$')) {
           verifyVariableLocation(variable, value, entry, FileType.Regular, resolveTrusted);
+        } else if (variable === ENV_AUDIT) {
+          throw untrustedVariable(variable, value, `'${entry}', a bare name whose location can't be checked; name the audit module by its full path`);
         }
       }
     }

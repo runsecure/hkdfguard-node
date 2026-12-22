@@ -363,9 +363,36 @@ static DWORD WINAPI cancel_slow_open(LPVOID parameter) {
   return 0;
 }
 
+#ifndef ERROR_REPARSE_POINT_ENCOUNTERED
+#define ERROR_REPARSE_POINT_ENCOUNTERED 4395L
+#endif
+
+/* Refuses an opened handle that is a reparse point - a link in the path's last component, opened as
+ * itself (FILE_FLAG_OPEN_REPARSE_POINT) rather than followed - or anything but a file on disk (a
+ * pipe, a device): closed, INVALID_HANDLE_VALUE returned and the reason in *error. */
+static HANDLE refuse_unless_plain_file(HANDLE handle, DWORD* error) {
+  FILE_ATTRIBUTE_TAG_INFO tag;
+  if (GetFileType(handle) != FILE_TYPE_DISK) {
+    *error = ERROR_BAD_FILE_TYPE;
+  } else if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof tag)) {
+    *error = GetLastError();
+  } else if ((tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    *error = ERROR_REPARSE_POINT_ENCOUNTERED;
+  } else {
+    *error = ERROR_SUCCESS;
+    return handle;
+  }
+  CloseHandle(handle);
+  return INVALID_HANDLE_VALUE;
+}
+
 /* CreateFileW for reading, with read sharing only, given OPEN_TIMEOUT_MS: the handle, or
  * INVALID_HANDLE_VALUE with the Windows error in *error - ERROR_OPERATION_ABORTED for an open that
- * was cancelled. An open that can't be watched isn't made. */
+ * was cancelled, ERROR_REPARSE_POINT_ENCOUNTERED for a link, ERROR_BAD_FILE_TYPE for what isn't a
+ * file on disk. A link in the last component is opened as itself, never followed, and a pipe
+ * reached anyway may only identify this process, never act as it (SECURITY_IDENTIFICATION). An open
+ * that can't be watched isn't made. Runs on the JavaScript thread or a worker's: it touches no
+ * JavaScript value. */
 static HANDLE open_for_reading(const wchar_t* path, DWORD* error) {
   open_watch watch;
   HANDLE watchdog = NULL;
@@ -387,11 +414,13 @@ static HANDLE open_for_reading(const wchar_t* path, DWORD* error) {
   }
   if (*error == ERROR_SUCCESS) {
     handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT
+                           | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
     *error = GetLastError();
     /* The watchdog exits before this thread does anything else, so a late cancel can't reach a later call. */
     SetEvent(watch.opened);
     WaitForSingleObject(watchdog, INFINITE);
+    if (handle != INVALID_HANDLE_VALUE) handle = refuse_unless_plain_file(handle, error);
   }
   if (watchdog != NULL) CloseHandle(watchdog);
   if (watch.opened != NULL) CloseHandle(watch.opened);
@@ -403,12 +432,20 @@ static HANDLE open_for_reading(const wchar_t* path, DWORD* error) {
  * has it open for writing or without sharing it for reading, and no one can open it for writing
  * while it is held - as an opaque handle, or the Windows error number (ERROR_OPERATION_ABORTED if
  * the open didn't return within OPEN_TIMEOUT_MS). Closed by closeFile, or when the handle is collected. */
+static napi_value open_result(napi_env env, HANDLE handle, DWORD error);
+
 static napi_value open_file_call(napi_env env, napi_callback_info info) {
   wchar_t* path = single_wide_arg(env, info);
   if (path == NULL) return NULL;
   DWORD error = ERROR_SUCCESS;
   HANDLE handle = open_for_reading(path, &error);
   free(path);
+  return open_result(env, handle, error);
+}
+
+/* What openFile returns for an open's outcome: the handle, owned by a new opaque value, or the
+ * Windows error number. NULL with an exception pending (the handle closed) if the value can't be made. */
+static napi_value open_result(napi_env env, HANDLE handle, DWORD error) {
   if (handle == INVALID_HANDLE_VALUE) return js_uint(env, error);
 
   open_file* file = malloc(sizeof *file);
@@ -426,6 +463,85 @@ static napi_value open_file_call(napi_env env, napi_callback_info info) {
     return NULL;
   }
   return result;
+}
+
+/* An openFileAsync call: the path, and the outcome its worker thread leaves for the JavaScript thread. */
+typedef struct {
+  napi_async_work work;
+  napi_deferred deferred;
+  wchar_t* path;
+  HANDLE handle;
+  DWORD error;
+} open_request;
+
+/* On a worker thread: the open, which an opportunistic lock can hold up for OPEN_TIMEOUT_MS. */
+static void open_execute(napi_env env, void* data) {
+  (void)env;
+  open_request* request = data;
+  request->handle = open_for_reading(request->path, &request->error);
+}
+
+/* Back on the JavaScript thread: settles the promise with what openFile would have returned. */
+static void open_complete(napi_env env, napi_status status, void* data) {
+  open_request* request = data;
+  napi_value result = NULL;
+  if (status == napi_ok) {
+    result = open_result(env, request->handle, request->error);
+  } else if (request->handle != INVALID_HANDLE_VALUE) {
+    CloseHandle(request->handle);
+  }
+  if (result != NULL) {
+    napi_resolve_deferred(env, request->deferred, result);
+  } else {
+    napi_value reason = NULL;
+    bool pending = false;
+    if (napi_is_exception_pending(env, &pending) == napi_ok && pending) napi_get_and_clear_last_exception(env, &reason);
+    if (reason == NULL) {
+      napi_value message;
+      if (napi_create_string_utf8(env, "hkdfguard_securefile: the open was cancelled", NAPI_AUTO_LENGTH, &message) == napi_ok) {
+        napi_create_error(env, NULL, message, &reason);
+      }
+    }
+    if (reason == NULL) napi_get_undefined(env, &reason);
+    napi_reject_deferred(env, request->deferred, reason);
+  }
+  napi_delete_async_work(env, request->work);
+  free(request->path);
+  free(request);
+}
+
+/* openFileAsync(path): openFile, made on a worker thread - a promise of the same result - so an open
+ * an opportunistic lock holds up keeps the JavaScript thread free meanwhile. */
+static napi_value open_file_async_call(napi_env env, napi_callback_info info) {
+  wchar_t* path = single_wide_arg(env, info);
+  if (path == NULL) return NULL;
+  open_request* request = calloc(1, sizeof *request);
+  if (request == NULL) {
+    free(path);
+    napi_throw_error(env, NULL, "hkdfguard_securefile: out of memory");
+    return NULL;
+  }
+  request->path = path;
+  request->handle = INVALID_HANDLE_VALUE;
+  request->error = ERROR_SUCCESS;
+  napi_value promise;
+  napi_value name;
+  if (napi_create_promise(env, &request->deferred, &promise) != napi_ok
+      || napi_create_string_utf8(env, "hkdfguard_securefile.openFileAsync", NAPI_AUTO_LENGTH, &name) != napi_ok
+      || napi_create_async_work(env, NULL, name, open_execute, open_complete, request, &request->work) != napi_ok) {
+    free(path);
+    free(request);
+    napi_throw_error(env, NULL, "hkdfguard_securefile: openFileAsync couldn't be started");
+    return NULL;
+  }
+  if (napi_queue_async_work(env, request->work) != napi_ok) {
+    napi_delete_async_work(env, request->work);
+    free(path);
+    free(request);
+    napi_throw_error(env, NULL, "hkdfguard_securefile: openFileAsync couldn't be queued");
+    return NULL;
+  }
+  return promise;
 }
 
 /* finalPath(file): GetFinalPathNameByHandleW (FILE_NAME_NORMALIZED | VOLUME_NAME_DOS) - the path of
@@ -626,7 +742,19 @@ static napi_value posix_acl(napi_env env, napi_callback_info info) {
       free(path);
       return error == ENODATA || error == ENOTSUP ? unix_null(env) : unix_number(env, (double)error);
     }
-    char* data = malloc(size == 0 ? 1 : (size_t)size);
+    napi_value result;
+    void* unused;
+    if (size == 0) {
+      /* No bytes: an ACL the decoder refuses. Never read with a size of 0, which only asks the size
+       * again and writes nothing - the bytes it reported would be copied from an empty allocation. */
+      free(path);
+      if (napi_create_buffer(env, 0, &unused, &result) != napi_ok) {
+        napi_throw_error(env, NULL, "hkdfguard_securefile: napi_create_buffer failed");
+        return NULL;
+      }
+      return result;
+    }
+    char* data = malloc((size_t)size);
     if (data == NULL) {
       free(path);
       napi_throw_error(env, NULL, "hkdfguard_securefile: out of memory");
@@ -640,8 +768,11 @@ static napi_value posix_acl(napi_env env, napi_callback_info info) {
       free(path);
       return error == ENODATA || error == ENOTSUP ? unix_null(env) : unix_number(env, (double)error);
     }
-    napi_value result;
-    void* unused;
+    if (got > size) {
+      /* More than the buffer holds was reported: never copied past it. Asked again, as for ERANGE. */
+      free(data);
+      continue;
+    }
     napi_status status = napi_create_buffer_copy(env, (size_t)got, data, &unused, &result);
     free(data);
     free(path);
@@ -772,6 +903,7 @@ NAPI_MODULE_INIT() {
     { "driveType", NULL, drive_type, NULL, NULL, NULL, napi_enumerable, NULL },
     { "fileAttributes", NULL, file_attributes, NULL, NULL, NULL, napi_enumerable, NULL },
     { "openFile", NULL, open_file_call, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "openFileAsync", NULL, open_file_async_call, NULL, NULL, NULL, napi_enumerable, NULL },
     { "finalPath", NULL, final_path, NULL, NULL, NULL, napi_enumerable, NULL },
     { "fileSecurity", NULL, file_security, NULL, NULL, NULL, napi_enumerable, NULL },
     { "fileTime", NULL, file_time, NULL, NULL, NULL, napi_enumerable, NULL },

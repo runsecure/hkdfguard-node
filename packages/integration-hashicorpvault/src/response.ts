@@ -219,13 +219,15 @@ export function readResponse<T>(body: Uint8Array, tokenProtector: DataProtector,
  * Anything else - a JSON object listing none (a KV v2 read of a deleted version answers 404 with the
  * secret's metadata, custom metadata included), or a proxy's error page - is reported by its status
  * alone: the message is what reaches logs, and the body isn't Vault saying what went wrong and may
- * hold a secret. The whole body is then kept in rawResponseBytes, for a caller to inspect.
+ * hold a secret. A copy of the body (its first 64 KiB) is then kept in rawResponseBytes, not
+ * enumerable, for a caller to inspect.
  */
 export function responseError(status: number, body: Uint8Array, method: string, url: string): VaultResponseError {
   const reason = reasonPhrase(status);
   const errors = readVaultErrors(body);
   if (errors !== undefined && errors.length > 0) return new VaultResponseError(`${status}${reason}: ${quotedErrors(errors, ', ')}`, status, errors, undefined, method, url);
-  const raw = body.length > 0 ? Uint8Array.from(body) : undefined;
+  // Copied by the error: body is zeroed once read.
+  const raw = body.length > 0 ? body : undefined;
   return new VaultResponseError(`${status}${reason}`, status, [], raw, method, url);
 }
 

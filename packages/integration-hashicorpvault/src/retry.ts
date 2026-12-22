@@ -3,11 +3,31 @@
 import { randomInt } from 'node:crypto';
 import { delay } from '@runsecure/hkdfguard-abstractions/internal';
 
+/** The attempt a {@link RetryPolicy} is asked about. */
+export interface RetryAttempt {
+  /** The request's method: GET, PUT, POST, DELETE... */
+  readonly method: string;
+  /** The request's API path, /v1/... - without the address's path prefix or the query. */
+  readonly path: string;
+  /**
+   * Whether the request may have reached Vault: false only when the attempt failed before a
+   * connection was made (refused, unresolvable, unreachable, or the TLS handshake failed), true once
+   * it was - or for an answer.
+   */
+  readonly mayHaveReachedVault: boolean;
+}
+
 /**
- * Whether to retry an attempt: called with the status Vault answered with (0 if no answer came)
- * and what the attempt failed with when no answer came (undefined otherwise).
+ * Whether to retry an attempt: called with the status Vault answered with (0 if no answer came),
+ * what the attempt failed with when no answer came (undefined otherwise), and the attempt's method
+ * and path. A policy that wraps {@link defaultRetryPolicy} passes all three along.
  */
-export type RetryPolicy = (statusCode: number, failure: unknown) => boolean;
+export type RetryPolicy = (statusCode: number, failure: unknown, attempt: RetryAttempt) => boolean;
+
+// Methods whose replay changes nothing Vault holds.
+const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'LIST']);
+// A wrapping token can be unwrapped once: a replay after a lost answer fails as if it had been stolen.
+const UNWRAP_PATH = '/v1/sys/wrapping/unwrap';
 
 /**
  * How long to wait before a retry, in milliseconds: called with
@@ -20,13 +40,27 @@ export type Backoff = (minimumMs: number, maximumMs: number, attempt: number, st
 const CERTIFICATE_FAILURE = /^(ERR_TLS_CERT_ALTNAME_INVALID|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_(GET_ISSUER_CERT(_LOCALLY)?|VERIFY_LEAF_SIGNATURE|DECRYPT_CERT_SIGNATURE)|CERT_[A-Z_]+|ERR_TLS_CERT_[A-Z_]+|HOSTNAME_MISMATCH)$/;
 
 /**
- * go-retryablehttp's default policy, plus 412 (which Vault answers when an X-Vault-Index state
- * isn't there yet): retry when no answer came - unless the server's certificate was refused, which
- * another attempt would meet again - and on 412, 429, and any 5xx but 501.
+ * go-retryablehttp's default policy, made safe for writes:
+ *
+ *  - A read (GET, HEAD, LIST) is retried when no answer came - unless the server's certificate was
+ *    refused, which another attempt would meet again - and on 412 (which Vault answers when an
+ *    X-Vault-Index state isn't there yet), 429, and any 5xx but 501.
+ *  - Any other request (a write: PUT, POST, DELETE...) only when Vault provably didn't act on it:
+ *    the attempt failed before a connection was made, or Vault answered 412, 429 or 503 (sealed, or
+ *    a standby). A write whose answer was lost, or answered 500, 502 or 504, may have been made: a
+ *    replay could create a second token or secret ID, or rotate a key twice.
+ *  - `sys/wrapping/unwrap` is never retried: a wrapping token can be used once.
+ *
+ * Without `attempt` (a policy of its own that doesn't pass it along), every request is treated as
+ * a write.
  */
-export function defaultRetryPolicy(statusCode: number, failure: unknown): boolean {
-  if (failure !== undefined) return !isCertificateFailure(failure);
-  return statusCode === 0 || statusCode === 412 || statusCode === 429 || (statusCode >= 500 && statusCode !== 501);
+export function defaultRetryPolicy(statusCode: number, failure: unknown, attempt?: RetryAttempt): boolean {
+  if (failure !== undefined && isCertificateFailure(failure)) return false;
+  if (attempt !== undefined && isUnwrap(attempt.path)) return false;
+  const read = attempt !== undefined && typeof attempt.method === 'string' && IDEMPOTENT_METHODS.has(attempt.method.toUpperCase());
+  if (failure !== undefined) return read || attempt?.mayHaveReachedVault === false;
+  if (statusCode === 412 || statusCode === 429 || statusCode === 503) return true;
+  return read && (statusCode === 0 || (statusCode >= 500 && statusCode !== 501));
 }
 
 /**
@@ -54,7 +88,7 @@ export interface VaultRetryOptions {
   readonly retryWaitMaxMs?: number;
   /** How many times to retry - VAULT_MAX_RETRIES. Zero or less for none. Default 2: three tries in all. */
   readonly retryMax?: number;
-  /** Whether to retry; omitted for {@link defaultRetryPolicy}. */
+  /** Whether to retry; omitted for {@link defaultRetryPolicy}, which retries a write only when Vault provably didn't act on it. */
   readonly checkRetry?: RetryPolicy;
   /** How long to wait before a retry; omitted for {@link linearJitterBackoff}. */
   readonly backoff?: Backoff;
@@ -127,6 +161,19 @@ export class VaultRateLimiter {
     }
     return true;
   }
+}
+
+// The path - percent-decoded, its repeated and trailing slashes dropped, as Vault routes it - is
+// sys/wrapping/unwrap's.
+function isUnwrap(path: unknown): boolean {
+  if (typeof path !== 'string') return false;
+  let decoded = path.split('?', 1)[0]!;
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch {
+    // Not percent-encoding Vault would read: compared as it is.
+  }
+  return decoded.replace(/\/{2,}/g, '/').replace(/\/+$/, '') === UNWRAP_PATH;
 }
 
 function isCertificateFailure(failure: unknown): boolean {

@@ -21,9 +21,11 @@
     root of the system drive before an administrator does.
 
     The test account has full control of its folder, so everything in it is that account's to
-    change. Run elevated, the script never follows a link there: it refuses the folder itself if it
-    is a junction or symbolic link, sets its ACL with icacls /L, and removes it (-Remove) entry by
-    entry, deleting a link as a link rather than what it points to.
+    change, at any moment - even through a handle it opened earlier. Run elevated, the script never
+    follows a link there: it refuses the folder itself if it is a junction or symbolic link, sets its
+    ACL with icacls /L, and removes it (-Remove) by handle - each folder opened as itself, checked
+    and listed through that handle, and each entry opened relative to it, a link as the link - so a
+    link swapped in mid-delete is deleted as a link, never followed to what it points to.
 
     The library trusts the test account's own folders and key files only under the developer
     security model (SecurityModel = 1), or, under the production model (the default), when the
@@ -313,28 +315,254 @@ function New-ProtectedFolder([string] $Path, [hashtable] $Grants) {
     }
 }
 
-# Deletes $Path and everything beneath it without following a link: a junction or symbolic link is
-# deleted as the link, never descended into, so a link the test account planted in its folder can't
-# turn an elevated delete onto what it points to. (Remove-Item -Recurse in Windows PowerShell
-# follows directory junctions.)
-function Remove-TreeWithoutFollowingLinks([string] $Path) {
-    $attributes = [IO.File]::GetAttributes($Path)
-    $isDirectory = [bool]($attributes -band [IO.FileAttributes]::Directory)
-    if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
-        if ($isDirectory) { [IO.Directory]::Delete($Path, $false) } else { [IO.File]::Delete($Path) }
-        return
+# Deletes a tree by handle (C# 5, which Windows PowerShell's Add-Type compiles): each folder opened
+# with a link opened as itself (FILE_OPEN_REPARSE_POINT), checked and listed through that handle, and
+# each entry in it opened relative to the handle (NtOpenFile with RootDirectory) - never by a path
+# that could be re-resolved - then deleted through its own handle. An entry the test account swaps
+# for a junction between the listing and the open is opened as the junction and deleted as one.
+$treeDeleteSource = @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class HkdfGuardTreeDelete
+{
+    const uint DELETE = 0x00010000, SYNCHRONIZE = 0x00100000, FILE_LIST_DIRECTORY = 0x0001;
+    const uint FILE_READ_ATTRIBUTES = 0x0080, FILE_WRITE_ATTRIBUTES = 0x0100;
+    const uint SHARE_ALL = 0x7;
+    const uint OPEN_EXISTING = 3, FILE_FLAG_BACKUP_SEMANTICS = 0x02000000, FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+    const uint FILE_OPEN_REPARSE_POINT = 0x00200000, FILE_SYNCHRONOUS_IO_NONALERT = 0x00000020;
+    const uint OBJ_CASE_INSENSITIVE = 0x40;
+    const uint FILE_ATTRIBUTE_READONLY = 0x1, FILE_ATTRIBUTE_DIRECTORY = 0x10, FILE_ATTRIBUTE_NORMAL = 0x80;
+    const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+    // HIDDEN, SYSTEM, ARCHIVE, TEMPORARY, OFFLINE, NOT_CONTENT_INDEXED: what FileBasicInfo may set.
+    const uint SETTABLE_ATTRIBUTES = 0x2 | 0x4 | 0x20 | 0x100 | 0x1000 | 0x2000;
+    const int FileBasicInfo = 0, FileDispositionInfo = 4, FileAttributeTagInfo = 9;
+    const int FileIdBothDirectoryInfo = 10, FileIdBothDirectoryRestartInfo = 11, FileDispositionInfoEx = 21;
+    const uint FILE_DISPOSITION_DELETE = 0x1, FILE_DISPOSITION_POSIX_SEMANTICS = 0x2, FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE = 0x10;
+    const int ERROR_FILE_NOT_FOUND = 2, ERROR_PATH_NOT_FOUND = 3, ERROR_NO_MORE_FILES = 18, ERROR_DIR_NOT_EMPTY = 145;
+    const int ERROR_INVALID_FUNCTION = 1, ERROR_NOT_SUPPORTED = 50, ERROR_INVALID_PARAMETER = 87;
+    // FILE_ID_BOTH_DIR_INFO: where each member is.
+    const int NextEntryOffset = 0, FileAttributesOffset = 56, FileNameLengthOffset = 60, FileNameOffset = 104;
+    const int MaxDepth = 256, MaxAttempts = 8, ListBufferSize = 64 * 1024;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct UNICODE_STRING
+    {
+        public ushort Length;
+        public ushort MaximumLength;
+        public IntPtr Buffer;
     }
-    # Read-only or hidden entries delete as any other, as Remove-Item -Force deleted them.
-    [IO.File]::SetAttributes($Path, [IO.FileAttributes]::Normal)
-    if ($isDirectory) {
-        foreach ($entry in @([IO.Directory]::EnumerateFileSystemEntries($Path))) {
-            Remove-TreeWithoutFollowingLinks $entry
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct OBJECT_ATTRIBUTES
+    {
+        public int Length;
+        public IntPtr RootDirectory;
+        public IntPtr ObjectName;
+        public uint Attributes;
+        public IntPtr SecurityDescriptor;
+        public IntPtr SecurityQualityOfService;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct IO_STATUS_BLOCK
+    {
+        public IntPtr Status;
+        public IntPtr Information;
+    }
+
+    [DllImport("ntdll.dll")]
+    static extern int NtOpenFile(out SafeFileHandle handle, uint access, ref OBJECT_ATTRIBUTES attributes, out IO_STATUS_BLOCK status,
+        uint share, uint options);
+
+    [DllImport("ntdll.dll")]
+    static extern int RtlNtStatusToDosError(int status);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags,
+        IntPtr template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass, IntPtr info, uint size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass, IntPtr info, uint size);
+
+    /// Deletes path and everything beneath it; a link, wherever it is met, is deleted as the link.
+    public static void Remove(string path)
+    {
+        using (SafeFileHandle handle = CreateFileW(path, DELETE | SYNCHRONIZE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero))
+        {
+            if (handle.IsInvalid) throw Failure("open", path, Marshal.GetLastWin32Error());
+            RemoveOpened(handle, path, 0);
         }
-        [IO.Directory]::Delete($Path, $false)
     }
-    else {
-        [IO.File]::Delete($Path)
+
+    // Deletes what handle refers to: a link or a file as itself, a folder once what is in it is deleted.
+    static void RemoveOpened(SafeFileHandle handle, string path, int depth)
+    {
+        uint attributes = Attributes(handle, path);
+        bool folder = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+        for (int attempt = 0; ; attempt++)
+        {
+            if (folder)
+            {
+                if (depth >= MaxDepth) throw new InvalidOperationException("'" + path + "' is nested more than " + MaxDepth + " folders deep.");
+                foreach (KeyValuePair<string, uint> entry in Entries(handle, path))
+                {
+                    string child = path + "\\" + entry.Key;
+                    uint access = DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
+                    // Listing rights only for what was listed as a folder; if it is one now but wasn't then, listing it fails.
+                    if ((entry.Value & FILE_ATTRIBUTE_DIRECTORY) != 0 && (entry.Value & FILE_ATTRIBUTE_REPARSE_POINT) == 0) access |= FILE_LIST_DIRECTORY;
+                    SafeFileHandle opened = OpenRelative(handle, entry.Key, access, child);
+                    if (opened == null) continue; // deleted meanwhile
+                    using (opened)
+                    {
+                        RemoveOpened(opened, child, depth + 1);
+                    }
+                }
+            }
+            int error = Delete(handle, attributes);
+            if (error == 0) return;
+            // Something was added meanwhile (through a handle opened earlier): list it again.
+            if (!folder || error != ERROR_DIR_NOT_EMPTY || attempt + 1 >= MaxAttempts) throw Failure("delete", path, error);
+        }
     }
+
+    // The entry name in directory, opened as itself (a link as the link); null if it no longer exists.
+    static SafeFileHandle OpenRelative(SafeFileHandle directory, string name, uint access, string path)
+    {
+        IntPtr text = Marshal.StringToHGlobalUni(name);
+        IntPtr unicode = IntPtr.Zero;
+        bool referenced = false;
+        try
+        {
+            directory.DangerousAddRef(ref referenced);
+            UNICODE_STRING objectName = new UNICODE_STRING();
+            objectName.Length = (ushort)(name.Length * 2);
+            objectName.MaximumLength = (ushort)(name.Length * 2 + 2);
+            objectName.Buffer = text;
+            unicode = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UNICODE_STRING)));
+            Marshal.StructureToPtr(objectName, unicode, false);
+            OBJECT_ATTRIBUTES attributes = new OBJECT_ATTRIBUTES();
+            attributes.Length = Marshal.SizeOf(typeof(OBJECT_ATTRIBUTES));
+            attributes.RootDirectory = directory.DangerousGetHandle();
+            attributes.ObjectName = unicode;
+            attributes.Attributes = OBJ_CASE_INSENSITIVE;
+            SafeFileHandle handle;
+            IO_STATUS_BLOCK status;
+            int result = NtOpenFile(out handle, access, ref attributes, out status, SHARE_ALL, FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT);
+            if (result >= 0) return handle;
+            handle.Dispose();
+            int error = RtlNtStatusToDosError(result);
+            if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return null;
+            throw Failure("open", path, error);
+        }
+        finally
+        {
+            if (referenced) directory.DangerousRelease();
+            if (unicode != IntPtr.Zero) Marshal.FreeHGlobal(unicode);
+            Marshal.FreeHGlobal(text);
+        }
+    }
+
+    // Every entry in directory, listed through its handle from the start, with the attributes listed.
+    static List<KeyValuePair<string, uint>> Entries(SafeFileHandle directory, string path)
+    {
+        List<KeyValuePair<string, uint>> entries = new List<KeyValuePair<string, uint>>();
+        IntPtr buffer = Marshal.AllocHGlobal(ListBufferSize);
+        try
+        {
+            for (bool first = true; ; first = false)
+            {
+                if (!GetFileInformationByHandleEx(directory, first ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo, buffer, ListBufferSize))
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    if (error == ERROR_NO_MORE_FILES) return entries;
+                    throw Failure("list", path, error);
+                }
+                for (long offset = 0; ; )
+                {
+                    IntPtr entry = new IntPtr(buffer.ToInt64() + offset);
+                    int next = Marshal.ReadInt32(entry, NextEntryOffset);
+                    uint attributes = (uint)Marshal.ReadInt32(entry, FileAttributesOffset);
+                    int length = Marshal.ReadInt32(entry, FileNameLengthOffset);
+                    string name = Marshal.PtrToStringUni(new IntPtr(entry.ToInt64() + FileNameOffset), length / 2);
+                    if (name != "." && name != "..") entries.Add(new KeyValuePair<string, uint>(name, attributes));
+                    if (next == 0) break;
+                    offset += next;
+                }
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    static uint Attributes(SafeFileHandle handle, string path)
+    {
+        IntPtr info = Marshal.AllocHGlobal(8);
+        try
+        {
+            if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, info, 8)) throw Failure("examine", path, Marshal.GetLastWin32Error());
+            return (uint)Marshal.ReadInt32(info, 0);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(info);
+        }
+    }
+
+    // Deletes handle's file - a link as itself - read-only or not: 0, or the Windows error.
+    static int Delete(SafeFileHandle handle, uint attributes)
+    {
+        IntPtr info = Marshal.AllocHGlobal(40);
+        try
+        {
+            Marshal.WriteInt32(info, 0, (int)(FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE));
+            if (SetFileInformationByHandle(handle, FileDispositionInfoEx, info, 4)) return 0;
+            int error = Marshal.GetLastWin32Error();
+            // Before Windows 10 1809, or on a filesystem without POSIX deletes: clear read-only, then the older delete.
+            if (error != ERROR_INVALID_FUNCTION && error != ERROR_NOT_SUPPORTED && error != ERROR_INVALID_PARAMETER) return error;
+            if ((attributes & FILE_ATTRIBUTE_READONLY) != 0)
+            {
+                for (int i = 0; i < 40; i++) Marshal.WriteByte(info, i, 0);
+                uint kept = attributes & SETTABLE_ATTRIBUTES;
+                Marshal.WriteInt32(info, 32, (int)(kept == 0 ? FILE_ATTRIBUTE_NORMAL : kept));
+                if (!SetFileInformationByHandle(handle, FileBasicInfo, info, 40)) return Marshal.GetLastWin32Error();
+            }
+            Marshal.WriteInt32(info, 0, 1);
+            if (SetFileInformationByHandle(handle, FileDispositionInfo, info, 1)) return 0;
+            return Marshal.GetLastWin32Error();
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(info);
+        }
+    }
+
+    static Win32Exception Failure(string what, string path, int error)
+    {
+        return new Win32Exception(error, "Couldn't " + what + " '" + path + "': " + new Win32Exception(error).Message);
+    }
+}
+'@
+
+# Deletes $Path and everything beneath it without following a link, by handle (HkdfGuardTreeDelete
+# above): a junction or symbolic link is deleted as the link wherever it is met, even one swapped in
+# mid-delete, so a link the test account plants in its folder can't turn an elevated delete onto
+# what it points to. (Remove-Item -Recurse in Windows PowerShell follows directory junctions, and
+# checking a path before listing it can be raced.)
+function Remove-TreeWithoutFollowingLinks([string] $Path) {
+    if (-not ('HkdfGuardTreeDelete' -as [type])) {
+        Add-Type -TypeDefinition $treeDeleteSource -Language CSharp
+    }
+    [HkdfGuardTreeDelete]::Remove($Path)
 }
 
 # Runs icacls, failing on a non-zero exit.

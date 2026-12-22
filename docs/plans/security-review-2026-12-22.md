@@ -32,7 +32,7 @@ was run on Windows or macOS, and the C add-ons were not fuzzed.
 
 ### M1. Every value in a `ResolvingProtectedCacheCollection` is treated as a template
 
-- [x] Fixed (2026-12-22, phase 1 of the remediation plan; not yet committed): `add` is plain, `addTemplateSource` resolves, as in .NET.
+- [x] Fixed (2026-12-22, phase 1 of the remediation plan, `42186ba`): `add` is plain, `addTemplateSource` resolves, as in .NET.
 
 **Where:** `packages/integration-configurationresolver/src/resolvingcollection.ts`, `#locate`
 (lines 194–221) and `#resolve` (236–273).
@@ -87,7 +87,7 @@ nothing.
 ### M2. The release "tag must be on main" check runs from the tagged commit
 
 - [ ] GitHub settings checked
-- [x] Fixed or accepted (2026-12-22, phase 1 of the remediation plan; not yet committed): releases run from `main` by `workflow_dispatch`, and the workflow creates the tag. Still depends on the settings above.
+- [x] Fixed or accepted (2026-12-22, phase 1 of the remediation plan, `42186ba`): releases run from `main` by `workflow_dispatch`, and the workflow creates the tag. Still depends on the settings above.
 
 **Where:** `.github/workflows/release.yml`: trigger `push: tags: "v*.*.*"` (lines 75–78), the check
 (119–135), `environment: release` (164, 241, 291), header note (69–70).
@@ -131,7 +131,7 @@ provenance.
 **Related (part of M2):**
 
 The stale `NPM_TOKEN` comment in `configure-trusted-publishing.sh` is corrected, `latest` can no
-longer move to a lower version, and H9's job split is in (2026-12-22, phase 1 of the remediation plan; not yet committed). The two boxes below still need
+longer move to a lower version, and H9's job split is in (2026-12-22, phase 1 of the remediation plan, `42186ba`). The two boxes below still need
 the settings checked.
 - [ ] **Leftover npm token.** `scripts/configure-trusted-publishing.sh:9-11` still says "the first
   release publishes with the release environment's NPM_TOKEN secret; delete the secret and its token
@@ -152,8 +152,8 @@ the settings checked.
 
 ### LM1. One certificate's bytes parse as two different certificates
 
-- [x] Fixed in options-certificate (2026-12-22, phase 1 of the remediation plan; not yet committed). Not refused: wrapped as PEM, the outer certificate parses the same in both readers.
-- [x] Fixed in integration-hashicorpvault (2026-12-22, phase 1 of the remediation plan; not yet committed). Tested end to end: the hidden CA is no longer trusted.
+- [x] Fixed in options-certificate (2026-12-22, phase 1 of the remediation plan, `42186ba`). Not refused: wrapped as PEM, the outer certificate parses the same in both readers.
+- [x] Fixed in integration-hashicorpvault (2026-12-22, phase 1 of the remediation plan, `42186ba`). Tested end to end: the hidden CA is no longer trusted.
 
 **Where:** `packages/options-certificate/src/x509.ts:24-32`.
 
@@ -220,7 +220,7 @@ do.
 
 ### LM2. A `/` in a generated Vault method's path parameter reaches a sibling endpoint
 
-- [x] Fixed (2026-12-22, phase 1 of the remediation plan; not yet committed): `escapeSingleSegment` for every parameter but `path` and the mount path.
+- [x] Fixed (2026-12-22, phase 1 of the remediation plan, `42186ba`): `escapeSingleSegment` for every parameter but `path` and the mount path.
 
 **Where:** `packages/integration-hashicorpvault/src/sender.ts:53-63` (`escapePathSegment`), used by
 every generated method, e.g. `generated/secrets-api.ts` `'/v1/transit/keys/' + escapePathSegment(name)`.
@@ -256,7 +256,7 @@ the client must be validated.
 
 ### L1. The Vault client's default retry policy replays non-idempotent writes
 
-- [ ] Fixed or documented
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed): a write is retried only if the connection was never made or on 412, 429 or 503; unwrap never. `RetryPolicy` gets the attempt's method, path and `mayHaveReachedVault`.
 
 **Where:** `packages/integration-hashicorpvault/src/retry.ts:27-30`, `src/client.ts:707-733`.
 
@@ -285,7 +285,7 @@ parity is kept, document the replay explicitly.
 
 ### L2. `VaultResponseError.rawResponseBytes` is an enumerable, unzeroed copy of the response body
 
-- [ ] Fixed
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed): not enumerable, at most 64 KiB, and `toJSON()` leaves it out and quotes the errors as the message does.
 
 **Where:** `packages/integration-hashicorpvault/src/response.ts:228-229`, `src/client-errors.ts:15,28`.
 
@@ -306,7 +306,7 @@ omits it, and consider capping its size.
 
 ### L3. Security-relevant Vault options are read live from the caller's mutable object
 
-- [ ] Fixed
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed): the options (and `retry`) are copied once and frozen; `options` returns the copy.
 
 **Where:** `packages/integration-hashicorpvault/src/client.ts`. The options object is stored by
 reference (line 273) and exposed by `get options()` (288–290). Three settings are read per request:
@@ -325,7 +325,7 @@ snapshotted; these three are not.
 
 ### L4. `X-Vault-Index` from any response is stored and echoed back unvalidated
 
-- [ ] Fixed
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed): recorded only from a 2xx of the configured address, only if it parses; a request still answered 412 after its retries drops the states.
 
 **Where:** `packages/integration-hashicorpvault/src/replication.ts:150-154` (`record`) and 100–118;
 recorded at `src/client.ts:648`, sent at 813. Only with `enforceReadYourWritesConsistency`.
@@ -345,7 +345,7 @@ responses of the configured origin, and drop cached states after repeated 412s.
 
 ### L5. A superseded ephemeral key can stay decryptable for about twice the retention
 
-- [ ] Fixed
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed): the rotation records when it supersedes a key, and an unref'd timer retires it when its retention runs out (also with rotation disabled). The README sizing rule is now `ceil(retention / interval) + 2`.
 
 **Where:** `packages/dek/src/keyring.ts`: `Rotation.retire` (372–389), called from `#rotateOnce`
 (352), driven by `setInterval` (246).
@@ -383,7 +383,7 @@ Also correct the doc comment at lines 368–370.
 
 ### L6. `invalidate` on a resolving collection misses other spellings of the name
 
-- [x] Fixed (2026-12-22, phase 1 of the remediation plan; not yet committed): every spelling is forgotten, and at most eight are kept.
+- [x] Fixed (2026-12-22, phase 1 of the remediation plan, `42186ba`): every spelling is forgotten, and at most eight are kept.
 
 **Where:** `packages/integration-configurationresolver/src/resolvingcollection.ts`: `storeKey`
 (line 299), `#plain` (80), `invalidate` (136–141).
@@ -411,7 +411,7 @@ spellings per folded name as `FilePerSecretCache` does.
 
 ### L7. A decrypted PKCS#12 private key is left unwiped when the bag's attributes are malformed
 
-- [ ] Fixed
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed): a bag's attributes are read before its key is copied or decrypted.
 
 **Where:** `packages/abstractions/src/internal/pkcs12.ts:493` (shrouded key bag) and 488–490 (plain
 key bag).
@@ -433,7 +433,7 @@ a `Buffer` zeroed once used"). Not exploitable without access to process memory.
 
 ### L8. One error message echoes a value that may be a secret
 
-- [ ] Fixed
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed): a refused path, or a refused secret name, is described by its type and length.
 
 **Where:** `packages/native/src/secretsource.ts:121`.
 
@@ -450,7 +450,7 @@ exception and in any log. Every other message in scope avoids echoing values.
 
 ### L9. Windows: any account that can read a trusted file can stall the event loop
 
-- [ ] Fixed
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed; not yet run on Windows): the async API opens on a worker thread (`openFileAsync`, `napi_async_work`); a path whose open timed out is refused at once with `EBUSY` for 30 seconds, in securefile itself, so both caches and every other caller get it. The README says to limit who may read the folder. The wiring is tested with a fake add-on on every platform; the C compiles with mingw-w64 (`-Wall -Wextra -Werror`).
 
 **Where:** `packages/securefile/native/hkdfguard_securefile.c:346-400` (`OPEN_TIMEOUT_MS 5000`,
 `open_for_reading`, run synchronously on the JS thread); `packages/securefile/src/trustedfile.ts:315-323`;
@@ -474,7 +474,7 @@ be limited to the service and deployers.
 
 ### L10. Windows: the trusted file is opened, following reparse points, before any trust check
 
-- [ ] Fixed
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed; not yet run on Windows): every folder is checked from the drive root down (attributes before permissions) before the open; the open uses `FILE_FLAG_OPEN_REPARSE_POINT` and `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, and a handle that is a reparse point or not a disk file is refused. The post-open checks stay. `windows.ts`'s claim is corrected. Any reparse point on the file is refused, including deduplicated and cloud-placeholder files, as folders already were.
 
 **Where:** `packages/securefile/src/trustedfile.ts:228-248`. `open(addon, full)` at line 234 runs
 before `verifyFinalPath` (243), `verifyTrustedOnly` (247) and `verifyFolders` (248). The open itself
@@ -504,7 +504,7 @@ Developer Mode), or a junction plus object-manager symlink, or a link to a named
 
 ### L11. Linux: a bare-name `LD_AUDIT` entry is never verified
 
-- [ ] Fixed
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed): a bare-name `LD_AUDIT` entry is refused; a full path is checked as before.
 
 **Where:** `packages/native-interop/src/linuxpolicy.ts:363-371` (`linuxVerifyEnvironment`) and
 459–476 (`linuxVerifyPreloaded`).
@@ -530,7 +530,7 @@ see audit modules, which live in their own namespace.
 
 ### L12. Windows test provisioning: the elevated recursive delete can be raced through a junction
 
-- [ ] Fixed
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed; not yet run on Windows): the delete is by handle (C# through `Add-Type`): each folder opened as itself, checked and listed through its handle, each entry opened relative to it with `FILE_OPEN_REPARSE_POINT` and deleted through its own handle. The script parses in PowerShell, and the C# compiles as C# 5; neither has run on Windows.
 
 **Where:** `packages/native-interop/scripts/provision-windows-test-key.ps1:320-338`
 (`Remove-TreeWithoutFollowingLinks`), called at 380–388 under `-Remove`.
@@ -563,7 +563,7 @@ test account's access is gone.
 
 ### L13. Latent heap over-read in `posix_acl`
 
-- [ ] Fixed
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed): a zero-size attribute returns an empty buffer (which the decoder refuses) without a second read, and `got > size` is asked again. Compiled for Linux (gcc 14, `-Wall -Wextra`, no warnings); not run on a Linux host.
 
 **Where:** `packages/securefile/native/hkdfguard_securefile.c:623-645`.
 
@@ -578,7 +578,7 @@ writing anything. `napi_create_buffer_copy(env, (size_t)got, data, ...)` then co
 
 ### L14. Network-filesystem deny-list is incomplete
 
-- [ ] Fixed
+- [x] Fixed (2026-12-22, phase 2 of the remediation plan; not yet committed): 9P, vboxsf and kAFS added. FUSE is still allowed.
 
 **Where:** `packages/securefile/src/unix.ts:278-280` (`NETWORK_FILESYSTEMS`).
 
@@ -662,7 +662,7 @@ Not vulnerabilities on their own. Listed roughly by value.
 
   Any `napi_external` is accepted and cast. Only code already in the process can reach this. Use
   `napi_type_tag_object` and `napi_check_object_type_tag`.
-- [x] **H11. native-interop ships its provisioning scripts.** Fixed (2026-12-22, phase 1 of the remediation plan; not yet committed), and `scripts/check.sh` refuses a package that ships one. `packages/native-interop/package.json`
+- [x] **H11. native-interop ships its provisioning scripts.** Fixed (2026-12-22, phase 1 of the remediation plan, `42186ba`), and `scripts/check.sh` refuses a package that ships one. `packages/native-interop/package.json`
   `"files"` includes `"scripts"`, so the provisioning scripts (run with `sudo` or elevated) land in
   every consumer's `node_modules`. Narrow it to `"scripts/build-addon.js"`, or move the provisioning
   scripts out of the package.
@@ -742,7 +742,7 @@ Not vulnerabilities on their own. Listed roughly by value.
   - Vault argument errors quote caller input in full (`sender.ts:56, 95, 98`).
     `StaticVaultToken.protect` has no length cap (`token.ts:132-137`).
   - `scripts/check.sh:51-75` hard-codes the packages whose tarballs it checks, while
-    `release.yml:207` publishes every non-private workspace. Derive both lists the same way. **Fixed (2026-12-22, phase 1 of the remediation plan; not yet committed).**
+    `release.yml:207` publishes every non-private workspace. Derive both lists the same way. **Fixed (2026-12-22, phase 1 of the remediation plan, `42186ba`).**
   - The generator emits `value.constructor !== undefined` for a spec property named `constructor`,
     which is always true.
   - Stale names in comments: `src/trustedkeyfile.ts` in the securefile C header;

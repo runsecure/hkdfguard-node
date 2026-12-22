@@ -138,8 +138,9 @@ const unwrapped = await vault.unwrap(wrapped!.wrapInfo!.token!, KvV2ReadResponse
   Its message quotes at most 512 characters of them, control characters replaced by spaces; `errors`
   has them whole.
   Any other answer - a JSON one listing no errors, a proxy's error page - is reported by its status
-  alone, since it may hold a secret; the whole body is in `rawResponseBytes`. `requestUrl` has no
-  query, fragment or user info. `VaultClient.isErrorStatus(error, 404)` finds it among an error's
+  alone, since it may hold a secret; the body (its first 64 KiB) is in `rawResponseBytes`. That
+  property isn't enumerable, and `JSON.stringify(error)` leaves it out, so a logger that writes out
+  an error's properties doesn't write the body. `requestUrl` has no query, fragment or user info. `VaultClient.isErrorStatus(error, 404)` finds it among an error's
   causes.
 - `VaultRedirectError`: a redirect the client wouldn't follow. Redirects are off unless
   `followRedirects` is set, since they'd carry the token wherever they point. A 3xx other than 301,
@@ -154,10 +155,32 @@ const unwrapped = await vault.unwrap(wrapped!.wrapInfo!.token!, KvV2ReadResponse
   signal's reason when the request is aborted. A body longer than `maxResponseBytes` (32 MiB by
   default) fails the request with a `VaultRequestError` before more of it is read.
 
-Failures are retried as vault-client-go retries them: no answer (unless Vault's certificate was
-refused), 412, 429 and 5xx other than 501, twice by default, waiting 1-1.5 seconds times the attempt.
-Change that with `retry` (`retryMax`, `retryWaitMinMs`, `retryWaitMaxMs`, `checkRetry`, `backoff`),
-and limit the request rate with `rateLimiter: new VaultRateLimiter(rate, burst)`.
+Failures are retried twice by default, waiting 1-1.5 seconds times the attempt. Which ones depends
+on the method:
+
+- A read (GET, HEAD, LIST) is retried as vault-client-go retries it: no answer (unless Vault's
+  certificate was refused), 412, 429, and any 5xx but 501.
+- A write (PUT, POST, DELETE) is retried only when Vault provably didn't act on it: the connection
+  was never made, or Vault answered 412, 429 or 503. A write whose answer was lost, or answered
+  500, 502 or 504, may have been made, and a replay could create a second token or secret ID, write
+  a second KV version, or rotate a key twice. This differs from vault-client-go, which replays it.
+- `sys/wrapping/unwrap` is never retried: a wrapping token can be used once, and a replay after a
+  lost answer fails as if the token had been stolen.
+
+Change that with `retry` (`retryMax`, `retryWaitMinMs`, `retryWaitMaxMs`, `checkRetry`, `backoff`).
+`checkRetry` is given the status, the failure, and the attempt's `method`, `path` and
+`mayHaveReachedVault`. A policy that retries, say, transit encryption (a POST that changes nothing)
+on a 502 can return true for that path and hand everything else to `defaultRetryPolicy`, passing
+all three arguments along. Limit the request rate with
+`rateLimiter: new VaultRateLimiter(rate, burst)`.
+
+The client reads its options once, when it's created. `client.options` is a frozen copy, and
+changing the object you passed (turning `followRedirects` on, say) changes nothing.
+
+With `enforceReadYourWritesConsistency`, the client records the `X-Vault-Index` of a 2xx answer from
+its own address, and only if it's a replication state. An error's, or a redirect target's, is
+ignored. A request still answered 412 after its retries drops the states recorded (logged as event
+3, `VaultReplicationStatesDropped`), so a state no node reaches can't fail every later request.
 
 ## 9. Regenerate the typed API
 
