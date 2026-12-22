@@ -257,12 +257,19 @@ describe('key files refused by the installed native library', () => {
   it('refuses a file of the wrong size', async (t) => {
     const k = await provisionedKeyFiles(t);
     if (k === undefined) return;
-    const length = (await newPayload(k.service)).length;
-    for (const [size, status] of [[0, Status.fileTooShort], [100, Status.fileTooShort], [length - 1, Status.fileTooShort],
-      [length + 1, Status.fileTooLong], [4096, Status.fileTooLong]] as const) {
+    for (const [size, status] of [[0, Status.fileTooShort], [100, Status.fileTooShort], [4096, Status.fileTooLong]] as const) {
       const contents = new Uint8Array(size);
       if (size > 0) contents[0] = 0x7f; // never mistaken for text
       assertStatus(status, probe(k.service, await newKeyFile(k.directory, k.service, contents)), `${size} bytes`);
+    }
+    // A real payload a byte short or long of its own length. Junk of a length a payload can have is
+    // malformed instead: a payload's header declares its length (Linux), so only a payload is "short".
+    const payload = await newPayload(k.service);
+    const extended = new Uint8Array(payload.length + 1);
+    extended.set(payload);
+    for (const [name, contents, status] of [['truncated', payload.subarray(0, payload.length - 1), Status.fileTooShort],
+      ['extended', extended, Status.fileTooLong]] as const) {
+      assertStatus(status, probe(k.service, await newKeyFile(k.directory, k.service, contents)), name);
     }
   });
 

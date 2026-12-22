@@ -403,8 +403,14 @@ describe('hardenProcess', () => {
     const again = swapLoaderForTesting(() => new FakeLibrary());
     try {
       hostLibrary(); // loaded without it
-      assert.throws(() => allowMacUserInstall(), (e: unknown) => (e as { code?: string }).code === 'ERR_HKDFGUARD_INVALID_STATE'
-        && (e as Error).message.includes('before the library is first used'));
+      if (process.platform === 'darwin') {
+        assert.throws(() => allowMacUserInstall(), (e: unknown) => (e as { code?: string }).code === 'ERR_HKDFGUARD_INVALID_STATE'
+          && (e as Error).message.includes('before the library is first used'));
+      } else {
+        // No per-user install here, so the call changes nothing, and is never refused.
+        allowMacUserInstall();
+        allowMacUserInstall();
+      }
       assert.equal(isMacUserInstallAllowedForTesting(), false);
     } finally {
       again();

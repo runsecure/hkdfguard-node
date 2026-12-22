@@ -98,10 +98,14 @@ function policyRequiresPinnedNames(): boolean {
   }
 }
 
-/** `actual` is `expected`, and the library describes it. */
+/** The KEK fingerprint that ends every Linux payload, after the ciphertext and its tag. */
+const LINUX_FINGERPRINT_LENGTH = 32;
+
+/** `actual` is `expected`, and the library describes it when it is a failure. */
 function assertStatus(expected: number, actual: number, message?: string): void {
   assert.equal(actual, expected, `${message === undefined ? '' : `${message}: `}status ${actual} (${HkdfGuardNative.describe(actual)}), want ${expected} (${HkdfGuardNative.describe(expected)})`);
-  assert.notEqual(HkdfGuardNative.describe(actual), undefined, `status ${actual} has no description`);
+  // Every failure is described; success (HKDFGUARD_OK) never is - see the status tables.
+  if (actual !== Status.ok) assert.notEqual(HkdfGuardNative.describe(actual), undefined, `status ${actual} has no description`);
 }
 
 /** The status of encrypting an empty plaintext with the wrapped key, its value buffer checked for zeroing on failure. */
@@ -546,9 +550,14 @@ describe('key files read through the Linux native library', { skip: process.plat
       const status = probe(k.service, writeKeyFile(k.directory, `structure-${position}.bin`, tampered));
       assert.ok(status === Status.fileMalformed || status === Status.payloadAuthFailed, `byte ${position}: status ${status}`);
     }
+    // The Linux payload ends with the ciphertext's 16-byte AES-GCM tag, then the KEK's 32-byte
+    // fingerprint, which unwrap checks before decrypting (hkdfguard-native-linux src/payload.rs).
     const tag = Uint8Array.from(k.wrapped);
-    tag[tag.length - 1]! ^= 0x01;
-    assertStatus(Status.payloadAuthFailed, probe(k.service, writeKeyFile(k.directory, 'tag.bin', tag)));
+    tag[tag.length - LINUX_FINGERPRINT_LENGTH - 1]! ^= 0x01;
+    assertStatus(Status.payloadAuthFailed, probe(k.service, writeKeyFile(k.directory, 'tag.bin', tag)), 'tag');
+    const fingerprint = Uint8Array.from(k.wrapped);
+    fingerprint[fingerprint.length - 1]! ^= 0x01;
+    assertStatus(Status.kekFingerprintMismatch, probe(k.service, writeKeyFile(k.directory, 'fingerprint.bin', fingerprint)), 'fingerprint');
   });
 
   it('refuses a missing file or folder as not found, and a folder as not a key file', async (t) => {

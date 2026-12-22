@@ -708,7 +708,7 @@ published package to check it ships no tests or sources - from any host:
 ```sh
 scripts/check.sh                                 # everything
 scripts/check.sh packages/native-interop         # one package's tests
-npx -y -p node@22 -c scripts/check.sh            # with an older node on PATH
+npx -y -p node@22 -p npm@10 -c scripts/check.sh # with an older node or npm on PATH
 ```
 
 The securefile package's rules are tested against simulated filesystems and security descriptors on every

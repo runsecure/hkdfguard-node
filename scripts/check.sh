@@ -10,8 +10,8 @@
 #   scripts/check.sh                                 # every package
 #   scripts/check.sh packages/native-interop        # one or more package directories (tests only)
 #
-# Needs Node.js 22 or later. With an older node on PATH:
-#   npx -y -p node@22 -c scripts/check.sh
+# Needs Node.js 22 or later and npm 10 or later. With an older node or npm on PATH:
+#   npx -y -p node@22 -p npm@10 -c scripts/check.sh
 #
 # Environment:
 #   HKDFGUARD_CHECK_INSTALL 0 skips the clean install (npm ci), keeping node_modules as it is.
@@ -38,7 +38,14 @@ die() { echo "error: $*" >&2; exit 1; }
 
 command -v node >/dev/null || die "node is not on PATH"
 node_major="$(node -p 'process.versions.node.split(".")[0]')"
-[[ ${node_major} -ge 22 ]] || die "Node.js 22 or later is required (this is $(node --version)); run: npx -y -p node@22 -c scripts/check.sh"
+[[ ${node_major} -ge 22 ]] || die "Node.js 22 or later is required (this is $(node --version)); run: npx -y -p node@22 -p npm@10 -c scripts/check.sh"
+# npm 10 is the npm Node.js 22 ships. An older npm - Debian's and Ubuntu's 9.2.0, say, left on PATH
+# by npx -p node@22 alone - exits 0 when a workspace's tests fail, so this script would report
+# success over failures, and its patched node-gyp links each add-on against the distribution's own
+# libnode (see the check after the install).
+command -v npm >/dev/null || die "npm is not on PATH"
+npm_major="$(npm --version | cut -d. -f1)"
+[[ ${npm_major} -ge 10 ]] || die "npm 10 or later is required (this is $(npm --version)); run: npx -y -p node@22 -p npm@10 -c scripts/check.sh"
 
 # Every published package, in dependency order.
 readonly PUBLISHED_PACKAGES=(
@@ -83,6 +90,18 @@ if [[ ${HKDFGUARD_CHECK_INSTALL:-1} == 1 ]]; then
     npm ci --ignore-scripts
     npm run install --ignore-scripts --workspace packages/native-interop --workspace packages/securefile \
         --workspace packages/options-certificate
+fi
+
+# An add-on linked against a shared libnode (a distribution's node-gyp adds -lnode) loads that
+# libnode's whole Node.js runtime into whichever node runs the tests: with any other node, every
+# test that loads the add-on dies with SIGSEGV.
+if [[ $(uname -s) == Linux ]] && command -v readelf >/dev/null; then
+    for addon in packages/*/build/Release/*.node; do
+        [[ -e ${addon} ]] || continue
+        if readelf -d "${addon}" | grep -q 'NEEDED.*\[libnode\.so'; then
+            die "${addon} is linked against a shared libnode: it was built by a distribution's node-gyp. Run with npm 10 or later (npx -y -p node@22 -p npm@10 -c scripts/check.sh), without HKDFGUARD_CHECK_INSTALL=0"
+        fi
+    done
 fi
 
 note "build: every package, type-checked for every platform"
