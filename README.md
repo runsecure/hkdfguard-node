@@ -39,7 +39,7 @@ implements no interface; the `pipeline-*` writers use `pipeline`, which uses `ca
 | `@runsecure/hkdfguard-cache-azurekeyvault` | HkdfGuard.Cache.AzureKeyVault | `AzureKeyVaultSecretCache` over Azure Key Vault secrets, through `@azure/keyvault-secrets` |
 | `@runsecure/hkdfguard-cache-googlesecretmanager` | HkdfGuard.Cache.GoogleSecretManager | `GoogleSecretManagerSecretCache` over Google Cloud Secret Manager, through a `SecretManagerServiceClient` |
 | `@runsecure/hkdfguard-cache-hashicorpvault` | HkdfGuard.Cache.HashiCorpVault | `HashiCorpVaultSecretCache` over HashiCorp Vault's KV secrets engine, through Node's own HTTP client |
-| `@runsecure/hkdfguard-pipeline` | HkdfGuard.Pipeline | `SecretPipelineWriter`, the shared base of the secret stores' pipeline writers: a fixed list of secret names (`name` or `name#key`) and a `PipelineDataProtector`; each secret read once however many of its keys are listed, every value encrypted at once bound to its file name (`/` and `#` become `__`), only the ciphertext kept, and written as one file per secret - the layout `FilePerSecretCache` reads - or as one JSON file of them all (`writeJsonSecrets`), the file `JsonSecretsFileReadOnlyCache` reads; each also to a stream (`writeProtectedSecretFilesTo`, a PAX tar archive of the files; `writeJsonSecretsTo`, the JSON) for a remote command's stdin, such as `ssh -T host sudo -n tar -x ...`. No key ring; a value that isn't UTF-8 text is refused. `PinnedBody` reads a response body into a buffer of the library's own. Depends on `cache` (for `FilePerSecretCache`'s file-name rule), never on the runtime caches |
+| `@runsecure/hkdfguard-pipeline` | HkdfGuard.Pipeline | `SecretPipelineWriter`, the shared base of the secret stores' pipeline writers: a fixed list of secret names (`name` or `name#key`) and a `PipelineDataProtector`; each secret read once however many of its keys are listed, every value encrypted at once bound to its file name (`/` and `#` become `__`; a name is refused if it holds `__`, has `_` beside `/` or `#`, has an empty part, or has `/` or `#` in its key, so a file name comes from only one secret name - see [Name the secrets](packages/pipeline/README.md#name-the-secrets)), only the ciphertext kept, and written as one file per secret - the layout `FilePerSecretCache` reads (replacing a file already there, or with `{ replaceExisting: false }` refusing to, for a folder runs share) - or as one JSON file of them all (`writeJsonSecrets`), the file `JsonSecretsFileReadOnlyCache` reads; each also to a stream (`writeProtectedSecretFilesTo`, a PAX tar archive of the files; `writeJsonSecretsTo`, the JSON) for a remote command's stdin, such as `ssh -T host sudo -n tar -x ...`. No key ring; a value that isn't UTF-8 text is refused. `PinnedBody` reads a response body into a buffer of the library's own. Depends on `cache` (for `FilePerSecretCache`'s file-name rule), never on the runtime caches |
 | `@runsecure/hkdfguard-pipeline-hashicorpvault` | HkdfGuard.Pipeline.HashiCorpVault | `HashiCorpVaultSecretPipelineWriter` over one HashiCorp Vault KV engine, version 1 or 2 (`path` or `path#key`, a name without a key reading `defaultKey`), the token from a `VaultTokenSource` in a buffer zeroed after each read, through Node's own HTTP client |
 | `@runsecure/hkdfguard-pipeline-awssecretsmanager` | HkdfGuard.Pipeline.AwsSecretsManager | `AwsSecretsManagerSecretPipelineWriter` over AWS Secrets Manager (`name` for the whole SecretString, `name#key` for a member of a key/value secret), through the caller's `SecretsManagerClient` or one of its own (`create`); a middleware on each `GetSecretValueCommand` takes the body before the SDK parses it and hands the SDK `{}`; a SecretBinary is refused |
 | `@runsecure/hkdfguard-pipeline-azurekeyvault` | HkdfGuard.Pipeline.AzureKeyVault | `AzureKeyVaultSecretPipelineWriter` over one Azure Key Vault (`name` or `name#key` for a member of a JSON object value), through its own `SecretClient` whose per-retry policy takes the body before the SDK parses it; any `TokenCredential` - Workload Identity on AKS |
@@ -590,7 +590,15 @@ A name is a secret's name, optionally followed by `#` and a key: `prod/app#passw
 and `#` becomes `__`) and bound to that file name, so it decrypts as that name in
 `FilePerSecretCache` and a renamed file fails authentication. A name whose file name
 `FilePerSecretCache` can't read, or two whose file names differ only in case, are refused when the
-writer is created. A missing secret, key or empty value is reported once every secret has been
+writer is created. So that a file name comes from only one secret name, so is a name that holds
+`__`, has `_` beside `/` or `#` (`a_/b`, `a#_b`), has an empty part (`/a`, `a/`, `a//b`) or has `/`
+or `#` in its key (`a#b/c`); a `_` anywhere else is fine (`orders_db/api_key#value_1` is
+`orders_db__api_key__value_1`). The one pair left, `a/b` (the secret at `a/b`) and `a#b` (key `b`
+of the secret `a`), both write `a__b`: one writer refuses the two together, and where several runs
+or writers share a folder, `writeProtectedSecretFiles(folder, { replaceExisting: false })` writes
+nothing if any of its files (in any case) is already there, rejecting with an `EEXIST` error, so
+one run can't replace another's value. The default replaces each file, as before. See
+[Name the secrets](packages/pipeline/README.md#name-the-secrets). A missing secret, key or empty value is reported once every secret has been
 read, by a `SecretsNotFoundError` naming them all - the rest are kept, and can still be written; any
 other failure keeps nothing. A value that isn't UTF-8 text is refused with `InvalidSecretDataError`:
 the protector encrypts text. As in the caches, each response body is taken before the SDK parses
@@ -627,7 +635,9 @@ object, each file name mapped to its encrypted value, in ordinal order, indented
 BOM, byte for byte what the .NET writer writes on the same platform - for
 `JsonSecretsFileReadOnlyCache` to read. Each resolves once the stream has accepted the last byte,
 writing the next piece only once the stream has accepted the one before, and leaves the stream
-open: end it, so the remote command sees the end of its input. The protector's
+open: end it, so the remote command sees the end of its input. The remote `tar` replaces any file
+already there, as `writeProtectedSecretFiles` does by default: where runs share a folder, unpack
+into one just emptied, or add GNU tar's `--keep-old-files`. The protector's
 `writeDek(stdin)` writes its key the same way, as the wrap tool's `--dek-stdin` reads it, from a
 buffer zeroed once the write calls back - so use a stream that is done with the bytes by then, as a
 child process's stdin is, never one that hands the buffer on, such as a `PassThrough`.

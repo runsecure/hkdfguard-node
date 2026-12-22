@@ -53,6 +53,11 @@ The resolver looks up only the keys the reader read from the template. Read the 
 trusted source, since it decides which secrets are revealed. Write `$${name}` for the literal text
 `${name}`.
 
+In a `ResolvingProtectedCacheCollection`, an escaped item reads as literal text whether or not the
+value also holds items: `pa$${ss}word` reads as `pa${ss}word`, and nothing is looked up. A value
+holding the escaped start sequence (`$${` with the default token) is run through the resolver even
+when it has no items, so the escape is removed there too.
+
 A missing value rejects with `ConfigurationKeyError`, whose `error` is `ConfigurationKeyErrorCode.notFound`,
 and a destination that is too small rejects with `DestinationTooSmallError`. A cache's own error, such
 as a remote store refusing access, propagates unchanged. Pass an `AbortSignal` as `resolve`'s third

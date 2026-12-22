@@ -121,6 +121,28 @@ describe('ResolvingProtectedCacheCollection', () => {
     assert.equal(await decryptText(collection, 'conn'), 'Host=db;Literal=${host}');
   });
 
+  // Names spec §6: an escaped item reads as literal text whether or not the value has other items.
+  it('reads an escaped item as literal text in a value with no other items', async () => {
+    const collection = new ResolvingProtectedCacheCollection(newRing()).add(new PlainSource({ pass: 'pa$${ss}word', ss: 'unused' }));
+
+    assert.equal(await decryptText(collection, 'pass'), 'pa${ss}word');
+  });
+
+  it('reads an escaped item as literal text beside a resolved one', async () => {
+    const collection = new ResolvingProtectedCacheCollection(newRing())
+      .add(new PlainSource({ pass: '${host}:pa$${ss}word', host: 'db', ss: 'unused' }));
+
+    assert.equal(await decryptText(collection, 'pass'), 'db:pa${ss}word');
+  });
+
+  it('answers a value with no items and no escape from its source, unchanged', async () => {
+    const collection = new ResolvingProtectedCacheCollection(newRing()).add(new PlainSource({ pass: 'pa$${ss', price: '$$5' }));
+
+    // '$${' with no closing '}' is still an escaped start sequence, so it is resolved: '$${' reads as '${'.
+    assert.equal(await decryptText(collection, 'pass'), 'pa${ss');
+    assert.equal(await decryptText(collection, 'price'), '$$5');
+  });
+
   it('rejects a template naming a value nothing has', async () => {
     const collection = new ResolvingProtectedCacheCollection(newRing()).add(new PlainSource({ conn: '${absent}' }));
     const notFound = (error: unknown) => error instanceof ConfigurationKeyError && error.error === ConfigurationKeyErrorCode.notFound;

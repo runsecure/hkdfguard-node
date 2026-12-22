@@ -34,3 +34,8 @@ try {
 A missing secret or key rejects with `SecretsNotFoundError` once every secret has been read, the
 rest kept; Vault's refusals with `VaultRequestError`; a response that isn't Vault's JSON with
 `InvalidSecretDataError`. See the module documentation (`src/index.ts`) for the details.
+
+Secret names follow the pipeline's naming rules: a name that holds `__`, has `_` beside `/` or `#`,
+has an empty part, or has `/` or `#` in its key is refused. Where several runs or writers share a
+folder, pass `{ replaceExisting: false }` to `writeProtectedSecretFiles` so none replaces another's
+files. See [Name the secrets](../pipeline/README.md#name-the-secrets).

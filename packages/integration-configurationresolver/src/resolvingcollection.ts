@@ -6,6 +6,7 @@ import { DestinationTooSmallError, ResolvedValueTooLongError } from './errors.js
 import { ProtectedCacheValueProvider } from './protectedcachevalueprovider.js';
 import { ConfigurationItemReader } from './reader.js';
 import { ConfigurationItemResolver } from './resolver.js';
+import { indexOf, utf8Sequence } from './text.js';
 import { DefaultToken, type ConfigurationItemTokenBase } from './tokens.js';
 import type { ValueProvider } from './valueproviders.js';
 
@@ -43,6 +44,11 @@ type Location = (typeof Location)[keyof typeof Location];
  * current key, bound to its name as every protected cache's entries are, and cached, so later lookups
  * only decrypt it. A value without items is answered by its source, unchanged. The port of .NET's
  * ResolvingProtectedCacheCollection.
+ *
+ * Write a literal `${` with the token's escape sequence, as `$${name}` with the default token: it
+ * reads as `${name}` and nothing is looked up, whether or not the value also has items. A value
+ * holding an escaped start sequence is run through the resolver even when it has no items, so the
+ * escape is removed there too.
  *
  * **Templates are trusted.** A template's items may name any value in any source, so every source
  * must be as trusted as the secrets it can reach: a template comes from whichever source holds its
@@ -200,7 +206,7 @@ export class ResolvingProtectedCacheCollection implements ProtectedReadOnlyCache
       const length = await source.decrypt(name, value, signal);
       const template = value.subarray(0, length);
       const reader = new ConfigurationItemReader(this.token);
-      if (reader.readKeys(template).length === 0) {
+      if (reader.readKeys(template).length === 0 && !this.#hasEscapedItem(template)) {
         if (generation === this.#generation) this.#plain.set(name, source);
         return { location: Location.source, source };
       }
@@ -212,6 +218,15 @@ export class ResolvingProtectedCacheCollection implements ProtectedReadOnlyCache
     } finally {
       wipe(value);
     }
+  }
+
+  // Whether `value` holds an escaped start sequence ("$${" with the default token). Such a value is
+  // resolved even with no items, so the escape is removed and it reads as the literal text, as it does
+  // in a value that also has items.
+  #hasEscapedItem(value: Uint8Array): boolean {
+    const { escapeSequence, startSequence } = this.token;
+    if (escapeSequence === undefined || escapeSequence.length === 0) return false;
+    return indexOf(value, utf8Sequence(escapeSequence + startSequence), 0) >= 0;
   }
 
   /**

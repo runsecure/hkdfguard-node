@@ -214,6 +214,19 @@ export interface PipelineDataProtector {
   close(): void;
 }
 
+/** How {@link SecretPipelineWriter.writeProtectedSecretFiles} treats files already in the folder. */
+export interface WriteProtectedSecretFilesOptions {
+  /**
+   * Whether a file already in the folder by a secret's file name is replaced - true, the default, as
+   * before this option existed - or refused. With false, nothing is written if any of the files is
+   * already there, as a file, folder, link or anything else, compared ignoring ASCII case; and each
+   * file's final step refuses to replace anything that appeared at its name since. Pass false for a
+   * folder more than one run or writer writes into: "a/b" (the secret at a/b) and "a#b" (key b of the
+   * secret a) both write a__b.
+   */
+  readonly replaceExisting?: boolean;
+}
+
 /**
  * The end of a provisioning pipeline that delivers secrets from a secret store as one encrypted file
  * per secret - the folder layout FilePerSecretCache reads at runtime - before a durable KEK exists.
@@ -245,13 +258,20 @@ export interface SecretPipelineWriter {
 
   /**
    * Writes every secret in {@link protectedSecrets} as a file in `folderPath`, creating the folder if
-   * it doesn't exist: the file named for it, holding its encrypted, formatted value as UTF-8.
+   * it doesn't exist: the file named for it, holding its encrypted, formatted value as UTF-8. A file
+   * already there by that name is replaced, unless `options.replaceExisting` is false: then nothing is
+   * written if any of them is there (in any ASCII case), so runs sharing a folder can't replace each
+   * other's values.
    * @param folderPath the folder to write to, absolute or relative to the working directory
-   * @throws TypeError (rejecting) folderPath isn't a string
+   * @param options `replaceExisting`: whether a file already there by a secret's name is replaced
+   *   (true, the default) or refused
+   * @throws TypeError (rejecting) folderPath isn't a string, or options isn't an object or its
+   *   replaceExisting isn't a boolean
    * @throws InvalidArgumentError (rejecting) folderPath is empty
    * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed
+   * @throws Error (rejecting; code EEXIST) replaceExisting is false and a file is already there
    */
-  writeProtectedSecretFiles(folderPath: string): Promise<void>;
+  writeProtectedSecretFiles(folderPath: string, options?: WriteProtectedSecretFilesOptions): Promise<void>;
 
   /**
    * Writes every secret in {@link protectedSecrets} to one JSON file at `filePath`, creating its
@@ -269,6 +289,9 @@ export interface SecretPipelineWriter {
    * {@link writeProtectedSecretFiles} would write - for a remote tar to unpack, e.g. the stdin of
    * `ssh -T host sudo -n tar -x --no-same-owner -f - -C folder` - resolving once the stream has
    * accepted all of it. `destination` is left open: end it afterwards, so tar sees the end of its input.
+   * The remote tar replaces any file already there, as {@link writeProtectedSecretFiles} does by
+   * default: where runs share a folder, unpack into one just emptied, or add GNU tar's
+   * --keep-old-files, which refuses a file already there.
    * @param destination where to write the archive: a process's standard input
    * @param signal cancels the write: the destination, which may hold part of an archive, is destroyed
    * @throws TypeError (rejecting) destination isn't a Writable

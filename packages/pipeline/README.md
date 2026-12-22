@@ -9,7 +9,8 @@ its file name, keeps only the ciphertext, and writes one file per secret - the f
 - `SecretPipelineWriter`: the base every store's writer extends. It takes the secret names - `name`,
   or `name#key` for a member of a secret holding a JSON object - groups them so each secret is read
   once, names each file (`/` and `#` become `__`: `prod/app#password` is `prod__app__password`),
-  refuses names `FilePerSecretCache` couldn't read or that differ only in case, encrypts every value
+  refuses names `FilePerSecretCache` couldn't read, that differ only in case, or whose file name
+  another name could make (see [Name the secrets](#name-the-secrets)), encrypts every value
   bound to its file name, and writes the files (UTF-8, no BOM, replacing only its own; each written
   whole to a temporary name and renamed into place, mode 0644 in a 0755 folder, so a link planted at
   a secret's path is replaced rather than written through, and a folder that is a link - or, on Linux and
@@ -24,6 +25,41 @@ its file name, keeps only the ciphertext, and writes one file per secret - the f
 - `SecretsNotFoundError` (`ERR_HKDFGUARD_SECRETS_NOT_FOUND`): a pull found no value for some
   secrets - every one is named, and the rest are kept. `InvalidSecretDataError`: a value that isn't
   UTF-8 text, a response that isn't the store's JSON, or a JSON object holding a key twice.
+
+## Name the secrets
+
+A file name is the secret name with each `/` and `#` replaced by `__`, and nothing else changed. So
+that a file name comes from only one secret name, the writer's constructor refuses the whole list,
+reading nothing, if any name:
+
+| Rule | A name is refused if it | Refused |
+|---|---|---|
+| 1 | holds `__` anywhere | `a__b`, `a/b__c`, `a#b__c` |
+| 2 | has `_` right beside a `/` or `#` | `a_/b`, `a/_b`, `a_#b`, `a#_b` |
+| 3 | has an empty part: its store name starts or ends with `/`, or holds `//` | `/a`, `a/`, `a//b`, `a/#b` |
+| 4 | has `/` or `#` in its key (the text after the first `#`) | `a#b/c`, `a#b#c` |
+
+An `_` anywhere else is the name's own: `a_b`, `_a/b` (`_a__b`), `a/b_` (`a__b_`) and
+`orders_db/api_key#value_1` (`orders_db__api_key__value_1`) are accepted, if the store allows `_`.
+
+The one pair these rules leave is `a/b` (the secret at the path `a/b`) and `a#b` (the key `b` of the
+secret `a`): both write `a__b`. One writer refuses the two together, as it refuses any two names
+whose file names differ only in case (`item` and `ITEM`). Across writers or runs that share a
+folder, pass `{ replaceExisting: false }`:
+
+```ts
+await writer.writeProtectedSecretFiles(folder, { replaceExisting: false });
+```
+
+Then nothing is written if any of the writer's files is already in the folder (as a file, folder,
+link or anything else, in any case), and the call rejects with an `EEXIST` error naming them. Each
+file is also linked into place rather than renamed, so one that appears after that check isn't
+replaced either. The default, `true`, replaces each file, as before. Clear the folder before writing
+the next release into it.
+
+`writeJsonSecrets` and the stream writers take no such option. The remote `tar` that unpacks
+`writeProtectedSecretFilesTo`'s archive replaces files itself: where runs share a folder, unpack
+into one just emptied, or add GNU tar's `--keep-old-files`.
 
 Values never become JavaScript strings: each is kept as UTF-8 bytes, checked byte by byte to be
 UTF-8 (never decoded), handed to the protector and zeroed.

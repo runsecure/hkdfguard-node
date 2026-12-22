@@ -1,13 +1,13 @@
 import { isUtf8 } from 'node:buffer';
 import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, rename, unlink, type FileHandle } from 'node:fs/promises';
+import { copyFile, link, lstat, mkdir, open, readdir, rename, unlink, type FileHandle } from 'node:fs/promises';
 import { EOL } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { Writable } from 'node:stream';
 import {
   ClosedError, HkdfGuardError, InvalidArgumentError, wipe,
-  type PipelineDataProtector, type SecretPipelineWriter as SecretPipelineWriterContract,
+  type PipelineDataProtector, type SecretPipelineWriter as SecretPipelineWriterContract, type WriteProtectedSecretFilesOptions,
 } from '@runsecure/hkdfguard-abstractions';
 import { isWritable, JsonReader, JsonToken, MalformedJsonError, writeChunks } from '@runsecure/hkdfguard-abstractions/internal';
 import { FilePerSecretCache, InvalidSecretDataError } from '@runsecure/hkdfguard-cache';
@@ -56,6 +56,19 @@ const encoder = new TextEncoder();
  * Each value is encrypted bound to its file name - `protector.encrypt(value, fileName)` - which is
  * the name FilePerSecretCache decrypts it under, so a renamed file fails authentication.
  *
+ * So that a file name comes from only one secret name, a name is also refused if it:
+ *  1. holds "__" ("a__b" would be a__b, as "a/b" is);
+ *  2. has '_' beside '/' or '#' ("a_/b" and "a/_b" would both be a___b);
+ *  3. has an empty part: its store name starts or ends with '/', or holds "//" ("a//b" would be
+ *     a____b, and "a/" a__);
+ *  4. has '/' or '#' in its key ("a#b/c" would be a__b__c, as "a/b#c" is).
+ *
+ * A run of one '_' in a file name is then the name's own and a run of two is a '/' or '#'. The one
+ * pair left is "a/b" (the secret at a/b) and "a#b" (key b of the secret a), which both write a__b:
+ * one writer refuses the two together, as it does any two names whose file names differ only in
+ * case, and {@link writeProtectedSecretFiles} with `replaceExisting: false` keeps runs sharing a
+ * folder from replacing each other's files.
+ *
  * A secret's plaintext never becomes a string: {@link protect} takes it as UTF-8 bytes, in a buffer
  * the store's writer zeroes, checks they are UTF-8 without decoding them (a value that isn't is
  * refused: the protector encrypts text), and hands them to the protector, which encrypts a copy it
@@ -94,8 +107,9 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
    *   keys (HashiCorp Vault's KV); undefined when such a name reads the secret's whole value
    * @throws TypeError protector, secretNames or isValidSecretName is missing, or secretNames isn't an array
    * @throws InvalidArgumentError secretNames is empty, or holds something that isn't a string, a name
-   *   the store can't hold (with a key), one whose file name isn't one FilePerSecretCache can read,
-   *   or two with the same file name, in any case; or defaultKey is empty or holds '#'
+   *   the store can't hold (with a key), one another name could make the same file name as (rules 1-4
+   *   above), one whose file name isn't one FilePerSecretCache can read, or two with the same file
+   *   name, in any case; or defaultKey is empty or holds '#'
    */
   protected constructor(
     protector: PipelineDataProtector, secretNames: readonly string[], isValidSecretName: (name: string) => boolean, defaultKey?: string,
@@ -170,7 +184,16 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
   /**
    * Writes every secret in {@link protectedSecrets} as a file in `folderPath`, creating the folder if
    * it doesn't exist: the file named for it, holding its encrypted, formatted value as UTF-8 (no
-   * BOM). A file already there by that name is replaced; any other file is left as it is.
+   * BOM). A file already there by that name is replaced, unless `options.replaceExisting` is false;
+   * any other file is left as it is.
+   *
+   * Pass `{ replaceExisting: false }` for a folder that more than one run, or more than one writer,
+   * writes into. Then nothing is written if any of the files is already there - as a file, folder,
+   * link or anything else, or one differing from it only in ASCII case - so one run can't replace
+   * another's value: "a/b" and "a#b" (key b of secret a) both write a__b. Each file's final step
+   * then refuses to replace anything that appeared at its name since the check, too: it is linked
+   * into place (or, on a filesystem without hard links, copied exclusively) rather than renamed.
+   * Clear the folder before writing the next release into it.
    *
    * Each file is written whole to a temporary name in the folder - created exclusively, never
    * through a link - flushed to disk, then renamed into place: a reader never sees a partial file,
@@ -185,18 +208,43 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
    * administrators and the principals it trusts can modify: write them where the deployment can set
    * that, or set it once they're written.
    * @param folderPath the folder to write to, absolute or relative to the working directory
-   * @throws TypeError (rejecting) folderPath isn't a string
+   * @param options `replaceExisting`: whether a file already there by a secret's name is replaced
+   *   (true, the default) or refused
+   * @throws TypeError (rejecting) folderPath isn't a string, or options isn't an object or its
+   *   replaceExisting isn't a boolean
    * @throws InvalidArgumentError (rejecting) folderPath is empty, or names a symbolic link or something that isn't a folder
    * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed
+   * @throws Error (rejecting; code EEXIST) replaceExisting is false and a file is already there:
+   *   nothing was written if it was there before the call, and nothing more once it appeared
    */
-  async writeProtectedSecretFiles(folderPath: string): Promise<void> {
+  async writeProtectedSecretFiles(folderPath: string, options?: WriteProtectedSecretFilesOptions): Promise<void> {
     if (typeof folderPath !== 'string') throw new TypeError('folderPath must be a string.');
     if (folderPath.length === 0) throw new InvalidArgumentError('folderPath must not be empty.');
+    if (options !== undefined && (typeof options !== 'object' || options === null)) throw new TypeError('options must be an object.');
+    const replaceExisting = options?.replaceExisting ?? true;
+    if (typeof replaceExisting !== 'boolean') throw new TypeError('options.replaceExisting must be a boolean.');
     this.#requirePulled();
 
     const folder = resolve(folderPath);
     await prepareFolder(folder);
-    for (const [fileName, value] of this.#protectedSecrets) await writeFileInto(folder, fileName, encoder.encode(value));
+    if (!replaceExisting) {
+      // Checked first, so a refused run writes nothing; each file's final step refuses one that
+      // appears in the meantime. File names are ASCII, so folding ASCII case alone is ignoring case.
+      const fileNames = new Set([...this.#protectedSecrets.keys()].map(asciiLower));
+      const existing = (await readdir(folder)).filter((entry) => fileNames.has(asciiLower(entry)))
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      if (existing.length > 0) {
+        throw Object.assign(
+          new Error(`'${folder}' already holds ${existing.join(', ')}: nothing was written, since replacing a file isn't allowed.`),
+          { code: 'EEXIST', path: folder },
+        );
+      }
+    }
+
+    for (const [fileName, value] of this.#protectedSecrets) {
+      const contents = encoder.encode(value);
+      await writeFileInto(folder, fileName, (handle) => handle.writeFile(contents), replaceExisting);
+    }
     await syncFolder(folder);
   }
 
@@ -225,7 +273,8 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
     const path = resolve(filePath);
     const folder = dirname(path);
     await prepareFolder(folder);
-    await writeFileInto(folder, basename(path), this.#jsonSecrets());
+    const json = this.#jsonSecrets();
+    await writeFileInto(folder, basename(path), (handle) => handle.writeFile(json));
     await syncFolder(folder);
   }
 
@@ -239,6 +288,10 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
    * Each file is handed to the stream once it has accepted the one before, so a slow reader holds
    * back the writes rather than the archive piling up in memory. Resolves once the stream has
    * accepted the end of the archive; `destination` is left open: end it afterwards.
+   *
+   * The remote tar replaces any file already there, as {@link writeProtectedSecretFiles} does by
+   * default. Where runs share a folder, unpack into one just emptied, or add GNU tar's
+   * --keep-old-files, which refuses a file already there.
    * @param destination where to write the archive: a process's standard input
    * @param signal cancels the write: the destination, which may hold part of an archive, is destroyed
    * @throws TypeError (rejecting) destination isn't a Writable
@@ -439,6 +492,10 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
       if (name.length === 0 || !isValidSecretName(name) || key === '') {
         throw new InvalidArgumentError(`'${secretName}' isn't a secret name this store can hold, with a key after '${KEY_SEPARATOR}' if any.`);
       }
+      const reason = ambiguousFileNameReason(secretName, name, separator < 0 ? undefined : key);
+      if (reason !== undefined) {
+        throw new InvalidArgumentError(`'${secretName}' ${reason}, so its file name '${fileName}' could also be another secret's.`);
+      }
       if (!FilePerSecretCache.isValidName(fileName)) {
         throw new InvalidArgumentError(`'${secretName}' can't be written as a file: its file name '${fileName}' must be `
           + `1-${FilePerSecretCache.MAX_NAME_LENGTH} ASCII letters, digits, '-', '_' and '.', not starting or ending with '.', and not a `
@@ -454,6 +511,26 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
       requests.push(Object.freeze({ secretName, key, fileName }));
     }
   }
+}
+
+// Why secretName's file name couldn't be read back as only that name, or undefined if it can. Each
+// '/' and '#' becomes FILE_NAME_SEPARATOR ("__"), so with these refused a run of one '_' in a file
+// name is the name's own and a run of two is a separator. key is undefined when the name lists none
+// (the default key is never checked here).
+function ambiguousFileNameReason(secretName: string, name: string, key: string | undefined): string | undefined {
+  if (secretName.includes(FILE_NAME_SEPARATOR)) return `holds '${FILE_NAME_SEPARATOR}', which is what '/' and '${KEY_SEPARATOR}' become`;
+  for (const pair of ['_/', '/_', `_${KEY_SEPARATOR}`, `${KEY_SEPARATOR}_`]) {
+    if (secretName.includes(pair)) return `has '_' beside '/' or '${KEY_SEPARATOR}' ('${pair}')`;
+  }
+  if (name.startsWith('/') || name.endsWith('/') || name.includes('//')) return "has an empty part: it starts or ends with '/', or holds '//'";
+  if (key !== undefined && (key.includes('/') || key.includes(KEY_SEPARATOR))) return `has '/' or '${KEY_SEPARATOR}' in its key`;
+  return undefined;
+}
+
+// Lower-cases ASCII letters only: String.toLowerCase would also fold some non-ASCII letters into ASCII
+// ones (the Kelvin sign into 'k'), matching an entry no ASCII-case-insensitive filesystem would.
+function asciiLower(s: string): string {
+  return s.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
 }
 
 // Creates `folder` if it doesn't exist, and refuses one that is a symbolic link or isn't a folder:
@@ -481,25 +558,48 @@ async function prepareFolder(folder: string): Promise<void> {
   }
 }
 
-// Writes `contents` as `fileName` in `folder`, whole or not at all: to a temporary name first - one
-// FilePerSecretCache never reads (it starts with '.'), random, so nothing planted can bear it -
+// Writes what `write` writes as `fileName` in `folder`, whole or not at all: to a temporary name first
+// - one FilePerSecretCache never reads (it starts with '.'), random, so nothing planted can bear it -
 // created exclusively and, where the platform can say so, never through a link; flushed; then
 // renamed over the destination, which replaces whatever is there, a symbolic link included, rather
-// than writing through it. On any failure the temporary file is removed.
-async function writeFileInto(folder: string, fileName: string, contents: Uint8Array): Promise<void> {
+// than writing through it. With `replace` false the destination must not exist: the file is
+// hard-linked into place, which fails with EEXIST if anything is at its name (rename always replaces
+// on POSIX), and the temporary name then removed; a filesystem without hard links gets an exclusive
+// copy instead, which also never replaces but isn't atomic. On any failure the temporary file is
+// removed. Exported from this module for the package's own tests, never from the package index.
+export async function writeFileInto(folder: string, fileName: string, write: (handle: FileHandle) => Promise<void>, replace = true): Promise<void> {
   const temporary = join(folder, `.hkdfguard-${randomBytes(8).toString('hex')}.tmp`);
+  const destination = join(folder, fileName);
   let handle: FileHandle | undefined;
   try {
     handle = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), SECRET_FILE_MODE);
-    await handle.writeFile(contents);
+    await write(handle);
     await handle.sync();
     await handle.close();
     handle = undefined;
-    await rename(temporary, join(folder, fileName));
+    if (replace) {
+      await rename(temporary, destination);
+    } else {
+      await placeWithoutReplacing(temporary, destination);
+      await unlink(temporary);
+    }
   } catch (error) {
     await handle?.close().catch(() => undefined);
     await unlink(temporary).catch(() => undefined);
     throw error;
+  }
+}
+
+// Gives `temporary`'s file the name `destination` too, failing with EEXIST if anything is there: by a
+// hard link, or where the filesystem has none, an exclusive copy (COPYFILE_EXCL, which never follows a
+// link at the destination).
+async function placeWithoutReplacing(temporary: string, destination: string): Promise<void> {
+  try {
+    await link(temporary, destination);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'EOPNOTSUPP' && code !== 'ENOSYS') throw error;
+    await copyFile(temporary, destination, constants.COPYFILE_EXCL);
   }
 }
 

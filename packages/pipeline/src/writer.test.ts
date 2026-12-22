@@ -9,6 +9,7 @@ import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { decryptPipelineValue, PIPELINE_FORMAT_LIMIT, secretPipelineWriterContract } from '@runsecure/hkdfguard-test-support';
 import { InvalidSecretDataError, PinnedBody, SecretPipelineWriter, SecretsNotFoundError, type SecretRequest } from './index.js';
+import { writeFileInto } from './writer.js';
 
 const utf8 = (s: string) => new TextEncoder().encode(s);
 
@@ -32,8 +33,9 @@ class FakeStore {
 class FakeWriter extends SecretPipelineWriter {
   closed = 0;
 
-  constructor(protector: PipelineDataProtector, secretNames: readonly string[], private readonly store: FakeStore, defaultKey?: string) {
-    super(protector, secretNames, FakeStore.isValidName, defaultKey);
+  constructor(protector: PipelineDataProtector, secretNames: readonly string[], private readonly store: FakeStore, defaultKey?: string,
+    isValidSecretName: (name: string) => boolean = FakeStore.isValidName) {
+    super(protector, secretNames, isValidSecretName, defaultKey);
   }
 
   protected override async readSecret(name: string, requests: readonly SecretRequest[], values: Map<string, string>): Promise<void> {
@@ -48,6 +50,9 @@ class FakeWriter extends SecretPipelineWriter {
     this.closed++;
   }
 }
+
+/** A store name rule that also allows '_', as the names spec's tables need (names spec §4.3). */
+const allowingUnderscore = (name: string) => /^[A-Za-z0-9/_-]*$/.test(name);
 
 /** A writer whose name rule is missing. */
 class NullRuleWriter extends SecretPipelineWriter {
@@ -211,6 +216,40 @@ describe('SecretPipelineWriter', () => {
     assert.throws(() => new FakeWriter(protector, ['a/b', 'A__B'], store), InvalidArgumentError);
   });
 
+  // Names spec §4.2: each could share its file name with another name, so each is refused, naming it.
+  for (const [rule, names] of [
+    ['N1', ['a__b', 'a/b__c', 'a#b__c']],
+    ['N2', ['a_/b', 'a/_b', 'a_#b', 'a#_b']],
+    ['N3', ['/a', 'a/', 'a//b', 'a/#b']],
+    ['N4', ['a#b/c', 'a#b#c']],
+  ] as const) {
+    for (const name of names) {
+      it(`refuses '${name}', whose file name another name could make (${rule})`, (t) => {
+        const { protector, store } = fixture(t);
+        assert.throws(() => new FakeWriter(protector, [name], store, undefined, allowingUnderscore),
+          (e: unknown) => e instanceof InvalidArgumentError && (e as Error).message.startsWith(`'${name}' `)
+            && /could also be another secret's/.test((e as Error).message));
+      });
+    }
+  }
+
+  // Names spec §4.3: an '_' that isn't beside a separator is the name's own.
+  for (const [name, fileName] of [
+    ['a_b', 'a_b'], ['_a/b', '_a__b'], ['a/b_', 'a__b_'], ['a_b/c_d#e_f', 'a_b__c_d__e_f'], ['prod/app#password', 'prod__app__password'],
+  ] as const) {
+    it(`accepts '${name}' as ${fileName}`, (t) => {
+      const { protector, store } = fixture(t);
+      assert.doesNotThrow(() => new FakeWriter(protector, [name], store, undefined, allowingUnderscore));
+      assert.equal(SecretPipelineWriter.getFileName(name), fileName);
+    });
+  }
+
+  it("refuses 'a/b' with 'a#b', and 'item' with 'ITEM', in one list", (t) => {
+    const { protector, store } = fixture(t);
+    assert.throws(() => new FakeWriter(protector, ['a/b', 'a#b'], store), InvalidArgumentError);
+    assert.throws(() => new FakeWriter(protector, ['item', 'ITEM'], store), InvalidArgumentError);
+  });
+
   it('checks the default key and the name rule', (t) => {
     const { protector, store } = fixture(t);
     assert.throws(() => SecretPipelineWriter.getFileName(undefined as unknown as string), TypeError);
@@ -341,6 +380,92 @@ describe('SecretPipelineWriter writing files', () => {
     assert.equal(await readFile(elsewhere, 'utf8'), '{}');
     assert.deepEqual(await readdir(folder), ['secrets.json']);
     if (process.platform !== 'win32') assertMode((await stat(path)).mode, false);
+  });
+});
+
+describe('SecretPipelineWriter writing files with replaceExisting', () => {
+  const isExists = (error: unknown) => (error as NodeJS.ErrnoException).code === 'EEXIST';
+  const temporaryFiles = async (folder: string) => (await readdir(folder)).filter((entry) => entry.startsWith('.hkdfguard-'));
+
+  /** A pulled writer over `names`, the store holding `values`, and a fresh folder to write into. */
+  const setUp = async (t: TestContext, values: Record<string, string>, names: string[]) => {
+    const { protector, store, decrypt } = fixture(t);
+    const parent = await mkdtemp(join(tmpdir(), 'hkdfguard-pipeline-replace-'));
+    t.after(() => rm(parent, { recursive: true, force: true }));
+    for (const [name, value] of Object.entries(values)) store.set(name, value);
+    const writer = new FakeWriter(protector, names, store);
+    await writer.pullSecrets();
+    const folder = join(parent, 'secrets');
+    return { protector, store, writer, folder, decrypt };
+  };
+
+  it('replaces each file when writing twice by default', async (t) => {
+    const { store, writer, folder, protector } = await setUp(t, { item: 'first' }, ['item']);
+    await writer.writeProtectedSecretFiles(folder);
+    store.set('item', 'second');
+    await writer.pullSecrets();
+
+    await writer.writeProtectedSecretFiles(folder);
+
+    assert.equal(decryptPipelineValue(protector, await readFile(join(folder, 'item'), 'utf8'), 'item'), 'second');
+    assert.deepEqual(await readdir(folder), ['item']);
+  });
+
+  it('writes every file into an empty folder', async (t) => {
+    const { writer, folder, decrypt } = await setUp(t, { item: 'one', other: 'two' }, ['item', 'other']);
+
+    await writer.writeProtectedSecretFiles(folder, { replaceExisting: false });
+
+    assert.deepEqual((await readdir(folder)).sort(), ['item', 'other']);
+    assert.equal(decrypt(await readFile(join(folder, 'other'), 'utf8'), 'other'), 'two');
+  });
+
+  for (const [what, place] of [
+    ['a file in another case', (folder: string) => writeFile(join(folder, 'ITEM'), 'old')],
+    ['a folder', (folder: string) => mkdir(join(folder, 'item'))],
+  ] as const) {
+    it(`writes nothing into a folder already holding ${what} by one of the names`, async (t) => {
+      const { writer, folder } = await setUp(t, { item: 'new', zzz: 'new' }, ['item', 'zzz']);
+      await mkdir(folder);
+      await place(folder);
+      const before = await readdir(folder);
+
+      await assert.rejects(writer.writeProtectedSecretFiles(folder, { replaceExisting: false }),
+        (e: unknown) => isExists(e) && /nothing was written/.test((e as Error).message));
+
+      assert.deepEqual(await readdir(folder), before);
+      if (before[0] === 'ITEM') assert.equal(await readFile(join(folder, 'ITEM'), 'utf8'), 'old');
+    });
+  }
+
+  it("keeps a second writer, for 'a#b', from replacing the first's 'a/b' in a shared folder", async (t) => {
+    const { protector, store, writer, folder } = await setUp(t, { 'a/b': 'first', a: '{"b":"second"}' }, ['a/b']);
+    await writer.writeProtectedSecretFiles(folder, { replaceExisting: false });
+    const second = new FakeWriter(protector, ['a#b'], store);
+    await second.pullSecrets();
+
+    await assert.rejects(second.writeProtectedSecretFiles(folder, { replaceExisting: false }), isExists);
+
+    assert.deepEqual(await readdir(folder), ['a__b']);
+    assert.equal(decryptPipelineValue(protector, await readFile(join(folder, 'a__b'), 'utf8'), 'a__b'), 'first');
+  });
+
+  it("doesn't replace a file that appears after the check, and leaves no temporary file", async (t) => {
+    const { folder } = await setUp(t, { item: 'x' }, ['item']);
+    await mkdir(folder);
+    // What appears at the name between writeProtectedSecretFiles' check and the file's final step.
+    await writeFile(join(folder, 'item'), 'appeared');
+
+    await assert.rejects(writeFileInto(folder, 'item', (handle) => handle.writeFile('new'), false), isExists);
+
+    assert.equal(await readFile(join(folder, 'item'), 'utf8'), 'appeared');
+    assert.deepEqual(await temporaryFiles(folder), []);
+  });
+
+  it('refuses options that are not an object, or a replaceExisting that is not a boolean', async (t) => {
+    const { writer, folder } = await setUp(t, { item: 'x' }, ['item']);
+    await assert.rejects(writer.writeProtectedSecretFiles(folder, null as unknown as object), TypeError);
+    await assert.rejects(writer.writeProtectedSecretFiles(folder, { replaceExisting: 'no' as unknown as boolean }), TypeError);
   });
 });
 

@@ -11,7 +11,8 @@ token, the reader, the resolver and the value-provider contract) in this one pac
   becomes a string.
 - `ResolvingProtectedCacheCollection`: a `ProtectedCacheCollection` that resolves the templates its
   sources hold on their first lookup, from those same sources, and caches each result encrypted
-  under the key ring.
+  under the key ring. An escaped item, `$${name}`, reads as the literal `${name}` whether or not
+  the value also holds items.
 - `ConfigurationResolverBuilder.addProtectedCache`: .NET's `AddProtectedCache` extension method.
 
 ```ts

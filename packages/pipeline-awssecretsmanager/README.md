@@ -31,3 +31,8 @@ try {
 ```
 
 See the module documentation (`src/index.ts`) for names, errors and who owns the client.
+
+Secret names follow the pipeline's naming rules: a name that holds `__`, has `_` beside `/` or `#`,
+has an empty part, or has `/` or `#` in its key is refused. Where several runs or writers share a
+folder, pass `{ replaceExisting: false }` to `writeProtectedSecretFiles` so none replaces another's
+files. See [Name the secrets](../pipeline/README.md#name-the-secrets).

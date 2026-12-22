@@ -10,8 +10,10 @@
  * are written.
  *
  *  - SecretPipelineWriter: the base every store's writer extends - names ("name" or "name#key"),
- *    grouping so each secret is read once, file names ('/' and '#' become "__"), encrypting, keeping
- *    and writing. A store's writer supplies only readSecret. Implemented by
+ *    grouping so each secret is read once, file names ('/' and '#' become "__"; a name another name
+ *    could make the same file name as is refused), encrypting, keeping and writing - with
+ *    `{ replaceExisting: false }`, never over a file already in the folder, for a folder runs share.
+ *    A store's writer supplies only readSecret. Implemented by
  *    @runsecure/hkdfguard-pipeline-hashicorpvault, -awssecretsmanager, -azurekeyvault and
  *    -googlesecretmanager, which never depend on the runtime caches.
  *  - PinnedBody: reads a response body that holds a secret into a buffer of the library's own.
