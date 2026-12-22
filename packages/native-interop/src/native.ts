@@ -7,15 +7,20 @@ export type LibraryHandle = { readonly __brand: 'hkdfguard-native-library' };
 export interface NativeAddon {
   load(path: string): LibraryHandle;
   unload(library: LibraryHandle): void;
-  /** Resolves the KMS exports (every one required, on every platform), returning the names of any that are missing. */
-  bind(library: LibraryHandle): string[];
-  wrapDek(library: LibraryHandle, service: string, input: Uint8Array, output: Uint8Array): Promise<[number, number]>;
-  unwrapDek(library: LibraryHandle, service: string, input: Uint8Array, output: Uint8Array): Promise<[number, number]>;
-  generateAndWrapDek(library: LibraryHandle, service: string, output: Uint8Array): Promise<[number, number]>;
-  openFile(library: LibraryHandle, path: string, output: Uint8Array): Promise<[number, number]>;
+  /** Resolves the exports, returning the function groups the library has (NativeCapabilities bits). */
+  bind(library: LibraryHandle): number;
+  encrypt(library: LibraryHandle, service: string, keyFilePath: string, algorithm: number, aad: Uint8Array, plaintext: Uint8Array, value: Uint8Array): [number, number];
+  decrypt(library: LibraryHandle, service: string, keyFilePath: string, algorithm: number, aad: Uint8Array, value: Uint8Array, plaintext: Uint8Array): [number, number];
+  encryptWrapped(library: LibraryHandle, service: string, payload: Uint8Array, algorithm: number, aad: Uint8Array, plaintext: Uint8Array, value: Uint8Array): [number, number];
+  decryptWrapped(library: LibraryHandle, service: string, payload: Uint8Array, algorithm: number, aad: Uint8Array, value: Uint8Array, plaintext: Uint8Array): [number, number];
+  openSecretFile(library: LibraryHandle, path: string, wrapped: Uint8Array): [number, number];
+  unwrapSecret(library: LibraryHandle, service: string, secretName: string, wrapped: Uint8Array, secret: Uint8Array): [number, number];
+  generateAndWrapDek(library: LibraryHandle, service: string, payload: Uint8Array): Promise<[number, number]>;
+  encryptAsync(library: LibraryHandle, service: string, keyFilePath: string, algorithm: number, aad: Uint8Array, plaintext: Uint8Array, value: Uint8Array): Promise<[number, number]>;
+  encryptWrappedAsync(library: LibraryHandle, service: string, payload: Uint8Array, algorithm: number, aad: Uint8Array, plaintext: Uint8Array, value: Uint8Array): Promise<[number, number]>;
+  releaseWrappedKey(library: LibraryHandle, service: string, payload: Uint8Array): Promise<[number, number]>;
   /** hkdfguard_harden_process_with_flags(flags): its status. */
   hardenProcess(library: LibraryHandle, flags: number): number;
-  kekExists(library: LibraryHandle, service: string): [number, boolean] | null;
   symbolImagePath?(library: LibraryHandle, symbol: string): string | null;
   loadedPath?(soname: string): string | null;
   checkCodeSignature?(path: string, requirement: string): number;
@@ -46,7 +51,7 @@ export function nativeAddon(): NativeAddon {
       addon = require('../build/Release/hkdfguard_native.node') as NativeAddon;
     } catch (error) {
       throw new UnsupportedPlatformError(
-        'The native add-on of @runsecure/hkdfguard-native-interop is not built. It is compiled at install by node-gyp, which needs Python 3 and a C compiler (Visual Studio Build Tools on Windows); install them and run "npm rebuild @runsecure/hkdfguard-keywrapping-native-v1".',
+        'The native add-on of @runsecure/hkdfguard-native-interop is not built. It is compiled at install by node-gyp, which needs Python 3 and a C compiler (Visual Studio Build Tools on Windows); install them and run "npm rebuild @runsecure/hkdfguard-native-interop".',
         { cause: error });
     }
   }

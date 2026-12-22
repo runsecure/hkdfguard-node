@@ -22,9 +22,10 @@
 #                                  Vault token only from HKDFGUARD_TEST_VAULT_TOKEN): that secret
 #                                  cache's integration tests run too.
 #
-# The native round trips (native-interop, and the end-to-end tests in packages/integration) are
-# reported as skipped unless this host has a provisioned test service; see
-# packages/native-interop/scripts.
+# The native round trips (native-interop's, and the end-to-end tests in packages/integration) are
+# reported as skipped unless this host has a provisioned test service and, for key files, a test
+# folder beneath the key file roots; see packages/native-interop/scripts. The native package's own
+# tests run against a stand-in for the library, everywhere.
 # Each secret cache's integration tests (packages/cache-*) are reported as skipped unless its secret
 # is named; see docs/how-to/run-*-cache-integration-tests.md.
 
@@ -46,6 +47,7 @@ readonly PUBLISHED_PACKAGES=(
     packages/securefile
     packages/cryptoprovider-managed
     packages/native-interop
+    packages/native
     packages/integration-hashicorpvault
     packages/dek
     packages/cache

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, openSync, readSync, statSync } from 'node:fs';
 import { win32 } from 'node:path';
 import { NotInstalledError, UntrustedError } from './errors.js';
-import { NativeKmsLibrary } from './library.js';
+import { BoundNativeLibrary } from './library.js';
 import { nativeAddon, type NativeAddon } from './native.js';
 import { windowsStatusDescriptions } from './status.js';
 import {
@@ -89,7 +89,7 @@ export function winVerifyImageKindOf(path: string): void {
 }
 
 /** Verifies and loads the library at `path`, signed by `expectedPublisher`; the loader passes only the installed path. */
-export function winLoadFrom(native: NativeAddon, path: string, expectedPublisher: string): NativeKmsLibrary {
+export function winLoadFrom(native: NativeAddon, path: string, expectedPublisher: string): BoundNativeLibrary {
   let isFile = false;
   try {
     isFile = statSync(path).isFile();
@@ -103,7 +103,8 @@ export function winLoadFrom(native: NativeAddon, path: string, expectedPublisher
   winVerifyLocation(native, path);
   winVerifySignature(native, path, expectedPublisher);
   winVerifyImageKindOf(path);
-  winRequireMinimumVersion(path, native.fileVersion!(path));
+  const version = native.fileVersion!(path);
+  winRequireMinimumVersion(path, version);
   // A second, separate pass, now checking revocation (network allowed); only a definite revocation refuses.
   winRevocationDecision(path, native.revocationStatus!(path));
 
@@ -116,7 +117,7 @@ export function winLoadFrom(native: NativeAddon, path: string, expectedPublisher
   }
   try {
     winVerifyLoadedModule(path, native.symbolImagePath!(handle, PROBE_EXPORT));
-    return NativeKmsLibrary.bind(native, handle, path, windowsStatusDescriptions);
+    return BoundNativeLibrary.bind(native, handle, path, version?.join('.'), windowsStatusDescriptions);
   } catch (error) {
     native.unload(handle);
     throw error;
@@ -124,7 +125,7 @@ export function winLoadFrom(native: NativeAddon, path: string, expectedPublisher
 }
 
 /** Verifies and loads the Windows native KMS library from %ProgramFiles%\HkdfGuard\v1. */
-export function loadWindowsLibrary(): NativeKmsLibrary {
+export function loadWindowsLibrary(): BoundNativeLibrary {
   const native = nativeAddon();
   return winLoadFrom(native, winInstalledPath(native), WIN_EXPECTED_PUBLISHER);
 }

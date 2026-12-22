@@ -3,11 +3,11 @@ import { lstatSync, readFileSync, readlinkSync } from 'node:fs';
 import { errnoOf, unixProbe } from './darwin.js';
 import { elfReadInterpreterFile, elfReadNeededFile } from './elf.js';
 import { UntrustedError } from './errors.js';
-import { NativeKmsLibrary } from './library.js';
+import { BoundNativeLibrary } from './library.js';
 import {
   linuxCandidatePaths, linuxChoosePath, linuxListingEnvironment, linuxParseListing, linuxReadEnvironment, linuxResolveTrusted,
   linuxVerifyDependencies, linuxVerifyPreloaded, linuxVerifyEnvironment, linuxVerifyListing, linuxVerifyLoadedImage,
-  linuxStartupEnvironment, LINUX_STARTUP_ENVIRONMENT, linuxPackagePaths, linuxPackageVersion, linuxRequireMinimumVersion,
+  linuxStartupEnvironment, LINUX_STARTUP_ENVIRONMENT, linuxPackagePaths, linuxPackageVersion, linuxParsePackageVersion, linuxRequireMinimumVersion,
 } from './linuxpolicy.js';
 import { PROBE_EXPORT } from './macpolicy.js';
 import { nativeAddon } from './native.js';
@@ -122,7 +122,7 @@ export function linuxVerifyBeforeLoading(library: string, initialEnvironment: Ui
 }
 
 /** Verifies and loads the Linux native KMS library (see linuxpolicy.ts). */
-export function loadLinuxLibrary(): NativeKmsLibrary {
+export function loadLinuxLibrary(): BoundNativeLibrary {
   const native = nativeAddon();
   const found = linuxChoosePath(linuxCandidatePaths(process.arch), unixProbe);
   const path = linuxTrustedFile(found);
@@ -133,7 +133,9 @@ export function loadLinuxLibrary(): NativeKmsLibrary {
       return undefined; // not a trusted folder: no alias
     }
   });
-  linuxRequireMinimumVersion(path, linuxPackageVersion(queried, linuxQueryPackages));
+  const packageVersion = linuxPackageVersion(queried, linuxQueryPackages);
+  linuxRequireMinimumVersion(path, packageVersion);
+  const version = linuxParsePackageVersion(packageVersion!)?.join('.');
 
   const initial = linuxStartupEnvironment(() => readFileSync(LINUX_STARTUP_ENVIRONMENT));
   const environment = linuxReadEnvironment(process.env, initial);
@@ -153,7 +155,7 @@ export function loadLinuxLibrary(): NativeKmsLibrary {
     linuxVerifyLoadedImage(path, loaded === null ? null : linuxTrustedFile(loaded));
     linuxVerifyDependencies(path, elfReadNeededFile, (soname) => native.loadedPath!(soname), linuxTrustedFile);
     linuxVerifyPreloaded(environment, (soname) => native.loadedPath!(soname), linuxTrustedFile);
-    return NativeKmsLibrary.bind(native, handle, path, linuxStatusDescriptions);
+    return BoundNativeLibrary.bind(native, handle, path, version, linuxStatusDescriptions);
   } catch (error) {
     native.unload(handle);
     throw error;

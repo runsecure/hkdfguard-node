@@ -7,7 +7,8 @@ import { join, win32 } from 'node:path';
 import { after, describe, it, type TestContext } from 'node:test';
 import { NotInstalledError, UntrustedError } from './errors.js';
 import { hostLibrary } from './host.js';
-import { NativeKmsLibrary } from './library.js';
+import { BoundNativeLibrary, NativeCapabilities, WRAPPED_MAX_LENGTH } from './library.js';
+import { PROBE_EXPORT } from './macpolicy.js';
 import { nativeAddon, type NativeAddon } from './native.js';
 import { Status } from './status.js';
 import { winInstalledPath, winLoadFrom, winVerifyImageKindOf, winVerifyLocation, winVerifyNotReparsePoint, winVerifySignature } from './windows.js';
@@ -186,21 +187,20 @@ describe('the Windows loader against the real system', { skip: process.platform 
     const native = nativeAddon();
     const handle = native.load(path);
     try {
-      const loaded = native.symbolImagePath!(handle, 'hkdfguard_wrap_dek');
+      const loaded = native.symbolImagePath!(handle, PROBE_EXPORT);
       assert.ok(loaded !== null && sameFile(loaded, path), `the probe export is in ${loaded}, not ${path}`);
     } finally {
       native.unload(handle);
     }
   });
 
-  it('answers kekExists for an unprovisioned service', (t) => {
+  it('binds every 0.9.4 group but protected secrets, and answers for an unprovisioned service', async (t) => {
     if (installedPath(t) === undefined) return;
     const library = hostLibrary();
-    assert.ok(library instanceof NativeKmsLibrary);
-    const answer = library.kekExists(UNPROVISIONED_SERVICE_NAME);
-    assert.ok(answer !== undefined, 'the installed library has no hkdfguard_kek_exists export');
-    const [status, exists] = answer;
-    assert.equal(exists, false);
-    assert.ok(status === Status.ok || library.describeStatus(status) !== undefined, `undescribed status ${status}`);
+    assert.ok(library instanceof BoundNativeLibrary);
+    assert.equal(library.capabilities, NativeCapabilities.aead | NativeCapabilities.hardening | NativeCapabilities.wrapped);
+    assert.ok(library.version !== undefined);
+    const [status] = await library.generateAndWrapDek(UNPROVISIONED_SERVICE_NAME, new Uint8Array(WRAPPED_MAX_LENGTH));
+    assert.ok(status < 0 && library.describeStatus(status) !== undefined, `status ${status}`);
   });
 });

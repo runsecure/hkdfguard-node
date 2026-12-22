@@ -153,6 +153,48 @@ Tests (spec §14.2-§14.3, unit level):
 
 ### Step 2. Native runtime (spec §5, §6, §8.5, §11, §12)
 
+**Status (2026-12-21): done, uncommitted.**
+- Full suite on macOS with native library 0.9.4: 2317 tests, 2305 pass, 0 fail, 12 skipped. The
+  skipped tests need Linux or Windows, opt-in hardening, `HKDFGUARD_TEST_KEY_FILE_ROOTS=1`, or a
+  changed policy (the three in `integration/src/native-policy.test.ts`). With
+  `HKDFGUARD_TEST_KEY_FILE_ROOTS=1`, the outside-roots tests pass here too. Not yet run on Linux or
+  Windows.
+- native-interop: `NativeKeyWrapperV1`, `DEK_LENGTH`, `MAX_WRAPPED_KEY_BYTES`,
+  `WRAPPED_DEK_LENGTHS`, `openKeyFile` and `KmsLibrary` are gone.
+  - `HkdfGuardNative` is the façade, over a `NativeBinding` (`binding.ts`) that holds the rules:
+    argument checks, overlap refusal, missing capability → `Status.notSupported`, output wiped on
+    any status but OK, and `NativeContractError` for an out-of-range `written`.
+  - The minimum library version is 0.9.4 on every platform, and the probe export is
+    `hkdfguard_encrypt`.
+- native (`@runsecure/hkdfguard-native`): `NativeCryptoProviderFactory`, `NativeCryptoProvider`
+  and `NativeKeyError`.
+  - §11 maps onto Node classes:
+    - file statuses while opening → `KeyFileRefusedError` (ENOENT, EACCES,
+      ERR_HKDFGUARD_INVALID_KEY_FILE, EIO); during a call → `NativeKeyError`, with that error as
+      its `cause`;
+    - `sessionSuspended` → `KeyAccessSuspendedError`;
+    - `encryptionLimitReached` and `keyRotationRequired` → `EncryptionLimitReachedError`;
+    - `ciphertextAuthFailed` → `AuthenticationFailedError`;
+    - `algorithmUnsupported` while opening, and `notSupported` → `UnsupportedPlatformError`;
+    - everything else → `NativeKeyError` (`ERR_HKDFGUARD_NATIVE_KEY`, with `status`).
+  - Opening a key file under the other algorithm throws `InvalidArgumentError`
+    `ERR_HKDFGUARD_ALGORITHM_CONFLICT` (.NET: `InvalidOperationException`).
+  - `close()` returns the release promise: the release runs off the event loop.
+  - Unit tests run against a fake `NativeAead`. `architecture.test.ts` refuses any `fs` import
+    in dek's and native's shipped sources (D13).
+- Test hosts: the Linux and Windows provisioning scripts are the .NET scripts, adapted. They now
+  create `<root>/<user>-tests` and provision `<service>.other` (Linux). The Linux marker keeps
+  its old cross-port text.
+- Integration (`packages/integration`): `nativehost.ts`, `native-keyfiles.test.ts`,
+  `native-ephemeral.test.ts`, `pipeline-to-host.test.ts` and `native-policy.test.ts` replace the
+  skipped placeholder.
+  - Pipeline to host goes through `EncryptedConfigurationReader` for now. Step 3 adds the
+    `SecretPipelineWriter` and `FilePerSecretCache` path.
+  - Removed with the key wrapper: the wrap/unwrap tests and the `kekExists` test. The key-file and
+    wrapped-key tests cover the same KEK paths through encrypt.
+- Release: `@runsecure/hkdfguard-native` is new on npm. It needs its first staged publish and
+  `scripts/configure-trusted-publishing.sh` before the release workflow can publish it.
+
 - **native-interop C addon** (`native/hkdfguard_native.c`):
   - remove `wrapDek`, `unwrapDek`, `openFile` and `kekExists`;
   - bind `hkdfguard_encrypt` and `hkdfguard_decrypt` (synchronous, per N1),

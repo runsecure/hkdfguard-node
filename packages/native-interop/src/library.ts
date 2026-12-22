@@ -1,35 +1,47 @@
-import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
-import { KeyFileRefusedError, UntrustedError } from './errors.js';
+import { UntrustedError } from './errors.js';
 import type { LibraryHandle, NativeAddon } from './native.js';
-import { Status } from './status.js';
 
 /**
- * One platform's native HkdfGuard KMS library: hkdfguard_wrap_dek, hkdfguard_unwrap_dek,
- * hkdfguard_generate_and_wrap_dek and hkdfguard_open_file, identical in shape across platforms, as
- * are their status codes (see Status). Each call resolves to [status, written]; on a
- * buffer-too-small failure, written is the capacity needed.
+ * The function groups a loaded native library exports, found when it is bound. A group is present
+ * only when every function in it is; a call into a missing group returns Status.notSupported
+ * without reaching native code. The numbers are the .NET NativeCapabilities flags.
  */
-export interface KmsLibrary {
-  wrapDek(service: string, dek: Uint8Array, output: Uint8Array): Promise<[number, number]>;
-  unwrapDek(service: string, wrapped: Uint8Array, output: Uint8Array): Promise<[number, number]>;
-  generateAndWrapDek(service: string, output: Uint8Array): Promise<[number, number]>;
+export const NativeCapabilities = {
+  none: 0,
+  /** hkdfguard_encrypt and hkdfguard_decrypt (ADR-0003). */
+  aead: 1,
   /**
-   * hkdfguard_open_file: reads the key file at `path` into `output` still wrapped - it never unwraps
-   * or touches a KEK - after the library's checks on the file's path, owner, permissions, size and
-   * contents. Resolves to [status, bytes read]. Use {@link openKeyFile} rather than calling it directly.
+   * hkdfguard_open_secret_file and hkdfguard_unwrap_secret: Linux only. On macOS and Windows a
+   * certificate comes from the keychain or the certificate store, which need no password, so their
+   * libraries never export this group.
    */
-  openFile(path: string, output: Uint8Array): Promise<[number, number]>;
-  /** What a non-zero status means on this platform, or undefined if unknown. */
-  describeStatus(status: number): string | undefined;
+  secrets: 2,
+  /** hkdfguard_harden_process_with_flags. */
+  hardening: 4,
   /**
-   * hkdfguard_harden_process_with_flags, on every platform: makes this process's memory harder to
-   * recover - no crash dumps of its memory, and no debugger attach or memory reads by other
-   * processes of the same user. `flags` is a bitwise OR of the HARDEN_* flags, or 0. Returns
-   * Status.ok, Status.processHardeningFailed, or Status.invalidArgument for an unknown flag. Use
-   * hardenProcess (wrapper.ts) rather than calling it directly.
+   * hkdfguard_generate_and_wrap_dek, hkdfguard_encrypt_wrapped, hkdfguard_decrypt_wrapped and
+   * hkdfguard_wrapped_key_release (ADR-0005): native ephemeral keys.
    */
-  hardenProcess(flags: number): number;
-}
+  wrapped: 8,
+} as const;
+
+/** A bitwise OR of {@link NativeCapabilities} values. */
+export type NativeCapabilitySet = number;
+
+/** HKDFGUARD_WRAPPED_MAX_LEN: a buffer this size always holds a wrapped DEK. */
+export const WRAPPED_MAX_LENGTH = 284;
+
+/** HKDFGUARD_SECRET_MAX_LEN: the longest protected secret, in bytes. */
+export const SECRET_MAX_LENGTH = 256;
+
+/** HKDFGUARD_SECRET_NAME_MAX_LEN: the longest secret name, in bytes. */
+export const SECRET_NAME_MAX_LENGTH = 64;
+
+/** HKDFGUARD_SECRET_WRAPPED_MAX_LEN: a buffer this size always holds a protected-secret file's payload. */
+export const SECRET_WRAPPED_MAX_LENGTH = 510;
+
+/** HKDFGUARD_AEAD_MAX_PLAINTEXT_LEN: the largest plaintext encrypt takes. */
+export const AEAD_MAX_PLAINTEXT_LENGTH = 1_610_612_705;
 
 /**
  * hkdfguard_harden_process_with_flags' HKDFGUARD_HARDEN_REQUIRE_PROTECTED_SIGNATURE: fail unless no
@@ -37,79 +49,116 @@ export interface KmsLibrary {
  */
 export const HARDEN_REQUIRE_PROTECTED_SIGNATURE = 0x1;
 
+/** A native call's status and the count it reported (`*out_len`): [status, written]. */
+export type NativeCallResult = [status: number, written: number];
+
 /**
- * Reads a key file through the library's hkdfguard_open_file, returning exactly the bytes read -
- * still wrapped, ready for unwrap. The library refuses a file whose path, owner or permissions mean
- * another account could have replaced it, and one holding what looks like an unwrapped key - checks
- * only the platform can make - as well as one of the wrong size or format.
+ * One platform's verified, loaded native HkdfGuard library: every function, identical in shape
+ * across platforms, as are their status codes (see Status). The raw calls, with no checks of their
+ * own - NativeBinding (binding.ts) holds every call to its rules, and is the only caller.
  *
- * @throws InvalidArgumentError for an empty path, before any native call.
- * @throws KeyFileRefusedError for any refusal: its `code` is 'ENOENT', 'EACCES', 'EIO',
- *   ERR_HKDFGUARD_INVALID_KEY_FILE or ERR_HKDFGUARD_INVALID_ARGUMENT, and its message names the
- *   path, the native status and what it means.
+ * The in-memory calls are synchronous and work on the caller's buffers; the ones that can reach a
+ * KEK (generateAndWrapDek, the Async encrypts that open a session, releaseWrappedKey) run on libuv's
+ * thread pool over the add-on's own copies.
  */
-export async function openKeyFile(library: KmsLibrary, path: string): Promise<Uint8Array> {
-  if (typeof path !== 'string' || path === '') throw new InvalidArgumentError('A key file path is required.');
-  // Every platform's wrapped DEK (Windows 132, Linux 276, macOS 125 bytes) fits in
-  // MAX_WRAPPED_KEY_BYTES, so one buffer never needs the size probe.
-  const buffer = new Uint8Array(MAX_WRAPPED_KEY_BYTES);
-  const [status, read] = await library.openFile(path, buffer);
-  if (status !== Status.ok) throw new KeyFileRefusedError(path, status, library.describeStatus(status));
-  if (!Number.isInteger(read) || read <= 0 || read > buffer.length) {
-    throw new InvalidArgumentError(`Native KMS open-file for '${path}' reported ${read} bytes read into a ${buffer.length}-byte buffer.`);
-  }
-  return buffer.slice(0, read);
+export interface NativeLibrary {
+  /** The verified path the library was loaded from. */
+  readonly path: string;
+  /** Its version, major.minor.patch, where the platform records one. */
+  readonly version: string | undefined;
+  /** The function groups it exports: {@link NativeCapabilities}. */
+  readonly capabilities: NativeCapabilitySet;
+
+  encrypt(service: string, keyFilePath: string, algorithm: number, aad: Uint8Array, plaintext: Uint8Array, value: Uint8Array): NativeCallResult;
+  decrypt(service: string, keyFilePath: string, algorithm: number, aad: Uint8Array, value: Uint8Array, plaintext: Uint8Array): NativeCallResult;
+  encryptWrapped(service: string, payload: Uint8Array, algorithm: number, aad: Uint8Array, plaintext: Uint8Array, value: Uint8Array): NativeCallResult;
+  decryptWrapped(service: string, payload: Uint8Array, algorithm: number, aad: Uint8Array, value: Uint8Array, plaintext: Uint8Array): NativeCallResult;
+  openSecretFile(path: string, wrapped: Uint8Array): NativeCallResult;
+  unwrapSecret(service: string, secretName: string, wrapped: Uint8Array, secret: Uint8Array): NativeCallResult;
+
+  generateAndWrapDek(service: string, payload: Uint8Array): Promise<NativeCallResult>;
+  encryptAsync(service: string, keyFilePath: string, algorithm: number, aad: Uint8Array, plaintext: Uint8Array, value: Uint8Array): Promise<NativeCallResult>;
+  encryptWrappedAsync(service: string, payload: Uint8Array, algorithm: number, aad: Uint8Array, plaintext: Uint8Array, value: Uint8Array): Promise<NativeCallResult>;
+  /** hkdfguard_wrapped_key_release's status. */
+  releaseWrappedKey(service: string, payload: Uint8Array): Promise<number>;
+
+  /** hkdfguard_harden_process_with_flags' status. */
+  hardenProcess(flags: number): number;
+
+  /** What a non-zero status means on this platform, or undefined if unknown. */
+  describeStatus(status: number): string | undefined;
 }
 
-/** The largest wrapped DEK on any platform, rounded up: a buffer this size holds any key file or wrapped payload. */
-export const MAX_WRAPPED_KEY_BYTES = 512;
-
 /** A verified, loaded library, called through the add-on. */
-export class NativeKmsLibrary implements KmsLibrary {
+export class BoundNativeLibrary implements NativeLibrary {
   private constructor(
     private readonly native: NativeAddon,
     private readonly handle: LibraryHandle,
+    readonly path: string,
+    readonly version: string | undefined,
+    readonly capabilities: NativeCapabilitySet,
     private readonly descriptions: ReadonlyMap<number, string>,
   ) {}
 
   /**
-   * Binds the KMS exports of a loaded, verified library - every platform's has the three DEK calls,
-   * hkdfguard_open_file and hkdfguard_harden_process_with_flags.
+   * Binds the exports of a loaded, verified library, recording the function groups it has. A
+   * library with none of them is not the HkdfGuard library at all, and is refused.
    */
-  static bind(native: NativeAddon, handle: LibraryHandle, path: string, descriptions: ReadonlyMap<number, string>): NativeKmsLibrary {
-    const missing = native.bind(handle);
-    if (missing.length > 0) {
-      throw new UntrustedError(`'${path}' has no '${missing[0]}' export; it is not the HkdfGuard native library.`);
+  static bind(native: NativeAddon, handle: LibraryHandle, path: string, version: string | undefined,
+    descriptions: ReadonlyMap<number, string>): BoundNativeLibrary {
+    const capabilities = native.bind(handle);
+    if (capabilities === NativeCapabilities.none) {
+      throw new UntrustedError(`'${path}' exports none of the HkdfGuard functions; it is not the HkdfGuard native library.`);
     }
-    return new NativeKmsLibrary(native, handle, descriptions);
+    return new BoundNativeLibrary(native, handle, path, version, capabilities, descriptions);
   }
 
-  wrapDek(service: string, dek: Uint8Array, output: Uint8Array): Promise<[number, number]> {
-    return this.native.wrapDek(this.handle, service, dek, output);
+  encrypt(service: string, keyFilePath: string, algorithm: number, aad: Uint8Array, plaintext: Uint8Array, value: Uint8Array): NativeCallResult {
+    return this.native.encrypt(this.handle, service, keyFilePath, algorithm, aad, plaintext, value);
   }
 
-  unwrapDek(service: string, wrapped: Uint8Array, output: Uint8Array): Promise<[number, number]> {
-    return this.native.unwrapDek(this.handle, service, wrapped, output);
+  decrypt(service: string, keyFilePath: string, algorithm: number, aad: Uint8Array, value: Uint8Array, plaintext: Uint8Array): NativeCallResult {
+    return this.native.decrypt(this.handle, service, keyFilePath, algorithm, aad, value, plaintext);
   }
 
-  generateAndWrapDek(service: string, output: Uint8Array): Promise<[number, number]> {
-    return this.native.generateAndWrapDek(this.handle, service, output);
+  encryptWrapped(service: string, payload: Uint8Array, algorithm: number, aad: Uint8Array, plaintext: Uint8Array, value: Uint8Array): NativeCallResult {
+    return this.native.encryptWrapped(this.handle, service, payload, algorithm, aad, plaintext, value);
   }
 
-  openFile(path: string, output: Uint8Array): Promise<[number, number]> {
-    return this.native.openFile(this.handle, path, output);
+  decryptWrapped(service: string, payload: Uint8Array, algorithm: number, aad: Uint8Array, value: Uint8Array, plaintext: Uint8Array): NativeCallResult {
+    return this.native.decryptWrapped(this.handle, service, payload, algorithm, aad, value, plaintext);
   }
 
-  describeStatus(status: number): string | undefined {
-    return this.descriptions.get(status);
+  openSecretFile(path: string, wrapped: Uint8Array): NativeCallResult {
+    return this.native.openSecretFile(this.handle, path, wrapped);
+  }
+
+  unwrapSecret(service: string, secretName: string, wrapped: Uint8Array, secret: Uint8Array): NativeCallResult {
+    return this.native.unwrapSecret(this.handle, service, secretName, wrapped, secret);
+  }
+
+  generateAndWrapDek(service: string, payload: Uint8Array): Promise<NativeCallResult> {
+    return this.native.generateAndWrapDek(this.handle, service, payload);
+  }
+
+  encryptAsync(service: string, keyFilePath: string, algorithm: number, aad: Uint8Array, plaintext: Uint8Array, value: Uint8Array): Promise<NativeCallResult> {
+    return this.native.encryptAsync(this.handle, service, keyFilePath, algorithm, aad, plaintext, value);
+  }
+
+  encryptWrappedAsync(service: string, payload: Uint8Array, algorithm: number, aad: Uint8Array, plaintext: Uint8Array, value: Uint8Array): Promise<NativeCallResult> {
+    return this.native.encryptWrappedAsync(this.handle, service, payload, algorithm, aad, plaintext, value);
+  }
+
+  async releaseWrappedKey(service: string, payload: Uint8Array): Promise<number> {
+    const [status] = await this.native.releaseWrappedKey(this.handle, service, payload);
+    return status;
   }
 
   hardenProcess(flags: number): number {
     return this.native.hardenProcess(this.handle, flags);
   }
 
-  /** hkdfguard_kek_exists: [status, exists], or undefined when the library has no such export. @internal For the tests. */
-  kekExists(service: string): [number, boolean] | undefined {
-    return this.native.kekExists(this.handle, service) ?? undefined;
+  describeStatus(status: number): string | undefined {
+    return this.descriptions.get(status);
   }
 }

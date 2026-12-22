@@ -69,17 +69,13 @@ export const Status = {
   memoryProtectionFailed: -118,
   keyRotationRequired: -119,
   payloadExpired: -120,
-} as const;
 
-/**
- * HKDFGUARD_WRAPPED_MAX_LEN on each platform: the length of every wrapped DEK, and so of every key
- * file hkdfguard_open_file accepts. Each fits in MAX_WRAPPED_KEY_BYTES (library.ts).
- */
-export const WRAPPED_DEK_LENGTHS: Readonly<Record<'win32' | 'linux' | 'darwin', number>> = {
-  win32: 132,
-  linux: 276,
-  darwin: 125,
-};
+  /**
+   * Not a native code: this port's answer for a call into a function group the loaded library
+   * doesn't export (see NativeCapabilities). No native code was called. The .NET NotSupported value.
+   */
+  notSupported: -2147483648,
+} as const;
 
 /** What each code means on every platform. */
 export const sharedStatusDescriptions: ReadonlyMap<number, string> = new Map([
@@ -91,7 +87,7 @@ export const sharedStatusDescriptions: ReadonlyMap<number, string> = new Map([
   [Status.internalError, 'an unexpected internal failure in the native library'],
   [Status.invalidServiceName, "the service name is null, empty, too long, or has a character other than an ASCII letter, digit or '.'"],
   [Status.policyInvalid, "the machine's HkdfGuard policy is invalid"],
-  [Status.payloadMalformed, 'the wrapped payload is not a valid wrapped DEK'],
+  [Status.payloadMalformed, "the wrapped payload is not a valid wrapped DEK; a file written by an hkdfguard build before 0.9.4's payload change must be wrapped again"],
   [Status.payloadAuthFailed, 'AES-GCM authentication failed: the wrapped payload was altered'],
   [Status.payloadUnsupported, "the wrapped payload's version or suite is not one this native library understands"],
   [Status.payloadVersionRefused, "the wrapped payload's version is one this native library understands, but this host's policy does not use"],
@@ -103,10 +99,10 @@ export const sharedStatusDescriptions: ReadonlyMap<number, string> = new Map([
   [Status.fileNotFound, 'the key file, or a folder in its path, does not exist'],
   [Status.fileAccessDenied, 'this account may not read the key file'],
   [Status.fileIo, 'the key file is not a regular file, is in use by a writer, or could not be read'],
-  [Status.fileTooShort, 'the key file is shorter than a wrapped DEK'],
+  [Status.fileTooShort, "the key file is shorter than a wrapped DEK; a file written by an hkdfguard build before 0.9.4's payload change (8 bytes shorter) must be wrapped again"],
   [Status.fileTooLong, 'the key file is longer than a wrapped DEK'],
   [Status.filePlaintextKey, 'the key file holds what looks like an UNWRAPPED key (32 raw bytes, optionally followed by one line ending (LF or CRLF), or its hex or base64): treat it as a key exposure'],
-  [Status.fileMalformed, 'the key file is the right size, but is not a valid wrapped DEK'],
+  [Status.fileMalformed, "the key file is the right size, but is not a valid wrapped DEK; a file written by an hkdfguard build before 0.9.4's payload change must be wrapped again"],
   [Status.fileUntrusted, "the key file's path is not trusted: a link or reparse point, a short or network path, or a file or folder another account could replace"],
   [Status.winGroupInvalid, 'an HKLM\\Software\\Policies\\HkdfGuard\\KeyUseGroups entry is unresolvable, not a group, not host-local, or over-broad'],
   [Status.linuxGroupInvalid, "a deployer group (deployer_groups in the policy, or hkdfguard-deployers) doesn't exist, is over-broad, or can't be looked up; every key-file read fails until it is fixed"],
@@ -124,6 +120,7 @@ export const sharedStatusDescriptions: ReadonlyMap<number, string> = new Map([
   [Status.ciphertextAuthFailed, 'authentication failed: the value was altered or truncated, its AAD differs, or it was encrypted under another algorithm or key'],
   [Status.memoryProtectionFailed, 'key memory could not be locked or isolated, and the policy requires it (require_locked_memory, use_secretmem)'],
   [Status.keyRotationRequired, "the key is older than the policy's encrypt_max_age_seconds: encrypt with a new key; decryption still works"],
+  [Status.notSupported, 'the installed native library lacks the functions this call needs: it is older than 0.9.4, or broken; install 0.9.4 or later (protected-secret files are Linux only)'],
   [Status.payloadExpired, "the key is older than the policy's max_age_seconds, or is dated in the future while an age limit is set, and can't be used"],
 ]);
 
@@ -142,6 +139,7 @@ export const windowsStatusDescriptions: ReadonlyMap<number, string> = withHints(
   [Status.kekAccessDenied, 'the KEK exists, but this account is not authorized to use it (or, for a new KEK, the process is not elevated); add it to the HkdfGuardUsers group or a KeyUseGroups group'],
   [Status.kekInvalid, "the existing KEK's ACL is missing, lacks SYSTEM/Administrators, or grants an over-broad principal"],
   [Status.processHardeningFailed, 'process hardening failed: the crash-report heap exclusion or the process and thread access lists could not be set, or (with requireProtectedSignature) the process could not be closed to its own user'],
+  [Status.fileOutsideRoots, 'the file is not beneath a folder the native policy allows key files in (KeyRootPaths under HKLM\\Software\\Policies\\HkdfGuard; by default %SystemDrive%\\HkdfGuardKeys), so it was not opened; move it there, or list its folder in the policy'],
 ]);
 
 /** Linux libhkdfguard.so.1. */
@@ -152,6 +150,7 @@ export const linuxStatusDescriptions: ReadonlyMap<number, string> = withHints([
   [Status.kekNotFound, 'no KEK is provisioned for this service; run hkdfguard provision'],
   [Status.kekFingerprintMismatch, "the payload was wrapped under a different KEK than this service's current one: another service, or the KEK or TPM derivation secret has changed"],
   [Status.processHardeningFailed, 'process hardening failed: core dumps or ptrace access could not be disabled'],
+  [Status.fileOutsideRoots, 'the file is not beneath a folder the native policy allows key files in ([key_files] roots; by default /etc/hkdfguard/keys and /var/lib/hkdfguard/keys), so it was not opened; move it there, or list its folder in the policy'],
 ]);
 
 /** macOS libhkdfguard.dylib. */
@@ -163,4 +162,5 @@ export const macStatusDescriptions: ReadonlyMap<number, string> = withHints([
   [Status.kekAccessDenied, "the keychain denied access: it is locked, there is no session to prompt in, or this process isn't allowed"],
   [Status.kekInvalid, "the keychain item for this service can't be reconstructed into a key"],
   [Status.processHardeningFailed, "process hardening failed: core dumps or debugger attachment could not be denied, or (with requireProtectedSignature) the host executable's code signature still allows it - it needs the Hardened Runtime, without get-task-allow or DYLD_* entitlements"],
+  [Status.fileOutsideRoots, 'the file is not beneath a folder the native policy allows key files in (KeyFileRoots; by default /Library/Application Support/HkdfGuard/keys, and ~/.hkdfguard when no policy is installed), so it was not opened; move it there, or list its folder in the policy'],
 ]);

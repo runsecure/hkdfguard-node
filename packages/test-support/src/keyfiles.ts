@@ -4,8 +4,9 @@ import { dirname, isAbsolute, join } from 'node:path';
 import type { TestContext } from 'node:test';
 
 /*
- * Where the tests write the key files the real native library reads (hkdfguard_open_file, through
- * NativeKeyWrapperV1.readKeyFile) or the hkdfguard CLI writes.
+ * Where the tests write the files the managed trusted-file checks read (secrets files, certificates)
+ * and that must pass the same directory rules the native library applies. Key files the native
+ * library itself reads must also lie beneath its key file roots: nativekeyfiles.ts has those.
  *
  * - Windows: a fresh folder under the temp folder, by its long path. hkdfguard_open_file refuses an
  *   8.3 short name anywhere in a path, and Windows can hand out %TEMP% in short form

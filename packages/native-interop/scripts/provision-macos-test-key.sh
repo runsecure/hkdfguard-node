@@ -14,17 +14,23 @@
 # Run it as the account that runs the tests, never with sudo: in the native library's legacy
 # keychain mode the KEK lives in the login keychain of whoever provisions it.
 #
-# Then, from the repository root, the native tests - the key wrapper's own and the end-to-end
-# ones - find the service by themselves:
+# Then, from the repository root, the native tests - native-interop's, the native crypto
+# provider's and the end-to-end ones - find the service by themselves:
 #
-#   npm test --workspace packages/keywrapping-native-v1 --workspace packages/integration
+#   npm test --workspace packages/native-interop --workspace packages/native --workspace packages/integration
+#
+# Their key files go in private folders inside ~/.hkdfguard/node-tests, created on first use: with no
+# policy installed (development mode) the library reads key files beneath ~/.hkdfguard. A Mac with a
+# policy installed must list ~/.hkdfguard in KeyFileRoots, or the key file tests fail with
+# FileOutsideRoots (-40). Add HKDFGUARD_TEST_KEY_FILE_ROOTS=1 to also test that a key file outside
+# the roots is refused.
 #
 # The KEK's keychain item names the binary that created it (this tool) on its access list, so the
 # first native call from each node executable (a new Node.js version is a new one) is answered with
 # a keychain dialog: click "Always Allow". From a session with no UI (ssh, a CI agent) the library reports
 # kekAccessDenied (-18) instead, so run the tests from a logged-in session.
 #
-# Usage (from packages/keywrapping-native-v1):
+# Usage (from packages/native-interop):
 #   scripts/provision-macos-test-key.sh            # provision
 #   scripts/provision-macos-test-key.sh --remove   # retire the test KEK, by the fingerprint status reports
 #
@@ -97,7 +103,7 @@ cat <<EOT
 
 Done. Run the native integration tests from the hkdfguard-node repository root; they find ${SERVICE} by themselves:
 
-  npm test --workspace packages/keywrapping-native-v1 --workspace packages/integration
+  npm test --workspace packages/native-interop --workspace packages/native --workspace packages/integration
 
 The first native call from each node executable shows a keychain dialog: click "Always Allow".
 EOT

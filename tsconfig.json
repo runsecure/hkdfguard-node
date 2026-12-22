@@ -17,6 +17,9 @@
       "path": "packages/native-interop"
     },
     {
+      "path": "packages/native"
+    },
+    {
       "path": "packages/integration-hashicorpvault"
     },
     {

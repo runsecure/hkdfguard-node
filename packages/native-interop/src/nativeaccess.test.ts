@@ -15,10 +15,10 @@ import { awaitNativeAccess, probeNativeAccess } from '@runsecure/hkdfguard-test-
 const directory = mkdtempSync(join(tmpdir(), 'hkdfguard-access-'));
 after(() => rmSync(directory, { recursive: true, force: true }));
 
-/** A stand-in entry module whose generateAndWrap runs `body`. */
+/** A stand-in entry module whose HkdfGuardNative.generateAndWrapDek runs `body`. */
 function standIn(name: string, body: string): string {
   const path = join(directory, `${name}.js`);
-  writeFileSync(path, `exports.NativeKeyWrapperV1 = { create: (service) => ({ generateAndWrap: (output) => { ${body} } }) };\n`);
+  writeFileSync(path, `exports.HkdfGuardNative = { generateAndWrapDek: (service, output) => { ${body} } };\n`);
   return path;
 }
 

@@ -1,7 +1,7 @@
 import { HkdfGuardError } from '@runsecure/hkdfguard-abstractions';
 import { Status } from './status.js';
 
-/** The native KMS library is not installed at any location it is loaded from. */
+/** The native HkdfGuard library is not installed at any location it is loaded from. */
 export class NotInstalledError extends HkdfGuardError {
   constructor(message: string) {
     super('ERR_HKDFGUARD_NATIVE_NOT_INSTALLED', message);
@@ -34,7 +34,7 @@ export class UnsupportedPlatformError extends HkdfGuardError {
  */
 export class StatusError extends HkdfGuardError {
   constructor(
-    /** "wrap", "unwrap", "generate-and-wrap", or "process hardening". */
+    /** What was being done: "process hardening", say. */
     readonly operation: string,
     /** The service name the operation ran under; undefined for process hardening. */
     readonly service: string | undefined,
@@ -44,48 +44,64 @@ export class StatusError extends HkdfGuardError {
     const meaning = description === undefined ? '' : ` (${description})`;
     super('ERR_HKDFGUARD_NATIVE_STATUS', service === undefined
       ? `Native ${operation} failed with status ${status}${meaning}.`
-      : `Native KMS ${operation} failed for service '${service}' with status ${status}${meaning}.`);
+      : `Native ${operation} failed for service '${service}' with status ${status}${meaning}.`);
   }
 }
 
 /**
- * The `code` a key-file refusal carries, chosen as Node's fs errors would report the same problem,
- * and as KeyWrapper.readKeyFile documents: 'ENOENT' for a missing
- * file or folder, 'EACCES' for a file this account may not read or whose path is not trusted,
+ * The native library broke its own contract: a call that succeeded reported writing more than the
+ * buffer it was given, or less than nothing. The output was zeroed and the result discarded.
+ */
+export class NativeContractError extends HkdfGuardError {
+  constructor(message: string) {
+    super('ERR_HKDFGUARD_NATIVE_CONTRACT', message);
+  }
+}
+
+/**
+ * The `code` a refused key file or protected-secret file carries, chosen as Node's fs errors would
+ * report the same problem: 'ENOENT' for a missing file or folder, 'EACCES' for a file this account
+ * may not read, whose path is not trusted, or that lies outside the policy's key file roots,
  * ERR_HKDFGUARD_INVALID_KEY_FILE for a file of the wrong size, one holding what looks like an
- * unwrapped key, or one that is not a wrapped DEK, ERR_HKDFGUARD_INVALID_ARGUMENT for a path the
- * library rejects as an argument, and 'EIO' for anything else.
+ * unwrapped key, or one that is not a wrapped payload, and 'EIO' for anything else.
  */
 export function keyFileErrorCode(status: number): string {
   switch (status) {
     case Status.fileNotFound: return 'ENOENT';
     case Status.fileAccessDenied:
-    case Status.fileUntrusted: return 'EACCES';
+    case Status.fileUntrusted:
+    case Status.fileOutsideRoots: return 'EACCES';
     case Status.fileTooShort:
     case Status.fileTooLong:
     case Status.filePlaintextKey:
     case Status.fileMalformed: return INVALID_KEY_FILE;
-    case Status.invalidArgument: return 'ERR_HKDFGUARD_INVALID_ARGUMENT';
     default: return 'EIO';
   }
 }
 
-/** The code the managed key-file read gives an empty or oversized file; shared so both reads agree. */
+/** The code of a key file the native library refused as not a valid key file. */
 export const INVALID_KEY_FILE = 'ERR_HKDFGUARD_INVALID_KEY_FILE';
 
+/** Whether `status` is one of the native library's file statuses (hkdfguard_open_file's, -32..-40). */
+export function isFileStatus(status: number): boolean {
+  return status <= Status.fileNotFound && status >= Status.fileOutsideRoots;
+}
+
 /**
- * A key file the native library's hkdfguard_open_file refused. `code` follows Node's fs errors (see
- * {@link keyFileErrorCode}); `status` and `description` are the native status and its meaning.
+ * A key file or protected-secret file the native library refused. `code` follows Node's fs errors
+ * (see {@link keyFileErrorCode}); `status` and `description` are the native status and its meaning.
+ * Only the native library ever reads such a file: this process handles its path as a string.
  */
 export class KeyFileRefusedError extends HkdfGuardError {
   constructor(
-    /** The key file's path, as given. */
+    /** The file's path, as given. */
     readonly path: string,
     readonly status: number,
     readonly description: string | undefined,
+    message?: string,
   ) {
     super(keyFileErrorCode(status),
-      `Key file '${path}' was refused by the native library with status ${status} (${description ?? 'unknown status'}).`);
+      message ?? `Key file '${path}' was refused by the native library with status ${status} (${description ?? 'unknown status'}).`);
   }
 }
 

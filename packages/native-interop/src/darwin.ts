@@ -1,9 +1,9 @@
 import { closeSync, lstatSync, openSync, readSync } from 'node:fs';
 import { constants } from 'node:os';
 import { UntrustedError } from './errors.js';
-import { NativeKmsLibrary } from './library.js';
+import { BoundNativeLibrary } from './library.js';
 import {
-  MAC_VERSION_READ_LIMIT, macChoosePath, macHomeFromAccount, macRefuseShadowing, macRequireMinimumVersion, macRequireSupportedPlatform,
+  MAC_VERSION_READ_LIMIT, macChoosePath, macDylibCurrentVersion, macFormatVersion, macHomeFromAccount, macRefuseShadowing, macRequireMinimumVersion, macRequireSupportedPlatform,
   macVerifyLoadedImage, macVerifyLocation, macVerifySignature, PROBE_EXPORT,
 } from './macpolicy.js';
 import { nativeAddon } from './native.js';
@@ -39,7 +39,7 @@ function lstatStatus(path: string): FileStatus {
  * Verifies and loads the macOS native KMS library (see macpolicy.ts): the system install, or - only
  * when `allowUserInstall` (allowMacUserInstall) - the per-user one.
  */
-export function loadDarwinLibrary(allowUserInstall: boolean): NativeKmsLibrary {
+export function loadDarwinLibrary(allowUserInstall: boolean): BoundNativeLibrary {
   const native = nativeAddon();
   macRequireSupportedPlatform(process.arch, native.productVersion!());
 
@@ -48,7 +48,9 @@ export function loadDarwinLibrary(allowUserInstall: boolean): NativeKmsLibrary {
   const { path, isSystem } = macChoosePath(unixProbe, macHomeFromAccount(native.accountHome!()), allowUserInstall);
   macVerifyLocation(path, lstatStatus, isSystem ? [0] : [0, process.geteuid!()]);
   macVerifySignature(path, native.checkCodeSignature!);
-  macRequireMinimumVersion(path, readStart(path));
+  const start = readStart(path);
+  macRequireMinimumVersion(path, start);
+  const version = macFormatVersion(macDylibCurrentVersion(start));
   macRefuseShadowing((name) => process.env[name]);
 
   // dyld may still map a different file than the path asks for, so the loaded image is checked and,
@@ -61,7 +63,7 @@ export function loadDarwinLibrary(allowUserInstall: boolean): NativeKmsLibrary {
   }
   try {
     macVerifyLoadedImage(path, native.symbolImagePath!(handle, PROBE_EXPORT));
-    return NativeKmsLibrary.bind(native, handle, path, macStatusDescriptions);
+    return BoundNativeLibrary.bind(native, handle, path, version, macStatusDescriptions);
   } catch (error) {
     native.unload(handle);
     throw error;

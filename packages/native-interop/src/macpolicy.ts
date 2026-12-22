@@ -55,14 +55,15 @@ export const MAC_CODE_REQUIREMENT = 'identifier "libhkdfguard" and anchor apple 
 export const MAC_MINIMUM_MAJOR_VERSION = 13;
 
 /** An export every genuine build has; its address tells dladdr which file was loaded. */
-export const PROBE_EXPORT = 'hkdfguard_wrap_dek';
+export const PROBE_EXPORT = 'hkdfguard_encrypt';
 
 /**
  * The oldest native library release this package loads, in Mach-O's packed form
- * (major << 16 | minor << 8 | patch): 0.9.2. A release that fixes a security problem in the library
- * raises it, so an older, genuinely signed copy can't be put back in its place.
+ * (major << 16 | minor << 8 | patch): 0.9.4, the first with native encrypt and decrypt, wrapped-key
+ * sessions and the current wrapped-payload format. A release that fixes a security problem in the
+ * library raises it, so an older, genuinely signed copy can't be put back in its place.
  */
-export const MAC_MINIMUM_LIBRARY_VERSION = macPackVersion(0, 9, 2);
+export const MAC_MINIMUM_LIBRARY_VERSION = macPackVersion(0, 9, 4);
 /** How much of the file is read to find its version. */
 export const MAC_VERSION_READ_LIMIT = 64 * 1024;
 

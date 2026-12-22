@@ -6,7 +6,7 @@ import { createInterface, type Interface } from 'node:readline';
 import { describe, it, type TestContext } from 'node:test';
 import { NotInstalledError, UnsupportedPlatformError } from './errors.js';
 import { hostLibrary } from './host.js';
-import { hardenProcess } from './wrapper.js';
+import { hardenProcess } from './hardening.js';
 
 /*
  * hardenProcess against the real native library, hardening this very test process - so these tests
@@ -16,7 +16,7 @@ import { hardenProcess } from './wrapper.js';
  *
  *   HKDFGUARD_TEST_PROCESS_HARDENING=1 node --test-name-pattern="<test name>" dist/hardening.test.js
  *
- * The unit tests of the option handling, flags and error messages are in wrapper.test.ts.
+ * The unit tests of the option handling, flags and error messages are in binding.test.ts.
  */
 
 const VARIABLE = 'HKDFGUARD_TEST_PROCESS_HARDENING';

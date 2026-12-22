@@ -236,6 +236,6 @@ describe('macOS code signature and dyld', () => {
     macVerifyLoadedImage(MAC_SYSTEM_PATH, MAC_SYSTEM_PATH);
     untrusted(() => macVerifyLoadedImage(MAC_SYSTEM_PATH, '/tmp/decoy/libhkdfguard.dylib'), '/tmp/decoy/libhkdfguard.dylib', MAC_SYSTEM_PATH, 'unloaded');
     untrusted(() => macVerifyLoadedImage(MAC_SYSTEM_PATH, null), PROBE_EXPORT);
-    assert.equal(PROBE_EXPORT, 'hkdfguard_wrap_dek');
+    assert.equal(PROBE_EXPORT, 'hkdfguard_encrypt');
   });
 });

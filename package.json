@@ -10,6 +10,7 @@
     "packages/securefile",
     "packages/cryptoprovider-managed",
     "packages/native-interop",
+    "packages/native",
     "packages/integration-hashicorpvault",
     "packages/dek",
     "packages/cache",

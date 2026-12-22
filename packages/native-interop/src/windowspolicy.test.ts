@@ -129,14 +129,14 @@ describe('winRevocationDecision', () => {
 
 describe('winRequireMinimumVersion', () => {
   it('accepts the minimum or later', () => {
-    assert.deepEqual(WIN_MINIMUM_LIBRARY_VERSION, [0, 9, 2]);
-    for (const version of [[0, 9, 2], [0, 9, 3], [0, 10, 0], [1, 0, 0]] as const) {
+    assert.deepEqual(WIN_MINIMUM_LIBRARY_VERSION, [0, 9, 4]);
+    for (const version of [[0, 9, 4], [0, 9, 5], [0, 10, 0], [1, 0, 0]] as const) {
       assert.doesNotThrow(() => winRequireMinimumVersion('test', version), version.join('.'));
     }
   });
 
   it('refuses an older version, or none at all', () => {
-    for (const version of [[0, 9, 1], [0, 9, 0], [0, 8, 65535], [0, 0, 0]] as const) {
+    for (const version of [[0, 9, 3], [0, 9, 2], [0, 9, 0], [0, 8, 65535], [0, 0, 0]] as const) {
       assert.throws(() => winRequireMinimumVersion('test', version), (e: unknown) => e instanceof UntrustedError && e.message.includes('older than the minimum'), version.join('.'));
     }
     assert.throws(() => winRequireMinimumVersion('test', null), (e: unknown) => e instanceof UntrustedError && e.message.includes('no readable version resource'));

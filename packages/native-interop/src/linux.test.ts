@@ -4,14 +4,17 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { describe, it, type TestContext } from 'node:test';
-import { isValidServiceName, isZero, MAX_SERVICE_NAME_LENGTH } from '@runsecure/hkdfguard-abstractions';
-import { MAX_WRAPPED_KEY_BYTES } from './library.js';
-import { keyFileDirectory, linuxKeyFileRoot, untrustedDirectoryChain } from '@runsecure/hkdfguard-test-support';
+import { createDecipheriv, randomBytes } from 'node:crypto';
+import { AeadAlgorithm, aeadValueLength, isValidServiceName, isZero, MAX_SERVICE_NAME_LENGTH } from '@runsecure/hkdfguard-abstractions';
+import {
+  keyFileDirectory, linuxKeyFileRoot, nativeKeyFileDirectory, untrustedDirectoryChain, wrapDekWithTool, writeNativeKeyFile,
+} from '@runsecure/hkdfguard-test-support';
 import { unixProbe } from './darwin.js';
 import { elfReadInterpreterFile, elfReadNeededFile } from './elf.js';
-import { INVALID_KEY_FILE, KeyFileRefusedError, NotInstalledError, StatusError, UntrustedError } from './errors.js';
+import { NotInstalledError, UntrustedError } from './errors.js';
+import { HkdfGuardNative } from './hkdfguardnative.js';
 import { hostLibrary } from './host.js';
-import type { KmsLibrary } from './library.js';
+import { WRAPPED_MAX_LENGTH } from './library.js';
 import { linuxListDependencies, linuxReadLink, linuxStatus, linuxTrustedFile, linuxVerifyBeforeLoading } from './linux.js';
 import {
   ENV_AUDIT, ENV_LIBRARY_PATH, ENV_PRELOAD, linuxParseListing, linuxReadEnvironment, linuxResolveTrusted, linuxVerifyDependencies,
@@ -21,8 +24,7 @@ import { PROBE_EXPORT } from './macpolicy.js';
 import { nativeAddon } from './native.js';
 import { Status } from './status.js';
 import { ENOENT, FileType } from './unixpath.js';
-import { DEK_LENGTH, NativeKeyWrapperV1 } from './wrapper.js';
-import { installedLinuxLibraryPath, provisionedWrapper, randomDek } from './installed.test-support.js';
+import { installedLinuxLibraryPath, newKeyFile, newPayload, provisionedService } from './installed.test-support.js';
 import { TEST_OTHER_SERVICE_VARIABLE, UNPROVISIONED_SERVICE_NAME } from './testservices.test-support.js';
 
 /*
@@ -32,17 +34,13 @@ import { TEST_OTHER_SERVICE_VARIABLE, UNPROVISIONED_SERVICE_NAME } from './tests
  *
  *   sudo scripts/provision-linux-test-key.sh
  *   HKDFGUARD_TEST_SERVICE=com.hkdfguard.integration.test.221 \
- *   npm test --workspace packages/keywrapping-native-v1
+ *   npm test --workspace packages/native-interop
  *
  * native.test.ts covers what every platform shares; these pin down the exact Linux status codes,
- * the native library's own input checks (which the wrapper's validation normally keeps it from
- * seeing), what a failed unwrap leaves in the caller's buffer, and the deployment path through
+ * the native library's own input checks (which the binding's validation normally keeps it from
+ * seeing), the key file checks beneath the key file roots, and the deployment path through
  * hkdfguard. The ports of the .NET LinuxNativeLibraryLoaderSystemTests and
  * LinuxNativeIntegrationTests, and the Go TestLinuxSystem_* and TestLinuxNative_* tests.
- *
- * The add-on hands the library its own zeroed output buffer and copies a result back only on
- * success, so the library's own zeroing of a failed unwrap can't be seen from here; what the
- * caller's buffer holds afterwards is checked through NativeKeyWrapperV1.unwrap, which zeroes it.
  */
 
 const POLICY_PATH = '/etc/hkdfguard/policy.toml';
@@ -66,9 +64,7 @@ interface Needs {
 }
 
 interface Provisioned {
-  library: KmsLibrary;
   service: string;
-  wrapper: NativeKeyWrapperV1;
 }
 
 /**
@@ -77,8 +73,8 @@ interface Provisioned {
  */
 async function provisioned(t: TestContext, needs: Needs = {}): Promise<Provisioned | undefined> {
   if (installedPath(t) === undefined) return undefined;
-  const wrapper = await provisionedWrapper(t);
-  if (wrapper === undefined) return undefined;
+  const service = await provisionedService(t);
+  if (service === undefined) return undefined;
   if (needs.otherService && !process.env[TEST_OTHER_SERVICE_VARIABLE]) {
     t.skip(`Set ${TEST_OTHER_SERVICE_VARIABLE} to a second provisioned service.`);
     return undefined;
@@ -91,7 +87,7 @@ async function provisioned(t: TestContext, needs: Needs = {}): Promise<Provision
     t.skip(`${CLI} is not installed (the hkdfguard package).`);
     return undefined;
   }
-  return { library: hostLibrary(), service: wrapper.serviceName, wrapper };
+  return { service };
 }
 
 function policyRequiresPinnedNames(): boolean {
@@ -102,17 +98,23 @@ function policyRequiresPinnedNames(): boolean {
   }
 }
 
-/** `actual` is `expected`, and the binding describes it. */
-function assertStatus(library: KmsLibrary, expected: number, actual: number, message?: string): void {
-  assert.equal(actual, expected, `${message === undefined ? '' : `${message}: `}status ${actual} (${library.describeStatus(actual)}), want ${expected} (${library.describeStatus(expected)})`);
-  assert.notEqual(library.describeStatus(actual), undefined, `status ${actual} has no description`);
+/** `actual` is `expected`, and the library describes it. */
+function assertStatus(expected: number, actual: number, message?: string): void {
+  assert.equal(actual, expected, `${message === undefined ? '' : `${message}: `}status ${actual} (${HkdfGuardNative.describe(actual)}), want ${expected} (${HkdfGuardNative.describe(expected)})`);
+  assert.notEqual(HkdfGuardNative.describe(actual), undefined, `status ${actual} has no description`);
 }
 
-async function wrap(p: Provisioned, dek: Uint8Array): Promise<Uint8Array> {
-  const buffer = new Uint8Array(MAX_WRAPPED_KEY_BYTES);
-  const [status, written] = await p.library.wrapDek(p.service, dek, buffer);
-  assertStatus(p.library, Status.ok, status, 'wrap');
-  return buffer.slice(0, written);
+/** The status of encrypting an empty plaintext with the wrapped key, its value buffer checked for zeroing on failure. */
+function encryptWrappedStatus(service: string, payload: Uint8Array): number {
+  const value = filled(0xaa, 41);
+  const [status] = HkdfGuardNative.encryptWrapped(service, payload, AeadAlgorithm.Aes256Gcm, undefined, new Uint8Array(0), value);
+  if (status !== Status.ok) assert.ok(isZero(value), 'the value buffer was not zeroed');
+  return status;
+}
+
+/** The status of the session-opening probe for a key file. */
+function probe(service: string, path: string): number {
+  return HkdfGuardNative.encrypt(service, path, AeadAlgorithm.Aes256Gcm, undefined, new Uint8Array(0), new Uint8Array(41))[0];
 }
 
 const filled = (value: number, length: number) => new Uint8Array(length).fill(value);
@@ -225,9 +227,9 @@ describe('the Linux loader against the real system', { skip: process.platform !=
     const library = hostLibrary(); // installed: a failure here fails the test
     assert.equal(hostLibrary(), library); // once per process
 
-    // Through the binding: a wrap for a service nobody provisioned. Whatever this host's providers
-    // say, the answer is a status code the binding can describe.
-    const [status] = await library.wrapDek('hkdfguard.loadertest.unprovisioned', new Uint8Array(DEK_LENGTH), new Uint8Array(MAX_WRAPPED_KEY_BYTES));
+    // Through the binding: a generate for a service nobody provisioned. Whatever this host's
+    // providers say, the answer is a status code the binding can describe.
+    const [status] = await library.generateAndWrapDek('hkdfguard.loadertest.unprovisioned', new Uint8Array(WRAPPED_MAX_LENGTH));
     assert.ok(status === Status.ok || library.describeStatus(status) !== undefined, `undescribed status ${status}`);
 
     // What the dynamic linker mapped is the verified file, and every dependency it pulled in came
@@ -324,131 +326,88 @@ describe("the Linux dynamic linker's list mode, before loading", { skip: process
 });
 
 describe('the Linux native library against a provisioned service', { skip: process.platform !== 'linux' && 'Linux only' }, () => {
-  it('round-trips a wrapped DEK that fits the key-file limit', async (t) => {
+  it('generates distinct DEKs, each a payload that fits the wrapped-key limit', async (t) => {
     const p = await provisioned(t);
     if (p === undefined) return;
-    const dek = randomDek();
-    const wrapped = await wrap(p, dek);
-    const recovered = new Uint8Array(DEK_LENGTH);
-    const [status, written] = await p.library.unwrapDek(p.service, wrapped, recovered);
-    assertStatus(p.library, Status.ok, status);
-    assert.equal(written, DEK_LENGTH);
-    assert.deepEqual(recovered, dek);
-    assert.ok(wrapped.length > DEK_LENGTH && wrapped.length <= MAX_WRAPPED_KEY_BYTES, `payload is ${wrapped.length} bytes`);
-  });
-
-  it('gives different payloads for the same DEK wrapped twice', async (t) => {
-    // A fresh salt per payload: equal DEKs must not be recognizable from their wrapped form.
-    const p = await provisioned(t);
-    if (p === undefined) return;
-    const dek = randomDek();
-    assert.notDeepEqual(await wrap(p, dek), await wrap(p, dek));
-  });
-
-  it('generates distinct DEKs', async (t) => {
-    const p = await provisioned(t);
-    if (p === undefined) return;
-    const seen = new Set<string>();
-    for (let i = 0; i < 4; i++) {
-      const wrapped = new Uint8Array(MAX_WRAPPED_KEY_BYTES);
-      const [status, written] = await p.library.generateAndWrapDek(p.service, wrapped);
-      assertStatus(p.library, Status.ok, status);
-      const dek = new Uint8Array(DEK_LENGTH);
-      const [unwrapStatus] = await p.library.unwrapDek(p.service, wrapped.subarray(0, written), dek);
-      assertStatus(p.library, Status.ok, unwrapStatus);
-      seen.add(Buffer.from(dek).toString('hex'));
+    const payloads = await Promise.all(Array.from({ length: 4 }, () => newPayload(p.service)));
+    try {
+      for (const payload of payloads) assert.ok(payload.length > 32 && payload.length <= WRAPPED_MAX_LENGTH, `payload is ${payload.length} bytes`);
+      // Each payload's DEK is its own: a value under one fails under every other.
+      const value = new Uint8Array(41);
+      assertStatus(Status.ok, HkdfGuardNative.encryptWrapped(p.service, payloads[0]!, 1, undefined, new Uint8Array(0), value)[0]);
+      for (const other of payloads.slice(1)) {
+        assertStatus(Status.ciphertextAuthFailed, HkdfGuardNative.decryptWrapped(p.service, other, 1, undefined, value.subarray(0, 40), new Uint8Array(0))[0]);
+      }
+    } finally {
+      for (const payload of payloads) await HkdfGuardNative.releaseWrappedKey(p.service, payload);
     }
-    assert.equal(seen.size, 4);
   });
 
-  it('refuses an unwrap under another provisioned service as a fingerprint mismatch, zeroing the whole buffer', async (t) => {
+  it('refuses a payload under another provisioned service as a fingerprint mismatch, zeroing the whole buffer', async (t) => {
     const p = await provisioned(t, { otherService: true });
     if (p === undefined) return;
     const other = process.env[TEST_OTHER_SERVICE_VARIABLE]!;
-    const wrapped = await wrap(p, randomDek());
-
-    const [status] = await p.library.unwrapDek(other, wrapped, filled(0xaa, 64));
-    assertStatus(p.library, Status.kekFingerprintMismatch, status);
-
-    const destination = filled(0xaa, 64);
-    const otherWrapper = NativeKeyWrapperV1.create(other);
-    await assert.rejects(otherWrapper.unwrap(wrapped, destination), (e: unknown) => e instanceof StatusError && e.status === Status.kekFingerprintMismatch);
-    assert.ok(isZero(destination), 'the destination was not zeroed');
+    assertStatus(Status.kekFingerprintMismatch, encryptWrappedStatus(other, await newPayload(p.service)));
   });
 
   it('has no KEK for a service the allowlist does not name', async (t) => {
     const p = await provisioned(t, { pinnedNamesAllowlist: true });
     if (p === undefined) return;
-    const [wrapStatus] = await p.library.wrapDek(UNPROVISIONED_SERVICE_NAME, new Uint8Array(DEK_LENGTH), new Uint8Array(MAX_WRAPPED_KEY_BYTES));
-    assertStatus(p.library, Status.kekNotFound, wrapStatus);
-    const [generateStatus] = await p.library.generateAndWrapDek(UNPROVISIONED_SERVICE_NAME, new Uint8Array(MAX_WRAPPED_KEY_BYTES));
-    assertStatus(p.library, Status.kekNotFound, generateStatus);
-    assert.ok(p.library.describeStatus(Status.kekNotFound)!.includes('provision'));
+    const [generateStatus] = await HkdfGuardNative.generateAndWrapDek(UNPROVISIONED_SERVICE_NAME, new Uint8Array(WRAPPED_MAX_LENGTH));
+    assertStatus(Status.kekNotFound, generateStatus);
+    assert.ok(HkdfGuardNative.describe(Status.kekNotFound)!.includes('provision'));
   });
 
   it('refuses a change to any byte of the payload, revealing nothing', async (t) => {
     // Every byte is either ciphertext or bound into the AEAD's associated data and the HKDF info,
-    // so no single-byte change may unwrap - to the original DEK or to any other. Each refusal can
+    // so no single-byte change may open - to the original DEK or to any other. Each refusal can
     // cost a TPM ECDH, so this changes the first and last eight bytes and every fifth byte
     // between: a spread that lands in every field of the payload.
     const p = await provisioned(t);
     if (p === undefined) return;
-    const wrapped = await wrap(p, randomDek());
+    const payload = await newPayload(p.service);
     // A changed header byte makes the payload malformed or of an unknown version; a changed
     // fingerprint routes it to no KEK; anything else fails authentication.
     const refusals: number[] = [Status.payloadAuthFailed, Status.payloadMalformed, Status.payloadUnsupported, Status.kekFingerprintMismatch];
-    for (let i = 0; i < wrapped.length; i++) {
-      if (!(i < 8 || i >= wrapped.length - 8 || i % 5 === 0)) continue;
-      const tampered = Uint8Array.from(wrapped);
+    for (let i = 0; i < payload.length; i++) {
+      if (!(i < 8 || i >= payload.length - 8 || i % 5 === 0)) continue;
+      const tampered = Uint8Array.from(payload);
       tampered[i]! ^= 0x01;
-      const destination = filled(0xaa, DEK_LENGTH);
-      await assert.rejects(p.wrapper.unwrap(tampered, destination), (e: unknown) =>
-        e instanceof StatusError && refusals.includes(e.status) && p.library.describeStatus(e.status) !== undefined, `byte ${i} of ${wrapped.length}`);
-      assert.ok(isZero(destination), `the destination after changing byte ${i}`);
+      const status = encryptWrappedStatus(p.service, tampered);
+      assert.ok(refusals.includes(status), `byte ${i} of ${payload.length}: status ${status}`);
     }
   });
 
   it('refuses a truncated or extended payload', async (t) => {
     const p = await provisioned(t);
     if (p === undefined) return;
-    const wrapped = await wrap(p, randomDek());
-    const extended = new Uint8Array(wrapped.length + 1);
-    extended.set(wrapped);
-    for (const [what, payload] of [['truncated', wrapped.subarray(0, wrapped.length - 1)], ['extended', extended], ['8 bytes', wrapped.subarray(0, 8)]] as const) {
-      const [status] = await p.library.unwrapDek(p.service, payload, new Uint8Array(DEK_LENGTH));
-      assertStatus(p.library, Status.payloadMalformed, status, what);
+    const payload = await newPayload(p.service);
+    const extended = new Uint8Array(payload.length + 1);
+    extended.set(payload);
+    for (const [what, bytes] of [['truncated', payload.subarray(0, payload.length - 1)], ['extended', extended], ['8 bytes', payload.subarray(0, 8)]] as const) {
+      assertStatus(Status.payloadMalformed, encryptWrappedStatus(p.service, bytes), what);
     }
   });
 
   it('refuses an empty payload', async (t) => {
     const p = await provisioned(t);
     if (p === undefined) return;
-    const [status] = await p.library.unwrapDek(p.service, new Uint8Array(0), new Uint8Array(DEK_LENGTH));
+    const status = encryptWrappedStatus(p.service, new Uint8Array(0));
     assert.ok(status === Status.invalidArgument || status === Status.payloadMalformed, `status ${status}`);
   });
 
-  it('refuses a DEK of the wrong length as an invalid argument', async (t) => {
-    const p = await provisioned(t);
-    if (p === undefined) return;
-    for (const length of [0, 16, DEK_LENGTH - 1, DEK_LENGTH + 1, 64]) {
-      const [status] = await p.library.wrapDek(p.service, new Uint8Array(length), new Uint8Array(MAX_WRAPPED_KEY_BYTES));
-      assertStatus(p.library, Status.invalidArgument, status, `${length} bytes`);
-    }
-  });
-
   it('checks service names itself', async (t) => {
-    // The wrapper's validation normally stops these before the boundary; the library must refuse
-    // them on its own too, for every operation.
+    // The binding's callers normally stop these before the boundary; the library must refuse them
+    // on its own too, for every operation.
     const p = await provisioned(t);
     if (p === undefined) return;
+    const payload = await newPayload(p.service);
     for (const service of ['', '.leading.dot', 'double..dot', 'has space', 'slash/inside', 'dash-inside', `caf${String.fromCharCode(0xe9)}`, 'a'.repeat(129)]) {
       assert.ok(!isValidServiceName(service), `'${service}' is a valid service name`);
-      const [wrapStatus] = await p.library.wrapDek(service, new Uint8Array(DEK_LENGTH), new Uint8Array(MAX_WRAPPED_KEY_BYTES));
-      assertStatus(p.library, Status.invalidServiceName, wrapStatus, `wrap under '${service}'`);
-      const [generateStatus] = await p.library.generateAndWrapDek(service, new Uint8Array(MAX_WRAPPED_KEY_BYTES));
-      assertStatus(p.library, Status.invalidServiceName, generateStatus, `generate under '${service}'`);
-      const [unwrapStatus] = await p.library.unwrapDek(service, new Uint8Array(100), new Uint8Array(DEK_LENGTH));
-      assertStatus(p.library, Status.invalidServiceName, unwrapStatus, `unwrap under '${service}'`);
+      const [generateStatus] = await HkdfGuardNative.generateAndWrapDek(service, new Uint8Array(WRAPPED_MAX_LENGTH));
+      assertStatus(Status.invalidServiceName, generateStatus, `generate under '${service}'`);
+      assertStatus(Status.invalidServiceName, encryptWrappedStatus(service, payload), `encrypt under '${service}'`);
+      assertStatus(Status.invalidServiceName, probe(service, '/var/lib/hkdfguard/keys/none.key'), `encrypt with a key file under '${service}'`);
     }
   });
 
@@ -456,77 +415,56 @@ describe('the Linux native library against a provisioned service', { skip: proce
     // 128 characters is valid; with the allowlist it simply has no KEK, without one it may.
     const p = await provisioned(t);
     if (p === undefined) return;
-    const [status] = await p.library.wrapDek('a'.repeat(MAX_SERVICE_NAME_LENGTH), new Uint8Array(DEK_LENGTH), new Uint8Array(MAX_WRAPPED_KEY_BYTES));
+    const [status] = await HkdfGuardNative.generateAndWrapDek('a'.repeat(MAX_SERVICE_NAME_LENGTH), new Uint8Array(WRAPPED_MAX_LENGTH));
     assert.notEqual(status, Status.invalidServiceName);
   });
 
   it('reports a too-small buffer with a capacity that suffices', async (t) => {
-    // The reported capacity is an upper bound for any payload, not the exact size of this one; it
-    // must fit a key file and be enough.
+    // The reported capacity is an upper bound for any payload, not the exact size of this one.
     const p = await provisioned(t);
     if (p === undefined) return;
-    const dek = randomDek();
-
-    const [tooSmall, required] = await p.library.wrapDek(p.service, dek, new Uint8Array(1));
-    assertStatus(p.library, Status.bufferTooSmall, tooSmall);
-    assert.ok(required > DEK_LENGTH && required <= MAX_WRAPPED_KEY_BYTES, `required capacity ${required}`);
-
+    const [tooSmall, required] = await HkdfGuardNative.generateAndWrapDek(p.service, new Uint8Array(1));
+    assertStatus(Status.bufferTooSmall, tooSmall);
+    assert.ok(required > 32 && required <= WRAPPED_MAX_LENGTH, `required capacity ${required}`);
     const buffer = new Uint8Array(required);
-    const [status, written] = await p.library.wrapDek(p.service, dek, buffer);
-    assertStatus(p.library, Status.ok, status);
-    assert.ok(written > DEK_LENGTH && written <= required, `wrote ${written} bytes into ${required}`);
-    const exact = buffer.subarray(0, written);
+    const [status, written] = await HkdfGuardNative.generateAndWrapDek(p.service, buffer);
+    assertStatus(Status.ok, status);
+    assert.ok(written > 32 && written <= required, `wrote ${written} bytes into ${required}`);
 
-    const [generateTooSmall, generateRequired] = await p.library.generateAndWrapDek(p.service, new Uint8Array(1));
-    assertStatus(p.library, Status.bufferTooSmall, generateTooSmall);
-    assert.equal(generateRequired, required);
-
-    const [unwrapTooSmall, unwrapRequired] = await p.library.unwrapDek(p.service, exact, filled(0xaa, DEK_LENGTH - 1));
-    assertStatus(p.library, Status.bufferTooSmall, unwrapTooSmall);
-    assert.equal(unwrapRequired, DEK_LENGTH);
-    const short = filled(0xaa, DEK_LENGTH - 1);
-    await assert.rejects(p.wrapper.unwrap(exact, short), (e: unknown) => e instanceof StatusError && e.status === Status.bufferTooSmall);
-    assert.ok(isZero(short), 'the short destination was not zeroed');
+    const value = filled(0xaa, aeadValueLength(5));
+    assertStatus(Status.bufferTooSmall, HkdfGuardNative.encryptWrapped(p.service, buffer.subarray(0, written), 1, undefined, new Uint8Array(5), value)[0], 'no room for the NUL');
+    assert.ok(isZero(value));
   });
 
-  it('gives concurrent callers each their own DEK back', async (t) => {
-    // Every call runs on libuv's thread pool, so these overlap in the native library.
+  it('gives concurrent callers each their own DEK', async (t) => {
+    // generate_and_wrap_dek runs on libuv's thread pool, so these overlap in the native library.
     const p = await provisioned(t);
     if (p === undefined) return;
-    const results = await Promise.all(Array.from({ length: 8 }, async () => {
-      const dek = randomDek();
-      const wrapped = new Uint8Array(MAX_WRAPPED_KEY_BYTES);
-      const [wrapStatus, written] = await p.library.wrapDek(p.service, dek, wrapped);
-      const recovered = new Uint8Array(DEK_LENGTH);
-      const [unwrapStatus] = wrapStatus === Status.ok ? await p.library.unwrapDek(p.service, wrapped.subarray(0, written), recovered) : [wrapStatus];
-      return { wrapStatus, unwrapStatus, same: Buffer.compare(dek, recovered) === 0 };
-    }));
-    for (const result of results) assert.deepEqual(result, { wrapStatus: Status.ok, unwrapStatus: Status.ok, same: true });
+    const payloads = await Promise.all(Array.from({ length: 8 }, () => newPayload(p.service)));
+    assert.equal(new Set(payloads.map((payload) => Buffer.from(payload).toString('hex'))).size, 8);
   });
 
-  it('reveals the DEK of a key file wrapped by the provisioning tool through the wrapper', async (t) => {
-    // The deployment path: hkdfguard wraps a delivered DEK on the host, in its own process, and the
-    // application unwraps the key file through this binding.
+  it('decrypts values made in managed code under a DEK delivered with hkdfguard wrap', async (t) => {
+    // The deployment path: a pipeline encrypts with a DEK in managed code, hkdfguard wraps that DEK
+    // into a key file on the host, in its own process, and the application decrypts through this
+    // binding - and what the library encrypts, managed code reads back.
     const p = await provisioned(t, { cli: true });
     if (p === undefined) return;
-    // Not under /tmp: the library refuses a key file in any group- or other-writable directory chain.
-    const directory = keyFileDirectory(t, 'hkdfguard-cli-');
+    const directory = nativeKeyFileDirectory(t, 'hkdfguard-cli-');
     if (directory === undefined) return;
-    const dek = randomDek();
-    const dekFile = join(directory, 'dek');
-    const keyFile = join(directory, 'key.bin');
-    writeFileSync(dekFile, Buffer.from(dek).toString('base64'), { mode: 0o600, flag: 'wx' });
-
-    const { status, output } = runCli('wrap', '--key-file-path', keyFile, '--service-name', p.service, '--dek-file', dekFile);
-    assert.equal(status, 0, `hkdfguard wrap exited ${status}: ${output}`);
+    const dek = randomBytes(32);
+    const keyFile = wrapDekWithTool(directory, p.service, dek);
     assert.equal(statSync(keyFile).mode & 0o777, 0o600);
 
-    // Read back as an application does - through the library's hkdfguard_open_file - and unwrapped.
-    const wrapped = await p.wrapper.readKeyFile(keyFile);
-    assert.deepEqual(wrapped, new Uint8Array(readFileSync(keyFile)));
-    const recovered = new Uint8Array(DEK_LENGTH);
-    assert.equal(await p.wrapper.unwrap(wrapped, recovered), DEK_LENGTH);
-    assert.deepEqual(recovered, dek);
+    const plaintext = randomBytes(77);
+    const value = new Uint8Array(aeadValueLength(77) + 1);
+    const [status, written] = HkdfGuardNative.encrypt(p.service, keyFile, AeadAlgorithm.Aes256Gcm, filled(1, 3), Uint8Array.from(plaintext), value);
+    assertStatus(Status.ok, status);
+    const raw = Buffer.from(Buffer.from(value.subarray(0, written)).toString('latin1'), 'base64');
+    const decipher = createDecipheriv('aes-256-gcm', dek, raw.subarray(0, 12), { authTagLength: 16 });
+    decipher.setAAD(filled(1, 3));
+    decipher.setAuthTag(raw.subarray(raw.length - 16));
+    assert.deepEqual(Buffer.concat([decipher.update(raw.subarray(12, raw.length - 16)), decipher.final()]), plaintext);
   });
 
   it('reports the test service as provisioned through the provisioning tool', async (t) => {
@@ -538,12 +476,13 @@ describe('the Linux native library against a provisioned service', { skip: proce
 });
 
 describe('key files read through the Linux native library', { skip: process.platform !== 'linux' && 'Linux only' }, () => {
-  // hkdfguard_open_file, through NativeKeyWrapperV1.readKeyFile, against a real wrapped payload. The
-  // library refuses a key file below any group- or other-writable directory, so every key file here
-  // is in keyFileDirectory's private folder unless the test is about where it may not be.
+  // The checks hkdfguard_encrypt makes when it opens a key file's session, against a real wrapped
+  // payload. The library reads a key file only beneath its key file roots, and refuses one below
+  // any group- or other-writable directory, so every key file here is in nativeKeyFileDirectory's
+  // private folder beneath /var/lib/hkdfguard/keys unless the test is about where it may not be.
 
   interface KeyFiles extends Provisioned {
-    /** A fresh private folder, removed after the test. */
+    /** A fresh private folder beneath the key file roots, removed after the test. */
     directory: string;
     /** A real payload wrapped under the test service. */
     wrapped: Uint8Array;
@@ -553,31 +492,21 @@ describe('key files read through the Linux native library', { skip: process.plat
   async function keyFiles(t: TestContext, prefix: string): Promise<KeyFiles | undefined> {
     const p = await provisioned(t);
     if (p === undefined) return undefined;
-    const directory = keyFileDirectory(t, prefix);
+    const directory = nativeKeyFileDirectory(t, prefix);
     if (directory === undefined) return undefined;
-    return { ...p, directory, wrapped: await wrap(p, randomDek()) };
+    return { ...p, directory, wrapped: await newPayload(p.service) };
   }
 
-  /**
-   * Writes a key file as hkdfguard wrap does: 0600 whatever the umask, replacing any existing file's
-   * contents and mode (writeFileSync's mode applies only when it creates the file). An Ubuntu desktop
-   * session's umask of 002 would otherwise leave it group-writable, which the library refuses.
-   */
   function writeKeyFile(directory: string, name: string, contents: Uint8Array): string {
     const path = join(directory, name);
-    writeFileSync(path, contents, { mode: 0o600 });
-    chmodSync(path, 0o600);
+    writeNativeKeyFile(path, contents);
     return path;
   }
 
-  const refused = (status: number, code: string, path: string) => (e: unknown) =>
-    e instanceof KeyFileRefusedError && e.status === status && e.code === code && e.path === path
-    && e.message.startsWith(`Key file '${path}' was refused by the native library with status ${status} (`);
-
-  it('reads a key file back exactly as written', async (t) => {
+  it('opens a key file exactly as hkdfguard wrap writes one', async (t) => {
     const k = await keyFiles(t, 'hkdfguard-open-');
     if (k === undefined) return;
-    assert.deepEqual(await k.wrapper.readKeyFile(writeKeyFile(k.directory, 'key.bin', k.wrapped)), k.wrapped);
+    assertStatus(Status.ok, probe(k.service, writeKeyFile(k.directory, 'key.bin', k.wrapped)));
   });
 
   it('refuses a key file of the wrong size as too short or too long', async (t) => {
@@ -588,15 +517,14 @@ describe('key files read through the Linux native library', { skip: process.plat
       [length + 1, Status.fileTooLong], [4096, Status.fileTooLong]] as const) {
       const contents = new Uint8Array(size);
       contents.set(k.wrapped.subarray(0, Math.min(size, length)));
-      const path = writeKeyFile(k.directory, `size-${size}.bin`, contents);
-      await assert.rejects(k.wrapper.readKeyFile(path), refused(status, INVALID_KEY_FILE, path), `${size} bytes`);
+      assertStatus(status, probe(k.service, writeKeyFile(k.directory, `size-${size}.bin`, contents)), `${size} bytes`);
     }
   });
 
   it('refuses a file holding what looks like an unwrapped DEK as a key exposure', async (t) => {
     const k = await keyFiles(t, 'hkdfguard-open-');
     if (k === undefined) return;
-    const dek = Buffer.from(randomDek());
+    const dek = randomBytes(32);
     const forms: Record<string, Uint8Array> = {
       raw: dek,
       hex: Buffer.from(dek.toString('hex').toUpperCase(), 'ascii'),
@@ -605,44 +533,36 @@ describe('key files read through the Linux native library', { skip: process.plat
       'base64-with-newline': Buffer.from(`${dek.toString('base64')}\n`, 'ascii'),
     };
     for (const [form, contents] of Object.entries(forms)) {
-      const path = writeKeyFile(k.directory, `plaintext-${form}.bin`, contents);
-      await assert.rejects(k.wrapper.readKeyFile(path), refused(Status.filePlaintextKey, INVALID_KEY_FILE, path), form);
+      assertStatus(Status.filePlaintextKey, probe(k.service, writeKeyFile(k.directory, `plaintext-${form}.bin`, contents)), form);
     }
   });
 
-  it("refuses a change to the payload's structure when read, but a changed tag only at unwrap", async (t) => {
-    // The version byte and a byte mid-payload are checked when the file is read; the AEAD tag can
-    // only be checked with the KEK, so a changed tag reads fine and fails unwrap.
+  it("refuses a change to the payload's structure, or to its tag", async (t) => {
     const k = await keyFiles(t, 'hkdfguard-open-');
     if (k === undefined) return;
     for (const position of [0, k.wrapped.length >> 1]) {
       const tampered = Uint8Array.from(k.wrapped);
       tampered[position]! ^= 0x01;
-      const path = writeKeyFile(k.directory, `structure-${position}.bin`, tampered);
-      await assert.rejects(k.wrapper.readKeyFile(path), refused(Status.fileMalformed, INVALID_KEY_FILE, path), `byte ${position}`);
+      const status = probe(k.service, writeKeyFile(k.directory, `structure-${position}.bin`, tampered));
+      assert.ok(status === Status.fileMalformed || status === Status.payloadAuthFailed, `byte ${position}: status ${status}`);
     }
-
     const tag = Uint8Array.from(k.wrapped);
     tag[tag.length - 1]! ^= 0x01;
-    const read = await k.wrapper.readKeyFile(writeKeyFile(k.directory, 'tag.bin', tag));
-    assert.deepEqual(read, tag);
-    const destination = filled(0xaa, DEK_LENGTH);
-    await assert.rejects(k.wrapper.unwrap(read, destination), StatusError);
-    assert.ok(isZero(destination), 'the destination was not zeroed');
+    assertStatus(Status.payloadAuthFailed, probe(k.service, writeKeyFile(k.directory, 'tag.bin', tag)));
   });
 
   it('refuses a missing file or folder as not found, and a folder as not a key file', async (t) => {
     const k = await keyFiles(t, 'hkdfguard-open-');
     if (k === undefined) return;
     for (const path of [join(k.directory, 'missing.bin'), join(k.directory, 'missing', 'key.bin')]) {
-      await assert.rejects(k.wrapper.readKeyFile(path), refused(Status.fileNotFound, 'ENOENT', path), path);
+      assertStatus(Status.fileNotFound, probe(k.service, path), path);
     }
-    await assert.rejects(k.wrapper.readKeyFile(k.directory), refused(Status.fileIo, 'EIO', k.directory));
+    assertStatus(Status.fileIo, probe(k.service, k.directory));
   });
 
-  it('follows a link only where it leads is trusted too', async (t) => {
-    // The library judges where a link leads, not the link: within private folders it is followed;
-    // into /tmp (sticky, world-writable) it is refused, as is /tmp itself.
+  it('follows a link only where it leads is trusted, and beneath a root, too', async (t) => {
+    // The library judges where a link leads, not the link: within private folders beneath a root it
+    // is followed; into /tmp (sticky, world-writable, and outside every root) it is refused.
     const k = await keyFiles(t, 'hkdfguard-open-');
     if (k === undefined) return;
     const key = writeKeyFile(k.directory, 'key.bin', k.wrapped);
@@ -651,8 +571,8 @@ describe('key files read through the Linux native library', { skip: process.plat
     const folderLink = join(k.directory, 'folder-link');
     symlinkSync(k.directory, folderLink);
 
-    assert.deepEqual(await k.wrapper.readKeyFile(fileLink), k.wrapped);
-    assert.deepEqual(await k.wrapper.readKeyFile(join(folderLink, 'key.bin')), k.wrapped);
+    assertStatus(Status.ok, probe(k.service, fileLink));
+    assertStatus(Status.ok, probe(k.service, join(folderLink, 'key.bin')));
 
     const shared = mkdtempSync('/tmp/hkdfguard-shared-');
     try {
@@ -664,7 +584,8 @@ describe('key files read through the Linux native library', { skip: process.plat
       symlinkSync(shared, sharedFolderLink);
 
       for (const path of [exposed, intoShared, join(sharedFolderLink, 'key.bin')]) {
-        await assert.rejects(k.wrapper.readKeyFile(path), refused(Status.fileUntrusted, 'EACCES', path), path);
+        const status = probe(k.service, path);
+        assert.ok(status === Status.fileUntrusted || status === Status.fileOutsideRoots, `${path}: status ${status}`);
       }
     } finally {
       rmSync(shared, { recursive: true, force: true });
@@ -674,19 +595,26 @@ describe('key files read through the Linux native library', { skip: process.plat
   it('refuses a key file another account could rewrite, while owner-only and group or other read are not', async (t) => {
     // A group- or other-writable key file could be replaced by another account, so the library
     // refuses it (-39) whatever the folders above it. Group read is fine: hkdfguard wrap --group
-    // hands a key file to a service's group as 0640.
+    // hands a key file to a service's group as 0640. Each mode is a new file: an open session
+    // would answer from memory.
     const k = await keyFiles(t, 'hkdfguard-mode-');
     if (k === undefined) return;
-    const path = writeKeyFile(k.directory, 'key.bin', k.wrapped);
-
     for (const mode of [0o664, 0o646]) {
+      const path = writeKeyFile(k.directory, `key-${mode.toString(8)}.bin`, k.wrapped);
       chmodSync(path, mode);
-      await assert.rejects(k.wrapper.readKeyFile(path), refused(Status.fileUntrusted, 'EACCES', path), mode.toString(8));
+      assertStatus(Status.fileUntrusted, probe(k.service, path), mode.toString(8));
     }
     for (const mode of [0o600, 0o640, 0o644]) {
+      const path = writeKeyFile(k.directory, `key-${mode.toString(8)}.bin`, k.wrapped);
       chmodSync(path, mode);
-      assert.deepEqual(await k.wrapper.readKeyFile(path), k.wrapped, mode.toString(8));
+      assertStatus(Status.ok, probe(k.service, path), mode.toString(8));
     }
+  });
+
+  it('opens a key file the test support wrote with a fresh payload', async (t) => {
+    const k = await keyFiles(t, 'hkdfguard-new-');
+    if (k === undefined) return;
+    assertStatus(Status.ok, probe(k.service, await newKeyFile(k.directory, k.service)));
   });
 });
 

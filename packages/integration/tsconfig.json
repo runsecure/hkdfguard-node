@@ -8,6 +8,7 @@
     { "path": "../cryptoprovider-managed" },
     { "path": "../dek" },
     { "path": "../encryptedconfig" },
+    { "path": "../native" },
     { "path": "../native-interop" },
     { "path": "../test-support" }
   ]

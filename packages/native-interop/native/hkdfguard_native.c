@@ -1,12 +1,14 @@
 /*
- * The native half of @runsecure/hkdfguard-keywrapping-native-v1: only what TypeScript can't do.
+ * The native half of @runsecure/hkdfguard-native-interop: only what TypeScript can't do.
  *
- *   - load / unload / bind: map the verified KMS library (dlopen, LoadLibraryExW) and resolve its
- *     exports. The TypeScript loader decides whether a file may be loaded; this never searches.
- *   - wrapDek / unwrapDek / generateAndWrapDek / openFile: call the library on libuv's thread pool, so
- *     a TPM or Secure Enclave operation, or a key file's checks, never block the event loop. The library works on the add-on's own
- *     copies of the buffers, zeroed afterwards; the result reaches the caller's buffer on the main
- *     thread when the call completes. Each resolves to [status, written].
+ *   - load / unload / bind: map the verified HkdfGuard library (dlopen, LoadLibraryExW) and resolve
+ *     its exports into function groups (capabilities). The TypeScript loader decides whether a file
+ *     may be loaded; this never searches.
+ *   - encrypt / decrypt / encryptWrapped / decryptWrapped / openSecretFile / unwrapSecret: the
+ *     library's in-memory calls, made synchronously over the caller's buffers, with no copy.
+ *   - generateAndWrapDek / encryptAsync / encryptWrappedAsync / releaseWrappedKey: the calls that
+ *     can reach a KEK (a TPM or Secure Enclave), on libuv's thread pool over the add-on's own
+ *     copies, so they never block the event loop. encryptAsync opens a key's session.
  *   - hardenProcess: the library's opt-in process hardening, hkdfguard_harden_process_with_flags -
  *     on every platform. Only ever called when the application asks for it.
  *   - symbolImagePath (Unix): which file the dynamic linker mapped an export from (dladdr).
@@ -130,18 +132,35 @@ static int bytes_arg(napi_env env, napi_value value, uint8_t** data, size_t* len
 
 /* --- Library handle ------------------------------------------------------------------------------ */
 
-typedef int32_t (*wrap_fn)(const char*, const uint8_t*, int32_t, uint8_t*, int32_t*);
-typedef int32_t (*generate_fn)(const char*, uint8_t*, int32_t*); /* also hkdfguard_open_file's shape */
+typedef int32_t (*encrypt_fn)(const char*, const char*, int32_t, const uint8_t*, int32_t, const uint8_t*, int32_t, char*, int32_t*);
+typedef int32_t (*decrypt_fn)(const char*, const char*, int32_t, const uint8_t*, int32_t, const char*, int32_t, uint8_t*, int32_t*);
+typedef int32_t (*encrypt_wrapped_fn)(const char*, const uint8_t*, int32_t, int32_t, const uint8_t*, int32_t, const uint8_t*, int32_t, char*, int32_t*);
+typedef int32_t (*decrypt_wrapped_fn)(const char*, const uint8_t*, int32_t, int32_t, const uint8_t*, int32_t, const char*, int32_t, uint8_t*, int32_t*);
+typedef int32_t (*release_fn)(const char*, const uint8_t*, int32_t);
+typedef int32_t (*generate_fn)(const char*, uint8_t*, int32_t*);
+typedef int32_t (*open_secret_fn)(const char*, uint8_t*, int32_t*);
+typedef int32_t (*unwrap_secret_fn)(const char*, const char*, const uint8_t*, int32_t, uint8_t*, int32_t*);
 typedef int32_t (*harden_fn)(unsigned int);
+
+/* The function groups, as HkdfGuardNative.Capabilities numbers them in every port. */
+#define CAP_AEAD 1
+#define CAP_SECRETS 2
+#define CAP_HARDENING 4
+#define CAP_WRAPPED 8
 
 typedef struct {
   void* handle; /* dlopen handle or HMODULE */
-  void* wrap;
-  void* unwrap;
-  void* generate;
-  void* open_file;
+  int32_t capabilities;
+  void* encrypt;
+  void* decrypt;
+  void* open_secret_file;
+  void* unwrap_secret;
   void* harden;
-} kms_library;
+  void* generate;
+  void* encrypt_wrapped;
+  void* decrypt_wrapped;
+  void* release;
+} hkdfguard_library;
 
 /* A loaded library is never unloaded by the garbage collector: only unload() releases it. */
 static void free_library(napi_env env, void* data, void* hint) {
@@ -150,13 +169,13 @@ static void free_library(napi_env env, void* data, void* hint) {
   free(data);
 }
 
-static kms_library* library_arg(napi_env env, napi_value value) {
+static hkdfguard_library* library_arg(napi_env env, napi_value value) {
   void* data = NULL;
-  if (napi_get_value_external(env, value, &data) != napi_ok || data == NULL || ((kms_library*)data)->handle == NULL) {
+  if (napi_get_value_external(env, value, &data) != napi_ok || data == NULL || ((hkdfguard_library*)data)->handle == NULL) {
     napi_throw_type_error(env, NULL, "hkdfguard_native: expected a loaded library");
     return NULL;
   }
-  return (kms_library*)data;
+  return (hkdfguard_library*)data;
 }
 
 static void* find_symbol(void* handle, const char* name) {
@@ -223,7 +242,7 @@ static napi_value load(napi_env env, napi_callback_info info) {
 #endif
   free(path);
 
-  kms_library* library = calloc(1, sizeof(kms_library));
+  hkdfguard_library* library = calloc(1, sizeof(hkdfguard_library));
   if (library == NULL) {
     napi_throw_error(env, NULL, "hkdfguard_native: out of memory");
     return NULL;
@@ -239,7 +258,7 @@ static napi_value unload(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value argv[1];
   CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
-  kms_library* library = library_arg(env, argv[0]);
+  hkdfguard_library* library = library_arg(env, argv[0]);
   if (library == NULL) return NULL;
 #if defined(_WIN32)
   FreeLibrary((HMODULE)library->handle);
@@ -250,36 +269,46 @@ static napi_value unload(napi_env env, napi_callback_info info) {
   return js_undefined(env);
 }
 
-/* bind(library): resolves the KMS exports - every one required, on every platform - returning the
- * names of any missing. */
+/*
+ * bind(library): resolves the exports and returns the function groups the library has, as the
+ * CAP_* bits. A group counts only when every function in it is exported; a function of a group
+ * that is incomplete is never called (its pointer is cleared), so a call into it reports
+ * "not supported" from TypeScript without reaching native code.
+ */
 static napi_value bind(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value argv[1];
   CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
-  kms_library* library = library_arg(env, argv[0]);
+  hkdfguard_library* library = library_arg(env, argv[0]);
   if (library == NULL) return NULL;
 
-  struct { const char* name; void** target; } exports[] = {
-    { "hkdfguard_wrap_dek", &library->wrap },
-    { "hkdfguard_unwrap_dek", &library->unwrap },
-    { "hkdfguard_generate_and_wrap_dek", &library->generate },
-    { "hkdfguard_open_file", &library->open_file },
-    { "hkdfguard_harden_process_with_flags", &library->harden },
+  struct { const char* name; void** target; int32_t group; } exports[] = {
+    { "hkdfguard_encrypt", &library->encrypt, CAP_AEAD },
+    { "hkdfguard_decrypt", &library->decrypt, CAP_AEAD },
+    { "hkdfguard_open_secret_file", &library->open_secret_file, CAP_SECRETS },
+    { "hkdfguard_unwrap_secret", &library->unwrap_secret, CAP_SECRETS },
+    { "hkdfguard_harden_process_with_flags", &library->harden, CAP_HARDENING },
+    { "hkdfguard_generate_and_wrap_dek", &library->generate, CAP_WRAPPED },
+    { "hkdfguard_encrypt_wrapped", &library->encrypt_wrapped, CAP_WRAPPED },
+    { "hkdfguard_decrypt_wrapped", &library->decrypt_wrapped, CAP_WRAPPED },
+    { "hkdfguard_wrapped_key_release", &library->release, CAP_WRAPPED },
   };
+  const size_t count = sizeof exports / sizeof exports[0];
 
-  napi_value missing;
-  CHECK(napi_create_array(env, &missing));
-  uint32_t count = 0;
-  for (size_t i = 0; i < sizeof exports / sizeof exports[0]; i++) {
+  int32_t incomplete = 0, present = 0;
+  for (size_t i = 0; i < count; i++) {
     *exports[i].target = find_symbol(library->handle, exports[i].name);
-    if (*exports[i].target == NULL) {
-      napi_set_element(env, missing, count++, js_string(env, exports[i].name));
-    }
+    if (*exports[i].target == NULL) incomplete |= exports[i].group;
+    else present |= exports[i].group;
   }
-  return missing;
+  for (size_t i = 0; i < count; i++) {
+    if ((incomplete & exports[i].group) != 0) *exports[i].target = NULL;
+  }
+  library->capabilities = present & ~incomplete;
+  return js_int(env, library->capabilities);
 }
 
-/* --- KMS calls on the thread pool ---------------------------------------------------------------- */
+/* --- Calls --------------------------------------------------------------------------------------- */
 
 /* Zeroes memory in a way the compiler may not remove as a dead store. */
 static void secure_zero(void* data, size_t length) {
@@ -290,6 +319,13 @@ static void secure_zero(void* data, size_t length) {
   volatile uint8_t* p = (volatile uint8_t*)data;
   while (length-- > 0) *p++ = 0;
 #endif
+}
+
+/* Never NULL for an empty buffer: the library refuses a NULL pointer even with a zero length. */
+static uint8_t empty_buffer[1];
+
+static const uint8_t* nonnull(const uint8_t* data) {
+  return data == NULL ? empty_buffer : data;
 }
 
 /* The bytes of a Uint8Array, without throwing; 0 if it isn't one. */
@@ -303,75 +339,288 @@ static int typed_bytes(napi_env env, napi_value value, uint8_t** data, size_t* l
   return 1;
 }
 
+static int algorithm_arg(napi_env env, napi_value value, int32_t* algorithm) {
+  napi_valuetype type;
+  if (napi_typeof(env, value, &type) != napi_ok || type != napi_number || napi_get_value_int32(env, value, algorithm) != napi_ok) {
+    napi_throw_type_error(env, NULL, "hkdfguard_native: expected the algorithm as a number");
+    return 0;
+  }
+  return 1;
+}
+
+static napi_value status_and_written(napi_env env, int32_t status, int32_t written) {
+  napi_value result;
+  napi_create_array_with_length(env, 2, &result);
+  napi_set_element(env, result, 0, js_int(env, status));
+  napi_set_element(env, result, 1, js_int(env, written));
+  return result;
+}
+
+static int bound(napi_env env, void* fn) {
+  if (fn == NULL) {
+    napi_throw_error(env, NULL, "hkdfguard_native: the library does not export this function");
+    return 0;
+  }
+  return 1;
+}
+
 /*
- * One KMS call. The thread-pool thread never touches JavaScript memory: the library reads its own
- * copy of the input and writes its own output buffer, and the result is copied into the caller's
- * buffer on the main thread when the call completes. A caller's ArrayBuffer can be detached or
- * resized while the call runs, and a raw pointer into it would then point at freed memory. Both
- * copies are zeroed before they are freed: a wrap's input and an unwrap's output are plaintext DEKs.
+ * The synchronous calls: hkdfguard_encrypt and hkdfguard_decrypt (and their wrapped-key forms),
+ * hkdfguard_open_secret_file and hkdfguard_unwrap_secret. They run on the calling (main) thread,
+ * straight over the caller's buffers - no JavaScript runs meanwhile, so no buffer can be detached
+ * or resized under the call, and no copy of a plaintext, value or secret is made. An encrypt or
+ * decrypt is in-memory AEAD; only the call that (re)opens a session reaches a KEK. Each returns
+ * [status, written]; on any status but OK, the whole output buffer is zeroed here, whatever the
+ * library left in it.
  */
+
+/* encrypt(library, service, keyFilePath, algorithm, aad, plaintext, value) */
+static napi_value encrypt_sync(napi_env env, napi_callback_info info) {
+  size_t argc = 7;
+  napi_value argv[7];
+  CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+  hkdfguard_library* library = library_arg(env, argv[0]);
+  if (library == NULL || !bound(env, library->encrypt)) return NULL;
+  int32_t algorithm;
+  uint8_t *aad, *plaintext, *out;
+  size_t aad_length, plaintext_length, out_length;
+  if (!algorithm_arg(env, argv[3], &algorithm) || !bytes_arg(env, argv[4], &aad, &aad_length)
+      || !bytes_arg(env, argv[5], &plaintext, &plaintext_length) || !bytes_arg(env, argv[6], &out, &out_length)) return NULL;
+  char* service = utf8_arg(env, argv[1]);
+  if (service == NULL) return NULL;
+  char* path = utf8_arg(env, argv[2]);
+  if (path == NULL) {
+    free(service);
+    return NULL;
+  }
+  int32_t written = (int32_t)out_length;
+  int32_t status = ((encrypt_fn)library->encrypt)(service, path, algorithm, nonnull(aad), (int32_t)aad_length,
+    nonnull(plaintext), (int32_t)plaintext_length, (char*)(out == NULL ? empty_buffer : out), &written);
+  if (status != 0) secure_zero(out, out_length);
+  free(service);
+  free(path);
+  return status_and_written(env, status, written);
+}
+
+/* decrypt(library, service, keyFilePath, algorithm, aad, value, plaintext) */
+static napi_value decrypt_sync(napi_env env, napi_callback_info info) {
+  size_t argc = 7;
+  napi_value argv[7];
+  CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+  hkdfguard_library* library = library_arg(env, argv[0]);
+  if (library == NULL || !bound(env, library->decrypt)) return NULL;
+  int32_t algorithm;
+  uint8_t *aad, *value, *out;
+  size_t aad_length, value_length, out_length;
+  if (!algorithm_arg(env, argv[3], &algorithm) || !bytes_arg(env, argv[4], &aad, &aad_length)
+      || !bytes_arg(env, argv[5], &value, &value_length) || !bytes_arg(env, argv[6], &out, &out_length)) return NULL;
+  char* service = utf8_arg(env, argv[1]);
+  if (service == NULL) return NULL;
+  char* path = utf8_arg(env, argv[2]);
+  if (path == NULL) {
+    free(service);
+    return NULL;
+  }
+  int32_t written = (int32_t)out_length;
+  int32_t status = ((decrypt_fn)library->decrypt)(service, path, algorithm, nonnull(aad), (int32_t)aad_length,
+    (const char*)nonnull(value), (int32_t)value_length, out == NULL ? empty_buffer : out, &written);
+  if (status != 0) secure_zero(out, out_length);
+  free(service);
+  free(path);
+  return status_and_written(env, status, written);
+}
+
+/* encryptWrapped(library, service, payload, algorithm, aad, plaintext, value) */
+static napi_value encrypt_wrapped_sync(napi_env env, napi_callback_info info) {
+  size_t argc = 7;
+  napi_value argv[7];
+  CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+  hkdfguard_library* library = library_arg(env, argv[0]);
+  if (library == NULL || !bound(env, library->encrypt_wrapped)) return NULL;
+  int32_t algorithm;
+  uint8_t *payload, *aad, *plaintext, *out;
+  size_t payload_length, aad_length, plaintext_length, out_length;
+  if (!bytes_arg(env, argv[2], &payload, &payload_length) || !algorithm_arg(env, argv[3], &algorithm)
+      || !bytes_arg(env, argv[4], &aad, &aad_length) || !bytes_arg(env, argv[5], &plaintext, &plaintext_length)
+      || !bytes_arg(env, argv[6], &out, &out_length)) return NULL;
+  char* service = utf8_arg(env, argv[1]);
+  if (service == NULL) return NULL;
+  int32_t written = (int32_t)out_length;
+  int32_t status = ((encrypt_wrapped_fn)library->encrypt_wrapped)(service, nonnull(payload), (int32_t)payload_length, algorithm,
+    nonnull(aad), (int32_t)aad_length, nonnull(plaintext), (int32_t)plaintext_length, (char*)(out == NULL ? empty_buffer : out), &written);
+  if (status != 0) secure_zero(out, out_length);
+  free(service);
+  return status_and_written(env, status, written);
+}
+
+/* decryptWrapped(library, service, payload, algorithm, aad, value, plaintext) */
+static napi_value decrypt_wrapped_sync(napi_env env, napi_callback_info info) {
+  size_t argc = 7;
+  napi_value argv[7];
+  CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+  hkdfguard_library* library = library_arg(env, argv[0]);
+  if (library == NULL || !bound(env, library->decrypt_wrapped)) return NULL;
+  int32_t algorithm;
+  uint8_t *payload, *aad, *value, *out;
+  size_t payload_length, aad_length, value_length, out_length;
+  if (!bytes_arg(env, argv[2], &payload, &payload_length) || !algorithm_arg(env, argv[3], &algorithm)
+      || !bytes_arg(env, argv[4], &aad, &aad_length) || !bytes_arg(env, argv[5], &value, &value_length)
+      || !bytes_arg(env, argv[6], &out, &out_length)) return NULL;
+  char* service = utf8_arg(env, argv[1]);
+  if (service == NULL) return NULL;
+  int32_t written = (int32_t)out_length;
+  int32_t status = ((decrypt_wrapped_fn)library->decrypt_wrapped)(service, nonnull(payload), (int32_t)payload_length, algorithm,
+    nonnull(aad), (int32_t)aad_length, (const char*)nonnull(value), (int32_t)value_length, out == NULL ? empty_buffer : out, &written);
+  if (status != 0) secure_zero(out, out_length);
+  free(service);
+  return status_and_written(env, status, written);
+}
+
+/* openSecretFile(library, path, wrapped) */
+static napi_value open_secret_file(napi_env env, napi_callback_info info) {
+  size_t argc = 3;
+  napi_value argv[3];
+  CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+  hkdfguard_library* library = library_arg(env, argv[0]);
+  if (library == NULL || !bound(env, library->open_secret_file)) return NULL;
+  uint8_t* out;
+  size_t out_length;
+  if (!bytes_arg(env, argv[2], &out, &out_length)) return NULL;
+  char* path = utf8_arg(env, argv[1]);
+  if (path == NULL) return NULL;
+  int32_t written = (int32_t)out_length;
+  int32_t status = ((open_secret_fn)library->open_secret_file)(path, out == NULL ? empty_buffer : out, &written);
+  if (status != 0) secure_zero(out, out_length);
+  free(path);
+  return status_and_written(env, status, written);
+}
+
+/* unwrapSecret(library, service, secretName, wrapped, secret) */
+static napi_value unwrap_secret(napi_env env, napi_callback_info info) {
+  size_t argc = 5;
+  napi_value argv[5];
+  CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+  hkdfguard_library* library = library_arg(env, argv[0]);
+  if (library == NULL || !bound(env, library->unwrap_secret)) return NULL;
+  uint8_t *wrapped, *out;
+  size_t wrapped_length, out_length;
+  if (!bytes_arg(env, argv[3], &wrapped, &wrapped_length) || !bytes_arg(env, argv[4], &out, &out_length)) return NULL;
+  char* service = utf8_arg(env, argv[1]);
+  if (service == NULL) return NULL;
+  char* name = utf8_arg(env, argv[2]);
+  if (name == NULL) {
+    free(service);
+    return NULL;
+  }
+  int32_t written = (int32_t)out_length;
+  int32_t status = ((unwrap_secret_fn)library->unwrap_secret)(service, name, nonnull(wrapped), (int32_t)wrapped_length,
+    out == NULL ? empty_buffer : out, &written);
+  if (status != 0) secure_zero(out, out_length);
+  free(service);
+  free(name);
+  return status_and_written(env, status, written);
+}
+
+/*
+ * The calls that may take a KEK operation - generating a DEK, opening a session with its first
+ * encrypt, releasing a wrapped key's session - run on libuv's thread pool, so a TPM or Secure
+ * Enclave never blocks the event loop. The thread-pool thread never touches JavaScript memory:
+ * the library reads the add-on's own copies of the inputs and writes the add-on's own output
+ * buffer, and the result is copied into the caller's buffer on the main thread when the call
+ * completes - a caller's ArrayBuffer can be detached or resized while the call runs. Every copy is
+ * zeroed before it is freed (a plaintext is copied for an encrypt). Each resolves to
+ * [status, written], or, for a release, to [status, 0].
+ */
+enum call_kind { CALL_GENERATE, CALL_ENCRYPT, CALL_ENCRYPT_WRAPPED, CALL_RELEASE };
+
 typedef struct {
   napi_async_work work;
   napi_deferred deferred;
+  enum call_kind kind;
   void* fn;
-  int generate; /* hkdfguard_generate_and_wrap_dek's (and hkdfguard_open_file's) shape, rather than wrap/unwrap's */
-  char* service; /* or, for hkdfguard_open_file, the key file's path */
-  uint8_t* input; /* the add-on's copy of the input; NULL when it is empty */
-  int32_t input_length;
-  uint8_t* output; /* the add-on's output buffer; NULL when the caller's is empty */
+  char* service;
+  char* path; /* CALL_ENCRYPT's key file path */
+  int32_t algorithm;
+  uint8_t* payload; /* CALL_ENCRYPT_WRAPPED's and CALL_RELEASE's wrapped key; never NULL once set up */
+  int32_t payload_length;
+  uint8_t* aad;
+  int32_t aad_length;
+  uint8_t* plaintext;
+  int32_t plaintext_length;
+  uint8_t* output; /* the add-on's output buffer */
   int32_t output_capacity;
   int32_t output_length; /* in: the capacity; out: what the library reports */
-  napi_ref output_ref; /* the caller's result buffer, written only on the main thread */
+  napi_ref output_ref; /* the caller's output buffer, written only on the main thread */
   int32_t status;
-} kms_call;
+} async_call;
 
-static void free_call(napi_env env, kms_call* call) {
-  if (call->input != NULL) {
-    secure_zero(call->input, (size_t)call->input_length);
-    free(call->input);
-  }
-  if (call->output != NULL) {
-    secure_zero(call->output, (size_t)call->output_capacity);
-    free(call->output);
-  }
+static void free_copy(uint8_t* data, int32_t length) {
+  if (data == NULL) return;
+  secure_zero(data, (size_t)length);
+  free(data);
+}
+
+static void free_call(napi_env env, async_call* call) {
+  free_copy(call->payload, call->payload_length);
+  free_copy(call->aad, call->aad_length);
+  free_copy(call->plaintext, call->plaintext_length);
+  free_copy(call->output, call->output_capacity);
   if (call->output_ref != NULL) napi_delete_reference(env, call->output_ref);
   free(call->service);
+  free(call->path);
   free(call);
+}
+
+/* A zero-filled copy of at least one byte (so never NULL), holding `length` bytes of `data`. */
+static uint8_t* copy_of(const uint8_t* data, size_t length) {
+  uint8_t* copy = calloc(1, length == 0 ? 1 : length);
+  if (copy != NULL && length > 0) memcpy(copy, data, length);
+  return copy;
 }
 
 static void execute_call(napi_env env, void* data) {
   (void)env;
-  kms_call* call = data;
-  call->status = call->generate
-    ? ((generate_fn)call->fn)(call->service, call->output, &call->output_length)
-    : ((wrap_fn)call->fn)(call->service, call->input, call->input_length, call->output, &call->output_length);
+  async_call* call = data;
+  switch (call->kind) {
+    case CALL_GENERATE:
+      call->status = ((generate_fn)call->fn)(call->service, call->output, &call->output_length);
+      break;
+    case CALL_ENCRYPT:
+      call->status = ((encrypt_fn)call->fn)(call->service, call->path, call->algorithm, call->aad, call->aad_length,
+        call->plaintext, call->plaintext_length, (char*)call->output, &call->output_length);
+      break;
+    case CALL_ENCRYPT_WRAPPED:
+      call->status = ((encrypt_wrapped_fn)call->fn)(call->service, call->payload, call->payload_length, call->algorithm,
+        call->aad, call->aad_length, call->plaintext, call->plaintext_length, (char*)call->output, &call->output_length);
+      break;
+    case CALL_RELEASE:
+      call->status = ((release_fn)call->fn)(call->service, call->payload, call->payload_length);
+      call->output_length = 0;
+      break;
+  }
 }
 
 static void complete_call(napi_env env, napi_status status, void* data) {
-  kms_call* call = data;
-  const char* failure = status == napi_ok ? NULL : "hkdfguard_native: the KMS call was cancelled";
+  async_call* call = data;
+  const char* failure = status == napi_ok ? NULL : "hkdfguard_native: the native call was cancelled";
 
   /* On success, copy what the library wrote into the caller's buffer - provided it is still there at
    * its full size. A count out of range is not copied; it is reported, and refused by the caller. */
   int32_t written = call->output_length;
-  if (failure == NULL && call->status == 0 && written > 0 && written <= call->output_capacity) {
+  if (failure == NULL && call->kind != CALL_RELEASE && call->status == 0 && written > 0 && written <= call->output_capacity) {
     napi_value target_value = NULL;
     uint8_t* target = NULL;
     size_t target_length = 0;
     if (napi_get_reference_value(env, call->output_ref, &target_value) != napi_ok || target_value == NULL
         || !typed_bytes(env, target_value, &target, &target_length) || target == NULL || target_length < (size_t)written) {
-      failure = "hkdfguard_native: the result buffer was detached or shrunk during the KMS call";
+      failure = "hkdfguard_native: the output buffer was detached or shrunk during the native call";
     } else {
       memcpy(target, call->output, (size_t)written);
     }
   }
 
   if (failure == NULL) {
-    napi_value result;
-    napi_create_array_with_length(env, 2, &result);
-    napi_set_element(env, result, 0, js_int(env, call->status));
-    napi_set_element(env, result, 1, js_int(env, written));
-    napi_resolve_deferred(env, call->deferred, result);
+    napi_resolve_deferred(env, call->deferred, status_and_written(env, call->status, written));
   } else {
     napi_value message, error;
     napi_create_string_utf8(env, failure, NAPI_AUTO_LENGTH, &message);
@@ -382,76 +631,93 @@ static void complete_call(napi_env env, napi_status status, void* data) {
   free_call(env, call);
 }
 
-/* start_call(env, info, which): wrapDek/unwrapDek(library, service, input, output),
- * generateAndWrapDek(library, service, output) or openFile(library, path, output). */
-static napi_value start_call(napi_env env, napi_callback_info info, int which) {
-  size_t argc = 4;
-  napi_value argv[4];
+/*
+ * start_call(env, info, kind):
+ *   generateAndWrapDek(library, service, payload)
+ *   encryptAsync(library, service, keyFilePath, algorithm, aad, plaintext, value)
+ *   encryptWrappedAsync(library, service, payload, algorithm, aad, plaintext, value)
+ *   releaseWrappedKey(library, service, payload)
+ */
+static napi_value start_call(napi_env env, napi_callback_info info, enum call_kind kind) {
+  size_t argc = 7;
+  napi_value argv[7];
   CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
-  kms_library* library = library_arg(env, argv[0]);
+  hkdfguard_library* library = library_arg(env, argv[0]);
   if (library == NULL) return NULL;
+  void* fn = kind == CALL_GENERATE ? library->generate : kind == CALL_ENCRYPT ? library->encrypt
+    : kind == CALL_ENCRYPT_WRAPPED ? library->encrypt_wrapped : library->release;
+  if (!bound(env, fn)) return NULL;
 
-  kms_call* call = calloc(1, sizeof(kms_call));
+  async_call* call = calloc(1, sizeof(async_call));
   if (call == NULL) {
     napi_throw_error(env, NULL, "hkdfguard_native: out of memory");
     return NULL;
   }
-  call->generate = which >= 2;
-  call->fn = which == 0 ? library->wrap : which == 1 ? library->unwrap : which == 2 ? library->generate : library->open_file;
-  if (call->fn == NULL) {
-    free(call);
-    napi_throw_error(env, NULL, "hkdfguard_native: the library is not bound");
-    return NULL;
-  }
+  call->kind = kind;
+  call->fn = fn;
 
-  call->service = utf8_arg(env, argv[1]);
-  napi_value output_value = argv[call->generate ? 2 : 3];
-  uint8_t* input = NULL;
-  uint8_t* output = NULL;
-  size_t input_length = 0, output_length = 0;
-  if (call->service == NULL
-      || (!call->generate && !bytes_arg(env, argv[2], &input, &input_length))
-      || !bytes_arg(env, output_value, &output, &output_length)) {
+  uint8_t *payload = NULL, *aad = NULL, *plaintext = NULL, *output = NULL;
+  size_t payload_length = 0, aad_length = 0, plaintext_length = 0, output_length = 0;
+  napi_value output_value = NULL;
+  int ok = (call->service = utf8_arg(env, argv[1])) != NULL;
+  switch (kind) {
+    case CALL_GENERATE:
+      output_value = argv[2];
+      ok = ok && bytes_arg(env, output_value, &output, &output_length);
+      break;
+    case CALL_ENCRYPT:
+    case CALL_ENCRYPT_WRAPPED:
+      output_value = argv[6];
+      ok = ok && (kind == CALL_ENCRYPT ? (call->path = utf8_arg(env, argv[2])) != NULL : bytes_arg(env, argv[2], &payload, &payload_length))
+        && algorithm_arg(env, argv[3], &call->algorithm) && bytes_arg(env, argv[4], &aad, &aad_length)
+        && bytes_arg(env, argv[5], &plaintext, &plaintext_length) && bytes_arg(env, output_value, &output, &output_length);
+      break;
+    case CALL_RELEASE:
+      ok = ok && bytes_arg(env, argv[2], &payload, &payload_length);
+      break;
+  }
+  if (!ok) {
     free_call(env, call);
     return NULL;
   }
 
-  /* The library gets copies (see kms_call); an empty buffer stays NULL, which it rejects itself. */
-  call->input_length = (int32_t)input_length;
+  /* The library gets copies (see async_call), each at least one byte so never NULL. */
+  call->payload_length = (int32_t)payload_length;
+  call->aad_length = (int32_t)aad_length;
+  call->plaintext_length = (int32_t)plaintext_length;
   call->output_capacity = call->output_length = (int32_t)output_length;
-  if (input_length > 0) {
-    call->input = malloc(input_length);
-    if (call->input != NULL) memcpy(call->input, input, input_length);
-  }
-  if (output_length > 0) call->output = calloc(1, output_length);
-  if ((input_length > 0 && call->input == NULL) || (output_length > 0 && call->output == NULL)) {
+  call->payload = copy_of(payload, payload_length);
+  call->aad = copy_of(aad, aad_length);
+  call->plaintext = copy_of(plaintext, plaintext_length);
+  call->output = copy_of(NULL, output_length);
+  if (call->payload == NULL || call->aad == NULL || call->plaintext == NULL || call->output == NULL) {
     free_call(env, call);
     napi_throw_error(env, NULL, "hkdfguard_native: out of memory");
     return NULL;
   }
 
   napi_value promise, name;
-  if (napi_create_reference(env, output_value, 1, &call->output_ref) != napi_ok
+  if ((output_value != NULL && napi_create_reference(env, output_value, 1, &call->output_ref) != napi_ok)
       || napi_create_promise(env, &call->deferred, &promise) != napi_ok
-      || napi_create_string_utf8(env, "hkdfguard_kms_call", NAPI_AUTO_LENGTH, &name) != napi_ok
+      || napi_create_string_utf8(env, "hkdfguard_native_call", NAPI_AUTO_LENGTH, &name) != napi_ok
       || napi_create_async_work(env, NULL, name, execute_call, complete_call, call, &call->work) != napi_ok) {
     free_call(env, call);
-    napi_throw_error(env, NULL, "hkdfguard_native: the KMS call could not be started");
+    napi_throw_error(env, NULL, "hkdfguard_native: the native call could not be started");
     return NULL;
   }
   if (napi_queue_async_work(env, call->work) != napi_ok) {
     napi_delete_async_work(env, call->work);
     free_call(env, call);
-    napi_throw_error(env, NULL, "hkdfguard_native: the KMS call could not be queued");
+    napi_throw_error(env, NULL, "hkdfguard_native: the native call could not be queued");
     return NULL;
   }
   return promise;
 }
 
-static napi_value wrap_dek(napi_env env, napi_callback_info info) { return start_call(env, info, 0); }
-static napi_value unwrap_dek(napi_env env, napi_callback_info info) { return start_call(env, info, 1); }
-static napi_value generate_and_wrap_dek(napi_env env, napi_callback_info info) { return start_call(env, info, 2); }
-static napi_value open_file(napi_env env, napi_callback_info info) { return start_call(env, info, 3); }
+static napi_value generate_and_wrap_dek(napi_env env, napi_callback_info info) { return start_call(env, info, CALL_GENERATE); }
+static napi_value encrypt_async(napi_env env, napi_callback_info info) { return start_call(env, info, CALL_ENCRYPT); }
+static napi_value encrypt_wrapped_async(napi_env env, napi_callback_info info) { return start_call(env, info, CALL_ENCRYPT_WRAPPED); }
+static napi_value release_wrapped_key(napi_env env, napi_callback_info info) { return start_call(env, info, CALL_RELEASE); }
 
 /* hardenProcess(library, flags): hkdfguard_harden_process_with_flags' status. Synchronous, on the
  * main thread: it changes process-wide state once, at startup, and returns quickly. The TypeScript
@@ -460,7 +726,7 @@ static napi_value harden_process(napi_env env, napi_callback_info info) {
   size_t argc = 2;
   napi_value argv[2];
   CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
-  kms_library* library = library_arg(env, argv[0]);
+  hkdfguard_library* library = library_arg(env, argv[0]);
   if (library == NULL) return NULL;
   napi_valuetype type;
   uint32_t flags = 0;
@@ -469,39 +735,8 @@ static napi_value harden_process(napi_env env, napi_callback_info info) {
     napi_throw_type_error(env, NULL, "hkdfguard_native: expected the hardening flags as a number");
     return NULL;
   }
-  if (library->harden == NULL) {
-    napi_throw_error(env, NULL, "hkdfguard_native: the library is not bound");
-    return NULL;
-  }
+  if (!bound(env, library->harden)) return NULL;
   return js_int(env, ((harden_fn)library->harden)((unsigned int)flags));
-}
-
-/* kekExists(library, service): [status, exists] from hkdfguard_kek_exists, or null when the library
- * has no such export. Synchronous: it is a quick lookup, used by the tests to tell "not provisioned"
- * from a failure. */
-typedef int32_t (*kek_exists_fn)(const char*, int32_t*);
-
-static napi_value kek_exists(napi_env env, napi_callback_info info) {
-  size_t argc = 2;
-  napi_value argv[2];
-  CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
-  kms_library* library = library_arg(env, argv[0]);
-  if (library == NULL) return NULL;
-  kek_exists_fn fn = (kek_exists_fn)find_symbol(library->handle, "hkdfguard_kek_exists");
-  if (fn == NULL) return js_null(env);
-  char* service = utf8_arg(env, argv[1]);
-  if (service == NULL) return NULL;
-
-  int32_t exists = 0;
-  int32_t status = fn(service, &exists);
-  free(service);
-  napi_value result;
-  napi_create_array_with_length(env, 2, &result);
-  napi_set_element(env, result, 0, js_int(env, status));
-  napi_value present;
-  napi_get_boolean(env, exists != 0, &present);
-  napi_set_element(env, result, 1, present);
-  return result;
 }
 
 /* --- What the loader actually mapped ------------------------------------------------------------ */
@@ -512,7 +747,7 @@ static napi_value symbol_image_path(napi_env env, napi_callback_info info) {
   size_t argc = 2;
   napi_value argv[2];
   CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
-  kms_library* library = library_arg(env, argv[0]);
+  hkdfguard_library* library = library_arg(env, argv[0]);
   if (library == NULL) return NULL;
   char* symbol = utf8_arg(env, argv[1]);
   if (symbol == NULL) return NULL;
@@ -952,12 +1187,17 @@ NAPI_MODULE_INIT() {
     { "load", NULL, load, NULL, NULL, NULL, napi_enumerable, NULL },
     { "unload", NULL, unload, NULL, NULL, NULL, napi_enumerable, NULL },
     { "bind", NULL, bind, NULL, NULL, NULL, napi_enumerable, NULL },
-    { "wrapDek", NULL, wrap_dek, NULL, NULL, NULL, napi_enumerable, NULL },
-    { "unwrapDek", NULL, unwrap_dek, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "encrypt", NULL, encrypt_sync, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "decrypt", NULL, decrypt_sync, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "encryptWrapped", NULL, encrypt_wrapped_sync, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "decryptWrapped", NULL, decrypt_wrapped_sync, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "openSecretFile", NULL, open_secret_file, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "unwrapSecret", NULL, unwrap_secret, NULL, NULL, NULL, napi_enumerable, NULL },
     { "generateAndWrapDek", NULL, generate_and_wrap_dek, NULL, NULL, NULL, napi_enumerable, NULL },
-    { "openFile", NULL, open_file, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "encryptAsync", NULL, encrypt_async, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "encryptWrappedAsync", NULL, encrypt_wrapped_async, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "releaseWrappedKey", NULL, release_wrapped_key, NULL, NULL, NULL, napi_enumerable, NULL },
     { "hardenProcess", NULL, harden_process, NULL, NULL, NULL, napi_enumerable, NULL },
-    { "kekExists", NULL, kek_exists, NULL, NULL, NULL, napi_enumerable, NULL },
     { "symbolImagePath", NULL, symbol_image_path, NULL, NULL, NULL, napi_enumerable, NULL },
 #if defined(__linux__)
     { "loadedPath", NULL, loaded_path, NULL, NULL, NULL, napi_enumerable, NULL },

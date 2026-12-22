@@ -60,10 +60,11 @@ export const LINUX_STARTUP_ENVIRONMENT = '/proc/self/environ';
 export const LINUX_REFUSED_VARIABLES: readonly string[] = ['LD_PROFILE', 'LD_DYNAMIC_WEAK'];
 
 /**
- * The oldest Linux native library package this loader accepts ([major, minor, patch]): 0.9.2, as on
- * Windows and macOS. Raise it when a release fixes a security issue.
+ * The oldest Linux native library package this loader accepts ([major, minor, patch]): 0.9.4, as on
+ * Windows and macOS. Raise it when a release fixes a security issue. A development build that
+ * reports 0.9.4 but lacks the wrapped-key functions is told apart by its exports (NativeCapabilities).
  */
-export const LINUX_MINIMUM_LIBRARY_VERSION: readonly [number, number, number] = [0, 9, 2];
+export const LINUX_MINIMUM_LIBRARY_VERSION: readonly [number, number, number] = [0, 9, 4];
 /** The package managers asked which package owns the library, at the only paths they are run from. */
 export const LINUX_DPKG_QUERY = '/usr/bin/dpkg-query';
 export const LINUX_RPM = '/usr/bin/rpm';

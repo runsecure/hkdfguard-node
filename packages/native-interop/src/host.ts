@@ -1,21 +1,21 @@
 import { HkdfGuardError } from '@runsecure/hkdfguard-abstractions';
 import { classify, UnsupportedPlatformError } from './errors.js';
-import type { KmsLibrary } from './library.js';
+import type { NativeLibrary } from './library.js';
 
-function loadPlatformLibrary(): KmsLibrary {
+function loadPlatformLibrary(): NativeLibrary {
   // Each loader is required only on its own platform.
   /* eslint-disable @typescript-eslint/no-require-imports */
   switch (process.platform) {
     case 'darwin': return (require('./darwin.js') as typeof import('./darwin.js')).loadDarwinLibrary(userInstallAllowed);
     case 'linux': return (require('./linux.js') as typeof import('./linux.js')).loadLinuxLibrary();
     case 'win32': return (require('./windows.js') as typeof import('./windows.js')).loadWindowsLibrary();
-    default: throw new UnsupportedPlatformError(`There is no HkdfGuard native KMS library for ${process.platform}/${process.arch}.`);
+    default: throw new UnsupportedPlatformError(`There is no HkdfGuard native library for ${process.platform}/${process.arch}.`);
   }
   /* eslint-enable @typescript-eslint/no-require-imports */
 }
 
-let loaded: KmsLibrary | undefined;
-let loader: () => KmsLibrary = loadPlatformLibrary;
+let loaded: NativeLibrary | undefined;
+let loader: () => NativeLibrary = loadPlatformLibrary;
 let userInstallAllowed = false;
 
 /**
@@ -29,16 +29,16 @@ export function allowMacUserInstall(): void {
   if (userInstallAllowed) return;
   if (loaded !== undefined) {
     throw new HkdfGuardError('ERR_HKDFGUARD_INVALID_STATE', 'The HkdfGuard native library is already loaded: call allowMacUserInstall() '
-      + 'before the first NativeKeyWrapperV1.create or hardenProcess.');
+      + 'before the library is first used (the first key opened, or hardenProcess).');
   }
   userInstallAllowed = true;
 }
 
 /**
- * Verifies and loads the current OS's native KMS library once per process, returning the same
+ * Verifies and loads the current OS's native library once per process, returning the same
  * binding every later call. A failure isn't cached, so a fixed installation is picked up next time.
  */
-export function hostLibrary(): KmsLibrary {
+export function hostLibrary(): NativeLibrary {
   if (loaded === undefined) {
     try {
       loaded = loader();
@@ -50,7 +50,7 @@ export function hostLibrary(): KmsLibrary {
 }
 
 /** @internal Replaces the platform loader, starting from nothing loaded; returns a function restoring it. */
-export function swapLoaderForTesting(replacement: () => KmsLibrary): () => void {
+export function swapLoaderForTesting(replacement: () => NativeLibrary): () => void {
   const previous = { loaded, loader, userInstallAllowed };
   loaded = undefined;
   loader = replacement;

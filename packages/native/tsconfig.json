@@ -1,0 +1,27 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": [
+    "src"
+  ],
+  "references": [
+    {
+      "path": "../abstractions"
+    },
+    {
+      "path": "../diagnostics"
+    },
+    {
+      "path": "../native-interop"
+    },
+    {
+      "path": "../cryptoprovider-managed"
+    },
+    {
+      "path": "../test-support"
+    }
+  ]
+}

@@ -20,20 +20,20 @@ import { spawn } from 'node:child_process';
 /** How long the first native call under a service may take on macOS. */
 export const NATIVE_ACCESS_TIMEOUT_MS = 60_000;
 
-// The child: loads the package from its entry module - allowing the per-user install, as the tests
-// do on a developer Mac - and makes one generateAndWrap under the service.
+// The child: loads native-interop from its entry module - allowing the per-user install, as the tests
+// do on a developer Mac - and generates one wrapped DEK under the service, which reaches its KEK.
 const PROBE = `
 const [entry, service, capacity] = process.argv.slice(1);
-const { NativeKeyWrapperV1, allowMacUserInstall } = require(entry);
+const { HkdfGuardNative, allowMacUserInstall } = require(entry);
 allowMacUserInstall?.();
-NativeKeyWrapperV1.create(service).generateAndWrap(new Uint8Array(Number(capacity))).then(() => process.exit(0), () => process.exit(0));
+HkdfGuardNative.generateAndWrapDek(service, new Uint8Array(Number(capacity))).then(() => process.exit(0), () => process.exit(0));
 `;
 
 const checked = new Map<string, Promise<void>>();
 
 /**
  * Resolves once a native call under `service` has returned - on macOS, from a child process that
- * loads `packageEntry` (native-interop's wrapper module, exporting NativeKeyWrapperV1) - and
+ * loads `packageEntry` (native-interop's entry module, exporting HkdfGuardNative) - and
  * rejects, explaining the unanswered keychain dialog, when it has not after `timeoutMs`. Once per
  * service per process. Resolves at once off macOS.
  */
@@ -47,7 +47,7 @@ export function awaitNativeAccess(service: string, packageEntry: string, timeout
   return pending;
 }
 
-/** The probe itself, on any platform and uncached: one generateAndWrap in a child process, with a deadline. */
+/** The probe itself, on any platform and uncached: one generateAndWrapDek in a child process, with a deadline. */
 export function probeNativeAccess(service: string, packageEntry: string, timeoutMs = NATIVE_ACCESS_TIMEOUT_MS): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const child = spawn(process.execPath, ['-e', PROBE, packageEntry, service, '512'], { stdio: 'ignore' });

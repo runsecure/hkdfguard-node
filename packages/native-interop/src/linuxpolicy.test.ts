@@ -359,12 +359,12 @@ describe('Linux library version', () => {
   });
 
   it('accepts the minimum or later, and refuses an older, unreadable or unknown version', () => {
-    assert.deepEqual(LINUX_MINIMUM_LIBRARY_VERSION, [0, 9, 2]);
-    for (const version of ['0.9.2', '0.9.2-1', '0.9.3', '0.10.0-2', '1:1.0.0-1']) linuxRequireMinimumVersion(LIBRARY, version);
-    for (const version of ['0.9.1', '0.9.1-9', '0.9.0', '0.8.99', '1:0.9.1-1', '0.0.0']) {
-      untrusted(() => linuxRequireMinimumVersion(LIBRARY, version), LIBRARY, 'older than the minimum', '0.9.2');
+    assert.deepEqual(LINUX_MINIMUM_LIBRARY_VERSION, [0, 9, 4]);
+    for (const version of ['0.9.4', '0.9.4-1', '0.9.5', '0.10.0-2', '1:1.0.0-1']) linuxRequireMinimumVersion(LIBRARY, version);
+    for (const version of ['0.9.3', '0.9.2-1', '0.9.1-9', '0.9.0', '0.8.99', '1:0.9.3-1', '0.0.0']) {
+      untrusted(() => linuxRequireMinimumVersion(LIBRARY, version), LIBRARY, 'older than the minimum', '0.9.4');
     }
     untrusted(() => linuxRequireMinimumVersion(LIBRARY, 'unstable'), "can't read", 'unstable');
-    untrusted(() => linuxRequireMinimumVersion(LIBRARY, undefined), 'no installed package', LIBRARY, '0.9.2');
+    untrusted(() => linuxRequireMinimumVersion(LIBRARY, undefined), 'no installed package', LIBRARY, '0.9.4');
   });
 });
