@@ -18,7 +18,7 @@ L14, L9 and L10, and W8's L12. What couldn't run here:
   fake add-on; neither has run on Windows.
 - L12's script parses and its C# compiles as C# 5; it hasn't run on Windows.
 
-Phase 3 is done, not yet committed: W3 (H1, H2, H8, the D7 pins, H3's README, and the certificate
+Phase 3 is committed (`4eacbab`): W3 (H1, H2, H8, the D7 pins, H3's README, and the certificate
 items of H14), W4 (H4, H5, H6, H7, and the Vault items of H14), W5 (H13), W7 (H10, the flags,
 `SharedArrayBuffer`, `queue_call`, the `/proc/self/environ` note and the stale comments), W6 (the
 securefile items of H14) and W8 (H12). Departures from the plan, and what couldn't run here:
@@ -31,7 +31,7 @@ securefile items of H14) and W8 (H12). Departures from the plan, and what couldn
   (`/Qspectre`, `/sdl`, `/CETCOMPAT`) compile with mingw or are tested with fakes, but haven't run on
   Windows. H12 ran in a Debian container, not on a TPM host.
 - The OpenSSL interposition and `tctildr` questions were reasoned about, not tested; see H14.
-- D6 (revocation) is recorded, not built. H9 (release job privileges) wasn't in phase 3.
+- D6 (revocation) is recorded, not built. H9 was done in phase 1 (`42186ba`); its box is now ticked.
 
 ## 1. Summary
 

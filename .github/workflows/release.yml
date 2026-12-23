@@ -83,9 +83,10 @@
 #     under Staged Packages on npmjs.com (which also publishes a public 0.0.0-stage placeholder),
 #     then run scripts/configure-trusted-publishing.sh before the next release.
 #   - The "release" environment (Settings > Environments): deployment branches restricted to main
-#     only (no tags), required reviewers, self-review prevented, and administrators not allowed to
-#     bypass. This is what keeps a release to reviewed code: a publish to npm can be deprecated but
-#     never truly undone.
+#     only (no tags), required reviewers, and administrators not allowed to bypass. Prevent
+#     self-review once there is more than one reviewer; with a single maintainer it must stay off,
+#     or no one could approve the releases they start. This is what keeps a release to reviewed
+#     code: a publish to npm can be deprecated but never truly undone.
 #   - A tag ruleset on v* restricting creation, update and deletion to release managers (and the
 #     GitHub Actions app, which creates the tag here). Older commits still carry a tag-triggered
 #     release.yml; the ruleset stops anyone running one by tagging such a commit.
