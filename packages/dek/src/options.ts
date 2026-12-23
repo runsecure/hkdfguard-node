@@ -2,6 +2,7 @@ import {
   HkdfGuardError, InvalidArgumentError, isAeadAlgorithm, isEphemeralKeyStorage, jsonErrorLocation, jsonKind, parseAeadAlgorithm, serviceNameProblem,
   type AeadAlgorithm, type CryptoProviderFactory, type EphemeralKeyStorage,
 } from '@runsecure/hkdfguard-abstractions';
+import { duplicateJsonMember } from '@runsecure/hkdfguard-abstractions/internal';
 import { keyFileSupersededProblem, MAX_EPHEMERAL_KEY_ROTATION_HOURS, type KeyRingConfig } from './build.js';
 
 /** The longest EphemeralKeyRetentionHours accepted: ten years, as in every port. */
@@ -131,8 +132,9 @@ export function keyRingConfigFromOptions(options: KeyRingOptions, cryptoProvider
  * ignored, and numbers and booleans may be given as strings ("60", "true") - which is how
  * environment-variable overrides arrive. The result is not validated; keyRingConfigFromOptions does that.
  *
- * @throws InvalidArgumentError bad JSON, a missing section, or a value of the wrong type. Messages
- * name the field and the kind of value found, never the value or any of the document.
+ * @throws InvalidArgumentError bad JSON, a member named twice in one object (anywhere in the
+ * document, as .NET's configuration refuses it), a missing section, or a value of the wrong type.
+ * Messages name the field and the kind of value found, never the value or any of the document.
  */
 export function keyRingOptionsFromJson(document: string, section = 'HkdfGuard'): KeyRingOptions {
   const fail = (message: string) => new InvalidArgumentError(message, 'ERR_HKDFGUARD_INVALID_OPTIONS_JSON');
@@ -142,6 +144,9 @@ export function keyRingOptionsFromJson(document: string, section = 'HkdfGuard'):
   } catch (error) {
     throw fail(`Reading options section '${section}': invalid JSON${jsonErrorLocation(error)}.`);
   }
+  // JSON.parse keeps the last of two members of one name. Option names aren't secret, so it's named.
+  const duplicate = duplicateJsonMember(document);
+  if (duplicate !== undefined) throw fail(`Reading options section '${section}': the JSON document names '${duplicate}' more than once in one object.`);
   for (const name of section === '' ? [] : section.split(':')) {
     const child = isObject(node) ? memberIgnoringCase(node, name) : undefined;
     if (child === undefined) throw fail(`The JSON document has no '${section}' section.`);

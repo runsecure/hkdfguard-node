@@ -1,7 +1,11 @@
 import { cacheMatchKey, HkdfGuardError, InvalidArgumentError, jsonErrorLocation } from '@runsecure/hkdfguard-abstractions';
+import { duplicateJsonMember } from '@runsecure/hkdfguard-abstractions/internal';
 import type { Lookup } from './reader.js';
 
-/** Two configuration keys that differ only in ASCII case, which would make a lookup ambiguous. */
+/**
+ * Two configuration keys that differ only in ASCII case, which would make a lookup ambiguous, or a
+ * JSON member named twice in one object.
+ */
 export class DuplicateKeyError extends HkdfGuardError {
   constructor(message: string) {
     super('ERR_HKDFGUARD_DUPLICATE_CONFIGURATION_KEY', message);
@@ -52,7 +56,8 @@ export function envLookup(prefix = '', env: Readonly<Record<string, string | und
  *
  * @throws InvalidArgumentError the document is not a JSON object. Its message gives only where the
  * JSON is broken, never any of the document, which holds secrets.
- * @throws DuplicateKeyError two keys differ only in ASCII case.
+ * @throws DuplicateKeyError two keys differ only in ASCII case, or an object names a member twice -
+ * which JSON.parse would take the last of, and .NET's configuration refuses.
  */
 export function flattenJson(document: string): Record<string, string> {
   let root: unknown;
@@ -67,6 +72,9 @@ export function flattenJson(document: string): Record<string, string> {
   if (root === null || typeof root !== 'object' || Array.isArray(root)) {
     throw new InvalidArgumentError('Invalid JSON: the document must be an object.', 'ERR_HKDFGUARD_INVALID_JSON');
   }
+  // Configuration keys aren't secret, so the member is named, as a case clash's keys are.
+  const duplicate = duplicateJsonMember(document);
+  if (duplicate !== undefined) throw new DuplicateKeyError(`'${duplicate}' appears more than once in one object.`);
 
   const values: Record<string, string> = {};
   const seen = new Map<string, string>();

@@ -95,8 +95,10 @@ export class CertificateOptionsValidator {
     if (requirePrivateKey) {
       if (typeof linux.keyUri !== 'string' || linux.keyUri.trim() === '') {
         failures.push('Linux.KeyUri is required: the key as the provider names it, e.g. "pkcs11:token=...;object=..." or a TSS2 key file\'s path.');
-      } else if (this.platform === 'linux') {
-        const problem = providerKeyProblem(linux.keyUri);
+      } else {
+        // The PIN is refused on every host: it's in the configuration wherever that is read.
+        const problem = this.platform === 'linux' ? providerKeyProblem(linux.keyUri)
+          : linux.keyUri.slice(0, 'pkcs11:'.length).toLowerCase() === 'pkcs11:' ? pkcs11UriProblem(linux.keyUri) : undefined;
         if (problem !== undefined) failures.push(problem);
       }
     }
@@ -156,10 +158,11 @@ function validateName(what: string, name: unknown, failures: string[]): void {
 
 /**
  * Why a Linux KeyUri can't be given to Node's OpenSSL through a provider's decoder; undefined for one
- * that can: a `pkcs11:` URI, or an absolute path (optionally `file:`-prefixed), by the host's rules.
+ * that can: a `pkcs11:` URI without a `pin-value`, or an absolute path (optionally `file:`-prefixed),
+ * by the host's rules. No message repeats the URI, which may hold the token's PIN however it's spelt.
  */
 export function providerKeyProblem(keyUri: string): string | undefined {
-  if (keyUri.startsWith('pkcs11:')) return undefined;
+  if (keyUri.startsWith('pkcs11:')) return pkcs11UriProblem(keyUri);
   if (keyUri.startsWith('handle:')) {
     return `Linux.KeyUri '${keyUri}' is a persistent TPM handle, which Node can't open: node:crypto and node:tls read a key only from PEM, `
       + "through the provider's decoder, and have no OSSL_STORE API. Give the path of the key's TSS2 PRIVATE KEY PEM file instead "
@@ -170,6 +173,28 @@ export function providerKeyProblem(keyUri: string): string | undefined {
     // Not quoted: a pkcs11: URI spelt in another case, or after a space, comes here, and may carry a pin-value.
     return 'Linux.KeyUri must be a "pkcs11:" URI (in lower case, with nothing before it) or the absolute path of a key file the provider '
       + 'decodes (a TSS2 PRIVATE KEY PEM, for tpm2).';
+  }
+  return undefined;
+}
+
+/**
+ * Why a `pkcs11:` URI can't be configured; undefined if it can. RFC 7512 splits path attributes on
+ * ';' and query attributes on '&', after a '?', and any name may be percent-encoded: every attribute
+ * is decoded before its name is compared, so "pin%2Dvalue" or "?PIN-VALUE=" is found too.
+ */
+function pkcs11UriProblem(keyUri: string): string | undefined {
+  for (const attribute of keyUri.slice('pkcs11:'.length).split(/[;?&]/)) {
+    const raw = attribute.split('=', 1)[0]!;
+    let name: string;
+    try {
+      name = decodeURIComponent(raw);
+    } catch {
+      name = raw;
+    }
+    if (name.trim().toLowerCase() === 'pin-value') {
+      return "Linux.KeyUri holds the token's PIN (pin-value), which doesn't belong in configuration. Name a file only the service can "
+        + "read with pin-source=file:/path/to/pin instead, or set the PIN in the provider's own configuration.";
+    }
   }
   return undefined;
 }

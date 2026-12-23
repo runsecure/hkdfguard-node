@@ -115,7 +115,8 @@ mkdir tokens && printf 'directories.tokendir = %s/tokens\n' "$PWD" > softhsm2.co
 export SOFTHSM2_CONF=$PWD/softhsm2.conf
 softhsm2-util --init-token --free --label hkdfguard --pin 1234 --so-pin 5678
 pkcs11-tool --module /usr/lib/softhsm/libsofthsm2.so --login --pin 1234 --keypairgen --key-type EC:prime256v1 --label tls --id 01
-URI='pkcs11:token=hkdfguard;object=tls;type=private?pin-value=1234'   # or pin-source=file:/path/to/pin
+(umask 077 && printf 1234 > "$PWD/token.pin")   # the PIN, in a file only you can read
+URI="pkcs11:token=hkdfguard;object=tls;type=private?pin-source=file:$PWD/token.pin"
 openssl req -provider pkcs11 -provider default -new -x509 -key "$URI" -subj /CN=api.example.com -days 30 -out tls.crt
 ```
 
@@ -140,7 +141,7 @@ activate = 1
 ```
 
 ```json
-"Certificate": { "Linux": { "Provider": "pkcs11", "KeyUri": "pkcs11:token=hkdfguard;object=tls;type=private?pin-value=1234", "CertificateFile": "/path/tls.crt" } }
+"Certificate": { "Linux": { "Provider": "pkcs11", "KeyUri": "pkcs11:token=hkdfguard;object=tls;type=private?pin-source=file:/path/token.pin", "CertificateFile": "/path/tls.crt" } }
 ```
 
 ```sh
@@ -151,8 +152,9 @@ node --openssl-config=$PWD/openssl-node.cnf app.js
 `pkcs11-module-quirks = no-deinit` stops SoftHSM crashing the process as it exits. Without the
 configuration, `load` rejects with `OpenSslProviderUnavailableError`.
 
-> **Security:** A `pin-value` in the URI is in your configuration and the process's memory. Prefer
-> `pin-source=file:/path/to/pin` (a file only the service can read) or the token's own login setup.
+> **Security:** A `KeyUri` holding the PIN itself (`pin-value`) is refused, on every host: it would
+> put the PIN in your configuration. Name a file only the service can read with
+> `pin-source=file:/path/to/pin`, or set the PIN in the provider's configuration.
 
 ### Linux: a key in the TPM (tpm2-openssl)
 

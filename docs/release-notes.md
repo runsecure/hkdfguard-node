@@ -132,6 +132,20 @@ unchanged; the repository's compatibility corpora check it.
 
 ### Fixes
 
+- **A `pkcs11:` key URI holding the token's PIN is refused.** A Linux `KeyUri` with a `pin-value`
+  attribute, in the path or the query, in any case or percent-encoded, now fails validation on every
+  host, without the URI being quoted: it put the PIN in the configuration. Name a file only the
+  service can read with `pin-source=file:...`, or set the PIN in pkcs11-provider's configuration.
+  Python made the same change.
+- **Windows: seven more class-wide principals are refused as a `KeyFileTrust`**: Self, Restricted,
+  Write Restricted, IUSR, IIS_IUSRS, Pre-Windows 2000 Compatible Access and Authentication authority
+  asserted identity. Each stands for every account of a kind (every anonymous IIS request, every IIS
+  application pool, every process with a restricted token), not one service. Go refuses the same.
+- **JSON naming a member twice in one object is refused.** `flattenJson` (with
+  `DuplicateKeyError`), `keyRingOptionsFromJson` and `certificateOptionsFromJson` (with
+  `InvalidArgumentError`) took the last of the two, as `JSON.parse` does, so a reviewer reading the
+  first saw a value that wasn't used. An exact duplicate anywhere in the document now fails, naming
+  the member but no value; .NET's configuration refuses one too. Go made the same change.
 - **Vault: a redirect to another port of the address's host isn't followed.** With
   `followRedirects`, the address's own host was trusted on any port, so a node (or anything able to
   answer as it) could send the token to whatever else listened on that machine. The address's host
@@ -399,3 +413,6 @@ unchanged; the repository's compatibility corpora check it.
    `minVersion: 'TLSv1.2'` on any `https.Agent` you pass a Vault client as `agent`.
 9. Re-export any PKCS#12 file made with fewer than 1,000 iterations, and re-add any Google Secret
    Manager version that comes back without a CRC32C.
+10. Move a token PIN out of any `pkcs11:` `KeyUri` (`pin-value`) into a file named with
+    `pin-source=file:...`, remove any member a configuration file names twice in one object, and
+    choose a `KeyFileTrust` other than the principals newly refused on Windows.

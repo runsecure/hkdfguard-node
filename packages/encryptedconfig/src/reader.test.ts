@@ -141,6 +141,16 @@ describe('lookups', () => {
     assert.equal(envLookup('', { odd: 7 } as unknown as Record<string, string>)('odd'), undefined);
   });
 
+  it('flattenJson refuses a member named twice in one object, instead of taking the last', () => {
+    for (const [document, name] of [
+      ['{"ConnectionStrings":{"Admin":"enc::v1::AAAA","Admin":"plain"}}', 'Admin'],
+      ['{"a":1,"a":1}', 'a'], ['{"Hosts":[{"n":"x","n":"y"}]}', 'n'], ['{"k":1,"\u006b":2}', 'k'],
+    ] as const) {
+      assert.throws(() => flattenJson(document), (e: unknown) => e instanceof DuplicateKeyError && e.message === `'${name}' appears more than once in one object.`, document);
+    }
+    assert.deepEqual(flattenJson('{"a":{"k":"1"},"b":{"k":"2"}}'), { 'a:k': '1', 'b:k': '2' });
+  });
+
   it('flattenJson keeps a "__proto__" key as an ordinary entry', () => {
     const values = flattenJson('{"__proto__":{"Secret":"x"},"constructor":"y"}');
     assert.equal(values['__proto__:Secret'], 'x');

@@ -24,6 +24,18 @@ describe('certificateOptionsFromJson', () => {
     assert.deepEqual(certificateOptionsFromJson('{"windows": {"subject": "CN=a"}}', ''), { windows: { subject: 'CN=a' } });
   });
 
+  it('refuses a member named twice in one object, naming it but no value', () => {
+    for (const [document, name] of [
+      ['{"Certificate":{"Thumbprint":"AB","Thumbprint":"CD","Windows":{"Subject":"CN=a"}}}', 'Thumbprint'],
+      ['{"Certificate":{"Linux":{"KeyUri":"pkcs11:token=a","KeyUri":"pkcs11:token=hunter2","CertificateFile":"/c"}}}', 'KeyUri'],
+      ['{"Logging":{"a":1,"a":2},"Certificate":{"Windows":{"Subject":"CN=a"}}}', 'a'],
+    ] as const) {
+      assert.throws(() => certificateOptionsFromJson(document),
+        (e: unknown) => e instanceof Error && (e as { code?: string }).code === 'ERR_HKDFGUARD_INVALID_OPTIONS_JSON'
+          && e.message.includes(`names '${name}' more than once`) && !e.message.includes('hunter2'), document);
+    }
+  });
+
   it('binds Thumbprint and a store Issuer', () => {
     assert.deepEqual(certificateOptionsFromJson('{"Certificate": {"Thumbprint": "AB CD", "Windows": {"Subject": "CN=a", "Issuer": "CN=CA"}}}'),
       { windows: { subject: 'CN=a', issuer: 'CN=CA' }, thumbprint: 'AB CD' });

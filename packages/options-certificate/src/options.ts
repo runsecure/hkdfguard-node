@@ -1,4 +1,5 @@
 import { InvalidArgumentError, jsonErrorLocation, jsonKind } from '@runsecure/hkdfguard-abstractions';
+import { duplicateJsonMember } from '@runsecure/hkdfguard-abstractions/internal';
 
 /** Which certificate store location a {@link CertificateStoreOptions} opens, as .NET names them. */
 export const StoreLocation = {
@@ -92,7 +93,10 @@ export interface CertificateStoreOptions {
 export interface LinuxOpenSslProviderOptions {
   /** The OpenSSL provider that holds the key: "tpm2" (the default) or "pkcs11". */
   provider?: string;
-  /** The key, as the provider names it: a `pkcs11:` URI, or the path to a TPM key blob. */
+  /**
+   * The key, as the provider names it: a `pkcs11:` URI, or the path to a TPM key blob. A URI holding
+   * the token's PIN (`pin-value`) is refused: name the PIN's file with `pin-source=file:...` instead.
+   */
   keyUri?: string;
   /** The certificate, PEM- or DER-encoded, without its key; absolute. */
   certificateFile?: string;
@@ -212,8 +216,8 @@ export function certificateOptionsFromObject(settings: unknown, where = 'Certifi
  * appsettings.json, or a nested path such as "Kestrel:Certificate"; "" reads the whole document.
  * Section names match ignoring case; the section itself is read as {@link certificateOptionsFromObject} reads it.
  *
- * @throws InvalidArgumentError ('ERR_HKDFGUARD_INVALID_OPTIONS_JSON') bad JSON, a missing section, or
- * anything certificateOptionsFromObject refuses
+ * @throws InvalidArgumentError ('ERR_HKDFGUARD_INVALID_OPTIONS_JSON') bad JSON, a member named twice
+ * in one object (anywhere in the document), a missing section, or anything certificateOptionsFromObject refuses
  */
 export function certificateOptionsFromJson(document: string, section = 'Certificate'): CertificateOptions {
   let node: unknown;
@@ -222,6 +226,9 @@ export function certificateOptionsFromJson(document: string, section = 'Certific
   } catch (error) {
     throw fail(`Reading certificate options section '${section}': invalid JSON${jsonErrorLocation(error)}.`);
   }
+  // JSON.parse keeps the last of two members of one name. Option names aren't secret, so it's named.
+  const duplicate = duplicateJsonMember(document);
+  if (duplicate !== undefined) throw fail(`Reading certificate options section '${section}': the JSON document names '${duplicate}' more than once in one object.`);
   for (const name of section === '' ? [] : section.split(':')) {
     const child = isObject(node) ? memberIgnoringCase(node, name) : undefined;
     if (child === undefined) throw fail(`The JSON document has no '${section}' section.`);

@@ -86,6 +86,13 @@ export const NEVER_TRUSTED: ReadonlySet<string> = new Set([
   'S-1-3-0', // Creator Owner
   'S-1-3-4', // Owner Rights
   'S-1-5-13', // Terminal Server User
+  'S-1-5-10', // Self: whichever account the object (a user or computer) stands for
+  'S-1-5-12', // Restricted: every process running with a restricted token
+  'S-1-5-33', // Write Restricted: every process running with a write-restricted token
+  'S-1-5-17', // IUSR: the account every anonymous IIS request runs as
+  'S-1-5-32-568', // IIS_IUSRS: every IIS application pool
+  'S-1-5-32-554', // Pre-Windows 2000 Compatible Access
+  'S-1-18-1', // Authentication authority asserted identity: every account a domain controller vouched for
   'S-1-5-1000', // Other Organization
   'S-1-5-64-10', // NTLM Authentication
   'S-1-5-64-14', // SChannel Authentication

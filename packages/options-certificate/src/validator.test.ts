@@ -120,6 +120,29 @@ describe('CertificateOptionsValidator', () => {
     }
   });
 
+  it("refuses a pkcs11: URI holding the token's PIN, on every host, without repeating it", () => {
+    const withPin = ['pkcs11:token=t;object=k?pin-value=1234', 'pkcs11:token=t;pin-value=1234;object=k', 'pkcs11:token=t?module-name=p11&pin-value=1234',
+      'pkcs11:token=t;PIN-VALUE=1234', 'pkcs11:token=t; pin-value =1234', 'pkcs11:token=t;pin%2Dvalue=1234', 'pkcs11:token=t;%70in-value=1234',
+      'pkcs11:pin-value=1234', 'pkcs11:token=t?pin-value'];
+    for (const platform of ['linux', 'windows', 'macos']) {
+      const validator = new CertificateOptionsValidator(platform);
+      for (const keyUri of withPin) {
+        const failures = validator.validate({ linux: { provider: 'pkcs11', keyUri, certificateFile: abs('a') } });
+        assert.ok(failures.some((f) => f.startsWith("Linux.KeyUri holds the token's PIN (pin-value)") && f.includes('pin-source=file:')), `${platform} ${keyUri}`);
+        assert.ok(!failures.join('\n').includes('1234'), `${platform} ${keyUri}`);
+      }
+    }
+    // Off Linux the scheme is matched in any case, since no other rule refuses the URI there.
+    assert.ok(new CertificateOptionsValidator('windows').validate({ linux: { keyUri: 'PKCS11:token=t?pin-value=1234', certificateFile: abs('a') } })
+      .some((f) => f.startsWith("Linux.KeyUri holds the token's PIN")));
+    // Another attribute naming a PIN's source, or holding "pin-value" in a value, is not a PIN.
+    const linux = new CertificateOptionsValidator('linux');
+    for (const keyUri of ['pkcs11:token=t;object=k?pin-source=file:/run/pin', 'pkcs11:token=pin-value;object=k', 'pkcs11:token=t;object=pin-value=x',
+      'pkcs11:token=t;pin-values=1', 'pkcs11:token=t;object=k%ZZ']) {
+      assert.deepEqual(linux.validate({ linux: { provider: 'pkcs11', keyUri, certificateFile: abs('a') } }), [], keyUri);
+    }
+  });
+
   it("needs absolute paths, by the host's rules", () => {
     const validator = new CertificateOptionsValidator('linux');
     const relative = onWindows ? ['tls.pfx', '\\tls.pfx', 'C:tls.pfx', '/tls.pfx'] : ['tls.pfx', './tls.pfx', 'C:\\tls.pfx'];

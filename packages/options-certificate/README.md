@@ -238,7 +238,7 @@ Without it no decoder takes the key, and the load rejects with `OpenSslProviderU
 a distribution's Node (Ubuntu's `nodejs`, linked to the system's libcrypto) and the official
 nodejs.org binaries (OpenSSL built in) load tpm2-openssl and pkcs11-provider this way; both were
 tested. The provider's own settings - `TPM2OPENSSL_TCTI`, the PKCS#11 module, a token PIN (prefer
-`pin-source=file:...` in the URI, or the provider's configuration, to `pin-value`) - come from its
+`pin-source=file:...` in the URI, or the provider's configuration; a `pin-value` is refused) - come from its
 environment or the configuration file. `privateKeyEngine`/`privateKeyIdentifier` (OpenSSL engines)
 aren't used: engines are deprecated in OpenSSL 3, and no PKCS#11 engine is needed when the provider is.
 
@@ -318,7 +318,7 @@ whose location isn't trusted - the message says what).
   stable codes (above) where .NET throws `OptionsValidationException`, `InvalidOperationException`,
   `CryptographicException` and `KeyNotFoundException`. The validator also refuses, where the source
   is otherwise usable, a macOS store other than My and a Linux `KeyUri` that is neither a `pkcs11:`
-  URI nor an absolute path.
+  URI nor an absolute path, and on every host a `pkcs11:` URI holding the token's PIN (`pin-value`).
 
 ## Tests
 

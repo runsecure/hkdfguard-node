@@ -146,6 +146,21 @@ describe('keyRingOptionsFromJson', () => {
       { ServiceName: 'svc', EphemeralKeys: [1], DisableEphemeralKeyRotation: true });
   });
 
+  it('refuses a member named twice in one object, anywhere in the document, naming it but no value', () => {
+    for (const [document, name] of [
+      ['{"HkdfGuard":{"ServiceName":"a","ServiceName":"b"}}', 'ServiceName'],
+      ['{"HkdfGuard":{"KeyFiles":[{"Version":1,"Path":"/k1","Path":"/hunter2"}]}}', 'Path'],
+      ['{"HkdfGuard":{"ServiceName":"a"},"HkdfGuard":{"ServiceName":"hunter2"}}', 'HkdfGuard'],
+      ['{"Other":{"x":"hunter2","x":"y"},"HkdfGuard":{"ServiceName":"a"}}', 'x'],
+    ] as const) {
+      assert.throws(() => keyRingOptionsFromJson(document),
+        (e: unknown) => e instanceof HkdfGuardError && e.code === 'ERR_HKDFGUARD_INVALID_OPTIONS_JSON' && e.message.includes(`names '${name}' more than once`)
+          && !e.message.includes('hunter2'), document);
+    }
+    // Members differing in case are still matched ignoring case, as before.
+    assert.deepEqual(keyRingOptionsFromJson('{"HkdfGuard":{"ServiceName":"a","x":{"k":1},"y":{"k":2}}}'), { ServiceName: 'a' });
+  });
+
   it('never repeats a value or the document in its errors', () => {
     const secret = 'Password=hunter2';
     for (const document of [

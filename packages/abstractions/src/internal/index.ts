@@ -5,6 +5,7 @@
  */
 export * from './abort.js';
 export * from './crc32c.js';
+export * from './duplicates.js';
 export * from './json.js';
 export * from './stream.js';
 /** The BER/DER reader and DER writer (der.ts), as a namespace: its names are too general to export flat. */
