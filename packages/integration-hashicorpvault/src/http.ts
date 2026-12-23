@@ -8,7 +8,7 @@ import {
 import { Agent as HttpsAgent, request as httpsRequest, type AgentOptions } from 'node:https';
 import { HkdfGuardError, wipe, type DataProtector } from '@runsecure/hkdfguard-abstractions';
 import { delay, untilAborted } from '@runsecure/hkdfguard-abstractions/internal';
-import { checkTlsOptions, connectTo, NAMESPACE_HEADER, REQUEST_HEADER, retryDelay, TOKEN_HEADER, type VaultApiBase } from './connection.js';
+import { checkCallerAgent, checkTlsOptions, connectTo, NAMESPACE_HEADER, REQUEST_HEADER, retryDelay, TOKEN_HEADER, type VaultApiBase } from './connection.js';
 import { VaultRequestError } from './errors.js';
 import { createSecureContextOptions, MIN_TLS_VERSION, type VaultTlsOptions } from './tls.js';
 import { isValidToken, MAX_TOKEN_LENGTH, type VaultTokenProvider, type VaultTokenSource } from './token.js';
@@ -306,8 +306,12 @@ export class VaultConnector {
     this.#ownAgent = chosen.own;
   }
 
-  /** A request to `path` on Vault, through the connector's agent; sent once the caller ends it. */
+  /**
+   * A request to `path` on Vault, through the connector's agent; sent once the caller ends it.
+   * @throws InvalidArgumentError the caller's agent no longer passes {@link checkCallerAgent}
+   */
   request(method: string, path: string, headers: OutgoingHttpHeaders): ClientRequest {
+    if (this.https && !this.#ownAgent) checkCallerAgent(this.agent);
     const to = connectTo(this.https, this.hostname, this.port);
     return (this.https ? httpsRequest : httpRequest)({
       hostname: to.hostname, port: this.port, path, method, agent: this.agent,

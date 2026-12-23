@@ -461,6 +461,64 @@ describe('VaultClient TLS', () => {
     }
   });
 
+  it("refuses a caller's agent that doesn't itself require Vault's certificate to verify", () => {
+    for (const agent of [new HttpsAgent({ ca: readFileSync(fixture('ca.pem')) }), new HttpsAgent({ rejectUnauthorized: false })]) {
+      try {
+        assert.throws(() => new VaultClient(makeProtector(), { address: 'https://vault.test', agent }), /rejectUnauthorized/);
+      } finally {
+        agent.destroy();
+      }
+    }
+  });
+
+  it("verifies Vault's certificate through a caller's agent even with NODE_TLS_REJECT_UNAUTHORIZED=0", async () => {
+    const server = await tlsServer();
+    const saved = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    const untrusting = new HttpsAgent({ rejectUnauthorized: true });
+    const trusting = new HttpsAgent({ rejectUnauthorized: true, ca: readFileSync(fixture('ca.pem')), servername: 'vault.test' });
+    const clients: VaultClient[] = [];
+    try {
+      process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+      const client = (agent: HttpsAgent) => {
+        const made = new VaultClient(makeProtector(), { address: `https://127.0.0.1:${server.port}`, agent, retry: { retryMax: 0 } });
+        clients.push(made);
+        return made;
+      };
+      // Signed by the test CA, which Node's trust store doesn't hold: refused, whatever the variable says.
+      await assert.rejects(client(untrusting).read('a'), (error: NodeJS.ErrnoException) => /CERT|SIGNATURE|ISSUER/.test(String(error.code)));
+      assert.equal((await client(trusting).read('a'))?.data?.tls?.asBoolean(), true);
+    } finally {
+      if (saved === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+      else process.env.NODE_TLS_REJECT_UNAUTHORIZED = saved;
+      for (const made of clients) made.close();
+      untrusting.destroy();
+      trusting.destroy();
+      server.close();
+    }
+  });
+
+  it("checks a caller's agent again before each request, and doesn't retry its refusal", async () => {
+    const server = await tlsServer();
+    const agent = new HttpsAgent({ rejectUnauthorized: true, ca: readFileSync(fixture('ca.pem')), servername: 'vault.test' });
+    let client: VaultClient | undefined;
+    let attempts = 0;
+    try {
+      client = new VaultClient(makeProtector(), {
+        address: `https://127.0.0.1:${server.port}`, agent,
+        retry: { retryMax: 3, retryWaitMinMs: 1, retryWaitMaxMs: 1, checkRetry: (status, failure, attempt) => { attempts++; return defaultRetryPolicy(status, failure, attempt); } },
+      });
+      assert.equal((await client.read('a'))?.data?.tls?.asBoolean(), true);
+      attempts = 0; // the policy is asked about a success too
+      (agent as HttpsAgent & { options: Record<string, unknown> }).options.rejectUnauthorized = false;
+      await assert.rejects(client.read('a'), /rejectUnauthorized: false/);
+      assert.equal(attempts, 0);
+    } finally {
+      client?.close();
+      agent.destroy();
+      server.close();
+    }
+  });
+
   it('refuses TLS options and an agent together', () => {
     assert.throws(() => new VaultClient(makeProtector(), { agent: new HttpsAgent(), tls: {} }), /not both/);
   });

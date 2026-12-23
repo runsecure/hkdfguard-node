@@ -1209,7 +1209,7 @@ describe('HashiCorpVaultSecretCache: construction', () => {
         return (HttpsAgent.prototype as unknown as { createConnection: (o: unknown, c: unknown) => Socket }).createConnection.call(this, options, callback);
       }
     }
-    const agent = new RecordingAgent();
+    const agent = new RecordingAgent({ rejectUnauthorized: true });
     cleanups.push(() => agent.destroy());
     // The fake speaks plain http, so the handshake fails - after the agent was asked to make it.
     const cache = create(vault, { address: `https://127.0.0.1:${vault.port}/`, agent });

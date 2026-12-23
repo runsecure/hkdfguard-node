@@ -161,7 +161,7 @@ the settings checked.
 
 - [x] Fixed in options-certificate (2026-12-22, phase 1 of the remediation plan, `42186ba`). Not refused: wrapped as PEM, the outer certificate parses the same in both readers.
 - [x] Fixed in integration-hashicorpvault (2026-12-22, phase 1 of the remediation plan, `42186ba`). Tested end to end: the hidden CA is no longer trusted.
-- [ ] Second review: the fix covers `parseCertificate` but not `parseCertificates`, which still reads a DER file holding PEM text as the embedded certificate. See [LM4](#lm4-a-der-certificate-file-holding-pem-text-is-read-as-the-embedded-certificate).
+- [x] Second review: closed with LM4 (2026-12-23). The fix covers `parseCertificate` but not `parseCertificates`, which still reads a DER file holding PEM text as the embedded certificate. See [LM4](#lm4-a-der-certificate-file-holding-pem-text-is-read-as-the-embedded-certificate).
 
 **Where:** `packages/options-certificate/src/x509.ts:24-32`.
 
@@ -823,7 +823,7 @@ window by merging between the two runs.
 
 #### LM3. A caller-supplied Vault `agent` leaves certificate verification to `NODE_TLS_REJECT_UNAUTHORIZED`
 
-- [ ] Fixed
+- [x] Fixed (2026-12-23, phase 4 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)): `checkCallerAgent` refuses a caller's agent unless `options.rejectUnauthorized === true`, and the `secureProtocol` check is an allow-list (`TLSv1_2_method`, `TLSv1_2_client_method`); `minVersion` must be `TLSv1.2` or `TLSv1.3`. The agent is checked when the client or connector is made and again before each request (outside the retry loop, so a refusal isn't retried), which covers options changed after L3's freeze. Tested end to end under `NODE_TLS_REJECT_UNAUTHORIZED=0`; checked on Node 26 that the agent's options outrank the request's, and that Node refuses `minVersion` beside a `secureProtocol`.
 
 **Where:** `packages/integration-hashicorpvault/src/http.ts:269-271`; `src/client.ts:813-816`;
 `src/http.ts:310-316` (`VaultConnector`); `src/connection.ts:231-255` (the TLS version guard).
@@ -867,7 +867,7 @@ so an explicit `false` on the agent would still win; refusing is the surer fix.
 
 #### LM4. A DER certificate file holding PEM text is read as the embedded certificate
 
-- [ ] Fixed
+- [x] Fixed (2026-12-23, phase 4 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)): `parseCertificates` reads a file whose first byte is `0x30` as DER only; LM1's input through `parseCertificates` now gives the outer certificate, and DER followed by PEM text is refused.
 
 **Where:** `packages/options-certificate/src/files.ts:50-57`.
 

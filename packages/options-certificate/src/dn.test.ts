@@ -4,6 +4,7 @@ import { certificate, nameDer, pem, rsaKey } from './certificates.test-support.j
 import * as der from './der.js';
 import { DistinguishedName } from './dn.js';
 import { InvalidCertificateFileError } from './errors.js';
+import { parseCertificates } from './files.js';
 import { parseCertificate } from './x509.js';
 
 /** `der` with the first UTCTime (its notBefore) replaced by `time`, 13 characters like it. */
@@ -141,5 +142,33 @@ describe('one certificate, one parse', () => {
     const parsed = parseCertificate(plain, 'test');
     assert.ok(parsed.x509.raw.equals(plain));
     assert.equal(parsed.x509.subject, 'CN=plain');
+  });
+
+  // Security review LM4: a certificate file is DER or PEM, and was told apart by searching it for
+  // "-----BEGIN", so the outer certificate's DER file was read as the embedded inner-B.
+  it('reads a DER certificate file holding another certificate in PEM as that one DER certificate', () => {
+    const parsed = parseCertificates(outer, 'outer.der');
+
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0]!.subject.toString(), 'CN=outer-A');
+    assert.ok(parsed[0]!.x509.raw.equals(outer));
+  });
+
+  it('refuses DER followed by PEM text, rather than reading either', () => {
+    const file = Buffer.concat([outer, Buffer.from('\n', 'latin1'), pem(inner)]);
+    assert.throws(() => parseCertificates(file, 'mixed.der'), InvalidCertificateFileError);
+  });
+
+  it('still reads a PEM file holding that DER, as the certificates its blocks hold', () => {
+    const parsed = parseCertificates(Buffer.concat([pem(outer), pem(inner)]), 'bundle.pem');
+    assert.deepEqual(parsed.map((one) => one.subject.toString()), ['CN=outer-A', 'CN=inner-B']);
+    assert.ok(parsed[0]!.x509.raw.equals(outer));
+  });
+
+  it('still reads a PEM file with text before its blocks, and a plain DER file', () => {
+    const plain = certificate(rsaKey(), { subject: 'CN=plain' });
+    const commented = Buffer.concat([Buffer.from('\ufeffsubject=CN = plain\n', 'utf8'), pem(plain)]);
+    assert.equal(parseCertificates(commented, 'commented.pem')[0]!.subject.toString(), 'CN=plain');
+    assert.equal(parseCertificates(plain, 'plain.der')[0]!.subject.toString(), 'CN=plain');
   });
 });

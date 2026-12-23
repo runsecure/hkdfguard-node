@@ -160,7 +160,14 @@ unchanged; the repository's compatibility corpora check it.
 - **Vault: TLS 1.2 is the minimum.** The client's agents, and the secure context built for
   `tls`, set `minVersion: 'TLSv1.2'`, so `--tls-min-v1.0` or a lowered `tls.DEFAULT_MIN_VERSION`
   no longer lets them speak TLS 1.0 or 1.1. An `agent` of your own that would is refused. Go made
-  the same change.
+  the same change. That includes a `secureProtocol` other than `TLSv1_2_method` or
+  `TLSv1_2_client_method`: `TLS_method` and `TLS_client_method` have no minimum.
+- **Vault: an `agent` of your own must set `rejectUnauthorized: true`.** One that left it out
+  verified Vault's certificate only by Node's default, which `NODE_TLS_REJECT_UNAUTHORIZED=0` turns
+  off for the whole process, with no warning logged; one with `false` didn't verify at all. Both
+  are now refused, by `VaultClient`, the secret cache and the pipeline writer. Skip verification
+  with `tls.insecureSkipVerify`, which warns. The agent is checked again before every request, so
+  changing its options afterwards fails requests rather than weakening them.
 - **Azure Key Vault: a value in a failed response no longer reaches an error.** The cache and the
   writer took the secret out of a 200 response only. Any other answer went to `SecretClient` as it
   was, and its error, which logs and error reporters print, carried the body: a hostile or
@@ -250,7 +257,9 @@ unchanged; the repository's compatibility corpora check it.
   subject and validity from the outer certificate but the public key, chain and key match from the
   hidden one. The Vault client trusted the hidden one as a trust store's CA. Both now hand
   node:crypto each certificate as a PEM block of its own, and refuse one whose parse doesn't encode
-  to exactly the bytes given.
+  to exactly the bytes given. A certificate file (`File.Path` in PEM format, or
+  `Linux.CertificateFile`) is also told apart as DER by its first byte, not by searching it for
+  `-----BEGIN`, which read such a DER file as the hidden certificate.
 - **A Vault name can no longer reach a sibling endpoint.** A generated method escaped a `/` in a
   path parameter as `%2F`, which Vault decodes back before routing, so
   `transitCreateKey('victim/rotate', {})` rotated the key `victim`. A parameter that names one item

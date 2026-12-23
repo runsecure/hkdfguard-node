@@ -177,8 +177,11 @@ export interface VaultConnectionOptions {
   readonly retryDelayMs?: number;
 
   /**
-   * The agent every https request is sent through, e.g. `new https.Agent({ ca: readFileSync('vault-ca.pem') })`
-   * trusting a private CA, or one presenting a client certificate (cert and key). Not destroyed by
+   * The agent every https request is sent through, e.g.
+   * `new https.Agent({ ca: readFileSync('vault-ca.pem'), rejectUnauthorized: true })` trusting a
+   * private CA, or one presenting a client certificate (cert and key). It must set
+   * `rejectUnauthorized: true` and allow only TLS 1.2 or later; it is checked when the integration is
+   * made and again before every request (see checkCallerAgent). Not destroyed by
    * the integration. Undefined (the default) for the integration's own keep-alive agent: built from
    * {@link tls}, or verifying Vault's certificate and host name against Node's trust store (plus
    * NODE_EXTRA_CA_CERTS). Unused for an http address. Node never follows a redirect, whatever the
@@ -223,34 +226,62 @@ export function checkConnectionOptions(options: VaultConnectionOptions, defaultM
 }
 
 /**
- * Refuses `agent` and `tls` both set - each says how to connect - and checks their types, and that
- * a caller's agent doesn't allow TLS older than 1.2.
+ * Refuses `agent` and `tls` both set - each says how to connect - and checks their types, then a
+ * caller's agent ({@link checkCallerAgent}).
  * @throws InvalidArgumentError agent isn't an http(s).Agent, tls isn't an object, both are set, or
- *   the agent's minimum TLS version is below 1.2
+ *   the agent doesn't verify Vault's certificate or may allow TLS older than 1.2
  */
 export function checkTlsOptions(agent: unknown, tls: unknown): void {
   if (agent !== undefined && !(agent instanceof HttpAgent)) throw new InvalidArgumentError('agent must be an https.Agent.');
-  if (agent !== undefined) checkAgentTlsVersion(agent);
   if (tls !== undefined && (typeof tls !== 'object' || tls === null)) throw new InvalidArgumentError('tls must be a VaultTlsOptions object.');
   if (agent !== undefined && tls !== undefined) {
     throw new InvalidArgumentError('Set agent or tls, not both: an agent already says how to connect, and would ignore tls.');
   }
+  if (agent !== undefined) checkCallerAgent(agent);
 }
 
-const OLD_TLS_VERSIONS = new Set(['TLSv1', 'TLSv1.1']);
+// The minimum versions and the legacy secureProtocol methods that allow only TLS 1.2 or later. No
+// method pins TLS 1.3, and Node refuses a secureProtocol together with minVersion, so TLS_method,
+// TLS_client_method and SSLv23_method (no minimum but OpenSSL's) can't be narrowed: they're refused.
+const MODERN_MIN_VERSIONS = new Set(['TLSv1.2', 'TLSv1.3']);
+const MODERN_PROTOCOL_METHODS = new Set(['TLSv1_2_method', 'TLSv1_2_client_method']);
+
+type AgentTlsOptions = { rejectUnauthorized?: unknown; minVersion?: unknown; secureProtocol?: unknown; secureContext?: unknown };
 
 /**
- * Refuses a caller's agent whose minimum TLS version is below 1.2: one it sets (minVersion, or a
- * secureProtocol pinning an older version), or - when it sets neither, nor a secure context of its
- * own - Node's default, which --tls-min-v1.0 and --tls-min-v1.1 lower. A secure context the agent
- * brings carries its own versions, which can't be read back, and is left to its maker.
+ * Refuses a caller's agent that doesn't verify Vault's certificate itself, or may allow TLS older
+ * than 1.2. Checked when the integration is created, and again before each request: the agent's
+ * options are read by Node when it connects, and a caller can change them in between.
+ *
+ * - `rejectUnauthorized` must be `true` on the agent. Left out, Node's default applies, which
+ *   NODE_TLS_REJECT_UNAUTHORIZED=0 turns off for the whole process (and with no warning logged);
+ *   and the agent's own options outrank a request's, so the integration can't set it per request.
+ *   Skipping verification is {@link VaultTlsOptions.insecureSkipVerify}'s, which warns.
+ * - The minimum TLS version: the agent's minVersion, or a secureProtocol, must allow only TLS 1.2 or
+ *   later. When it sets neither, nor a secure context of its own, Node's default applies, which
+ *   --tls-min-v1.0 and --tls-min-v1.1 lower. A secure context the agent brings carries its own
+ *   versions, which can't be read back, and is left to its maker.
+ * @throws InvalidArgumentError the agent fails either check
  */
-function checkAgentTlsVersion(agent: HttpAgent): void {
-  const options = (agent as HttpAgent & { options?: { minVersion?: unknown; secureProtocol?: unknown; secureContext?: unknown } }).options ?? {};
-  const secureProtocol = typeof options.secureProtocol === 'string' ? options.secureProtocol : undefined;
-  const minimum = options.minVersion ?? (options.secureContext === undefined && secureProtocol === undefined ? tlsDefaults.DEFAULT_MIN_VERSION : undefined);
-  if ((typeof minimum === 'string' && OLD_TLS_VERSIONS.has(minimum)) || (secureProtocol !== undefined && /^(SSLv|TLSv1_method|TLSv1_1_)/.test(secureProtocol))) {
-    throw new InvalidArgumentError(`The agent allows TLS older than 1.2 (${String(minimum ?? secureProtocol)}); Vault's tokens and secrets travel only over TLS 1.2 or later. Set minVersion: 'TLSv1.2' on it.`);
+export function checkCallerAgent(agent: HttpAgent): void {
+  const options: AgentTlsOptions = (agent as HttpAgent & { options?: AgentTlsOptions }).options ?? {};
+  if (options.rejectUnauthorized !== true) {
+    throw new InvalidArgumentError(options.rejectUnauthorized === false
+      ? "The agent doesn't verify Vault's certificate (rejectUnauthorized: false). Set rejectUnauthorized: true on it; to skip verification "
+        + 'on purpose, use tls with insecureSkipVerify instead of an agent.'
+      : "The agent doesn't set rejectUnauthorized: true, so whether Vault's certificate is verified would be left to Node's default, which "
+        + 'NODE_TLS_REJECT_UNAUTHORIZED=0 turns off for the whole process. Set rejectUnauthorized: true on it.');
+  }
+  const { secureProtocol } = options;
+  if (secureProtocol !== undefined) {
+    if (typeof secureProtocol === 'string' && MODERN_PROTOCOL_METHODS.has(secureProtocol)) return;
+    throw new InvalidArgumentError(`The agent's secureProtocol (${String(secureProtocol)}) may allow TLS older than 1.2; Vault's tokens and secrets `
+      + "travel only over TLS 1.2 or later. Set minVersion: 'TLSv1.2' on it in place of secureProtocol.");
+  }
+  const minimum = options.minVersion ?? (options.secureContext === undefined ? tlsDefaults.DEFAULT_MIN_VERSION : undefined);
+  if (minimum !== undefined && !(typeof minimum === 'string' && MODERN_MIN_VERSIONS.has(minimum))) {
+    throw new InvalidArgumentError(`The agent allows TLS older than 1.2 (${String(minimum)}); Vault's tokens and secrets travel only over TLS 1.2 or `
+      + "later. Set minVersion: 'TLSv1.2' on it.");
   }
 }
 

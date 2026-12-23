@@ -105,7 +105,7 @@ function expectedMembers(): [string, string][] {
 /** An agent trusting HKDFGUARD_TEST_VAULT_CACERT, and only it, when set; otherwise the cache's own. */
 function agent(): HttpsAgent | undefined {
   const caCertificate = configured(CA_CERTIFICATE_VARIABLE);
-  return caCertificate === undefined ? undefined : new HttpsAgent({ ca: readFileSync(caCertificate), keepAlive: true });
+  return caCertificate === undefined ? undefined : new HttpsAgent({ ca: readFileSync(caCertificate), keepAlive: true, rejectUnauthorized: true });
 }
 
 async function reveal(cache: ProtectedReadOnlyCache, name: string): Promise<string> {

@@ -15,7 +15,12 @@ decisions D1–D8 still stand; this plan numbers on from D9 and W9.
 Phase 4's W9 (M3, LM5, L25, L26) is done. Its workflow steps were tested in a `node:22` container
 with a mock `npm` (39 cases, including the old steps letting each case through) and against the
 real registry with npm 10.9.9 and 11.20.0. It has not run on GitHub: try it with a pre-release
-before 0.9.4. Phase 4's LM3 and LM4 are next.
+before 0.9.4. Committed as `75c0eb9`.
+
+Phase 4's LM3 and LM4 are done (2026-12-23). LM3 is as D9, plus a check before each request
+(changing a caller's agent afterwards fails the request), and its `secureProtocol` rule is an
+allow-list of `TLSv1_2_method` and `TLSv1_2_client_method`: Node refuses `minVersion` beside any
+`secureProtocol`, so `TLS_method` can't be narrowed. Phase 5 is next.
 
 ## 1. Summary
 

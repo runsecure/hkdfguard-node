@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { createHmac, createPrivateKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { Agent as HttpsAgent, createServer, get, type Server } from 'node:https';
+import { Agent as HttpsAgent, createServer, get, type AgentOptions, type Server } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -276,13 +276,25 @@ describe('VaultTlsOptions: trusting Vault', () => {
   });
 
   it("refuses a caller's agent that allows TLS older than 1.2", () => {
-    for (const options of [{ minVersion: 'TLSv1' }, { minVersion: 'TLSv1.1' }, { secureProtocol: 'TLSv1_method' }, { secureProtocol: 'TLSv1_1_method' }] as const) {
-      const agent = new HttpsAgent(options);
+    const refusedOptions = [
+      { minVersion: 'TLSv1' }, { minVersion: 'TLSv1.1' }, { minVersion: 'TLS1.2' },
+      { secureProtocol: 'TLSv1_method' }, { secureProtocol: 'TLSv1_1_method' }, { secureProtocol: 'TLSv1_client_method' },
+      { secureProtocol: 'TLSv1_1_client_method' }, { secureProtocol: 'SSLv23_method' },
+      // No minimum but OpenSSL's, and Node refuses minVersion beside a secureProtocol.
+      { secureProtocol: 'TLS_method' }, { secureProtocol: 'TLS_client_method' },
+    ] as const;
+    for (const options of refusedOptions) {
+      // Cast: 'TLS1.2' isn't a SecureVersion, which a caller in JavaScript can still pass.
+      const agent = new HttpsAgent({ rejectUnauthorized: true, ...options } as AgentOptions);
       cleanups.push(() => agent.destroy());
       assert.throws(() => checkTlsOptions(agent, undefined), refused(/older than 1\.2/), JSON.stringify(options));
     }
-    for (const options of [{ minVersion: 'TLSv1.2' }, { minVersion: 'TLSv1.3' }, {}, { secureContext: createSecureContext({}) }] as const) {
-      const agent = new HttpsAgent(options);
+    const acceptedOptions = [
+      { minVersion: 'TLSv1.2' }, { minVersion: 'TLSv1.3' }, {}, { secureContext: createSecureContext({}) },
+      { secureProtocol: 'TLSv1_2_method' }, { secureProtocol: 'TLSv1_2_client_method' },
+    ] as const;
+    for (const options of acceptedOptions) {
+      const agent = new HttpsAgent({ rejectUnauthorized: true, ...options });
       cleanups.push(() => agent.destroy());
       checkTlsOptions(agent, undefined);
     }
@@ -290,12 +302,38 @@ describe('VaultTlsOptions: trusting Vault', () => {
     const defaultMinimum = nodeTls.DEFAULT_MIN_VERSION;
     nodeTls.DEFAULT_MIN_VERSION = 'TLSv1.1';
     try {
-      const agent = new HttpsAgent({});
+      const agent = new HttpsAgent({ rejectUnauthorized: true });
       cleanups.push(() => agent.destroy());
       assert.throws(() => checkTlsOptions(agent, undefined), refused(/older than 1\.2/));
     } finally {
       nodeTls.DEFAULT_MIN_VERSION = defaultMinimum;
     }
+  });
+
+  it("refuses a caller's agent that leaves certificate verification to Node's default, or turns it off", () => {
+    // Node's default is what NODE_TLS_REJECT_UNAUTHORIZED=0 turns off, for the whole process.
+    for (const options of [{}, { ca: readFileSync(fixture('ca.pem')) }, { rejectUnauthorized: undefined }]) {
+      const agent = new HttpsAgent(options);
+      cleanups.push(() => agent.destroy());
+      assert.throws(() => checkTlsOptions(agent, undefined), refused(/rejectUnauthorized: true/), JSON.stringify(options));
+      assert.throws(() => new VaultConnector(apiBase('https://vault.test', 'a token'), agent), refused(/rejectUnauthorized: true/));
+    }
+    const off = new HttpsAgent({ rejectUnauthorized: false });
+    cleanups.push(() => off.destroy());
+    assert.throws(() => checkTlsOptions(off, undefined), refused(/rejectUnauthorized: false.*insecureSkipVerify/));
+  });
+
+  it("checks a caller's agent again before each connector request, as its options can change", () => {
+    const agent = new HttpsAgent({ rejectUnauthorized: true, minVersion: 'TLSv1.2' });
+    cleanups.push(() => agent.destroy());
+    const connector = new VaultConnector(apiBase('https://vault.test', 'a token'), agent);
+    cleanups.push(() => connector.close());
+    const options = (agent as HttpsAgent & { options: Record<string, unknown> }).options;
+    options.rejectUnauthorized = false;
+    assert.throws(() => connector.request('GET', '/v1/secret/data/a', {}), refused(/rejectUnauthorized/));
+    options.rejectUnauthorized = true;
+    options.minVersion = 'TLSv1';
+    assert.throws(() => connector.request('GET', '/v1/secret/data/a', {}), refused(/older than 1\.2/));
   });
 
   it('trusts any certificate with insecureSkipVerify', async () => {
@@ -530,7 +568,7 @@ describe('VaultTlsOptions: what is set together', () => {
   }
 
   it('refuses an agent and tls together', () => {
-    const agent = new HttpsAgent();
+    const agent = new HttpsAgent({ rejectUnauthorized: true });
     cleanups.push(() => agent.destroy());
     assert.throws(() => checkTlsOptions(agent, {}), refused(/agent or tls, not both/));
     assert.throws(() => new VaultConnector(apiBase('https://vault.test', 'a token'), agent, {}), refused(/agent or tls, not both/));

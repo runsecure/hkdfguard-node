@@ -86,6 +86,11 @@ export interface VaultClientOptions {
    * The agent every https request is sent through, e.g. one of your own; can't be combined with
    * {@link tls}. Not destroyed by the client. Undefined for one {@link tls} makes - or the client's
    * own, verifying against Node's trust store.
+   *
+   * It must set `rejectUnauthorized: true` - left out, NODE_TLS_REJECT_UNAUTHORIZED=0 would turn
+   * verification off - and allow only TLS 1.2 or later (`minVersion: 'TLSv1.2'`). It is checked
+   * when the client is made and again before every request, so changing its options afterwards
+   * makes requests fail rather than weaken them.
    */
   readonly agent?: Agent;
   /** Which certificates to trust and to present; undefined for Node's trust store and no client certificate. */

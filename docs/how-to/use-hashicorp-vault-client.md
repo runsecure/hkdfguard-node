@@ -64,9 +64,23 @@ Close the client when you're done: `vault.close()` releases its connections.
 PKCS#12 stores whose passwords are protected by the key ring - see the package README. Or pass an
 `https.Agent` of your own as `agent`; the two can't be combined.
 
+An `agent` of your own must set `rejectUnauthorized: true`, or it is refused. Left out, whether
+Vault's certificate is verified would fall to Node's default, which `NODE_TLS_REJECT_UNAUTHORIZED=0`
+turns off for the whole process; and the agent's options outrank anything the client could set per
+request. To skip verification on purpose, use `tls` with `insecureSkipVerify`, which logs a warning.
+
+```ts
+const agent = new https.Agent({ ca: readFileSync('vault-ca.pem'), rejectUnauthorized: true, minVersion: 'TLSv1.2' });
+```
+
 The client speaks TLS 1.2 or later, whatever `--tls-min-v1.0` or `tls.DEFAULT_MIN_VERSION` says. An
-`agent` of your own that would allow TLS 1.0 or 1.1 (its `minVersion` or `secureProtocol`, or the
-process default when it sets neither) is refused; set `minVersion: 'TLSv1.2'` on it.
+`agent` of your own that may allow anything older is refused: a `minVersion` below `TLSv1.2`, a
+`secureProtocol` other than `TLSv1_2_method` or `TLSv1_2_client_method` (`TLS_method` has no
+minimum, and can't be combined with `minVersion`), or the process default when it sets neither.
+Set `minVersion: 'TLSv1.2'` on it.
+
+The agent is checked when the client is made and again before every request, so changing its
+options afterwards makes requests fail rather than quietly weakening them.
 
 ## 3. Log in, and use the token
 

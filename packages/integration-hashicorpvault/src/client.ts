@@ -17,7 +17,7 @@ import {
   checkMfaCredentials, copyHeaders, isValidNamespace, mergeHeaders, VaultClientOptions, VaultRequest, type HeaderMap, type VaultRequestCallback,
   type VaultRequestOptions, type VaultResponseCallback,
 } from './client-options.js';
-import { apiBase, connectTo, isLoopback, MAX_TIMEOUT_MS, NAMESPACE_HEADER, REQUEST_HEADER } from './connection.js';
+import { apiBase, checkCallerAgent, connectTo, isLoopback, MAX_TIMEOUT_MS, NAMESPACE_HEADER, REQUEST_HEADER } from './connection.js';
 import { formatGoDuration } from './duration.js';
 import { VaultRequestError } from './errors.js';
 import { VaultApis } from './generated/apis.js';
@@ -756,6 +756,9 @@ export class VaultClient extends VaultApis {
   ): Promise<Sent> {
     const shared = this.#shared;
     for (let attempt = 0; ; attempt++) {
+      // A caller's agent is checked again before each attempt (it could have been changed since the
+      // client was made), outside the try: a refusal is thrown at once, never retried.
+      if (target.https && !shared.ownHttpsAgent) checkCallerAgent(shared.httpsAgent);
       const request = createRequest(method, target, body, modifiers, states);
       for (const callback of modifiers.requestCallbacks) callback(request);
 

@@ -42,12 +42,19 @@ export async function readWholeFile(path: string, trust: KeyFileTrust, signal?: 
 
 const failIn = (path: string) => (problem: string) => new InvalidCertificateFileError(`'${path}': ${problem}`);
 
+// A DER certificate is a SEQUENCE, so its first byte is always 0x30; text never starts with it
+// ('0' aside, which no PEM file begins with).
+const DER_SEQUENCE = 0x30;
+
 /**
- * Every certificate in a PEM file, in file order, or the one DER certificate a file holds.
+ * Every certificate in a PEM file, in file order, or the one DER certificate a file holds. Which it
+ * is goes by the first byte: a file starting as DER does is read only as DER, never searched for
+ * PEM text. A DER certificate can carry text of the requester's choosing in an extension's value,
+ * PEM included, which a search for "-----BEGIN" would read in its place (security review LM4).
  * @throws InvalidCertificateFileError it holds no certificate, or one that isn't
  */
 export function parseCertificates(data: Buffer, path: string): ParsedCertificate[] {
-  if (data.indexOf('-----BEGIN', 0, 'latin1') < 0) return [parseCertificate(data, `'${path}'`)];
+  if (data[0] === DER_SEQUENCE || data.indexOf('-----BEGIN', 0, 'latin1') < 0) return [parseCertificate(data, `'${path}'`)];
   const certificates: ParsedCertificate[] = [];
   for (const block of pemBlocks(data, failIn(path))) {
     if (block.label !== 'CERTIFICATE') continue;

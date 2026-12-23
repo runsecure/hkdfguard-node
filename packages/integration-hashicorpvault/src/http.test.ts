@@ -401,7 +401,7 @@ describe('reading answers', () => {
 
 describe('agents and tokens', () => {
   it("uses the caller's agent, else one of its own", () => {
-    const given = new HttpsAgent();
+    const given = new HttpsAgent({ rejectUnauthorized: true });
     cleanups.push(() => given.destroy());
     assert.deepEqual(httpsAgentFor(given, undefined), { agent: given, own: false });
     const own = httpsAgentFor(undefined, undefined);
