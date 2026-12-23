@@ -319,7 +319,7 @@ export function secretPipelineWriterContract(title: string, fixture: PipelineWri
 
     it('replaces only its own files', async (t) => {
       const c = await context(t, fixture);
-      await mkdir(c.folder, { recursive: true });
+      await mkdir(c.folder, { recursive: true, mode: 0o700 });
       await writeFile(join(c.folder, 'item'), 'old');
       await writeFile(join(c.folder, 'unrelated'), 'untouched');
       c.store.setText('item', 'new');
@@ -370,7 +370,7 @@ export function secretPipelineWriterContract(title: string, fixture: PipelineWri
       await assert.rejects(writer.writeJsonSecrets(''), INVALID_ARGUMENT);
       assert.equal(existsSync(c.folder), false);
 
-      await mkdir(c.folder, { recursive: true });
+      await mkdir(c.folder, { recursive: true, mode: 0o700 });
       await writeFile(path, '{"stale":"value","padding":"making the old file longer than the new one"}');
       c.store.setText('item', 'new');
       await writer.pullSecrets();

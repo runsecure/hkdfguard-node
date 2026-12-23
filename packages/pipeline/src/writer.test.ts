@@ -322,7 +322,7 @@ describe('SecretPipelineWriter writing files', () => {
   it('replaces a symbolic link at a secret\'s path instead of writing through it', async (t) => {
     const { parent, writer, decrypt } = await setUp(t);
     const folder = join(parent, 'secrets');
-    await mkdir(folder);
+    await mkdir(folder, { mode: 0o700 });
     const elsewhere = join(parent, 'elsewhere');
     await writeFile(elsewhere, 'untouched');
     if (!await symlinkOrSkip(t, elsewhere, join(folder, 'item'), 'file')) return;
@@ -338,7 +338,7 @@ describe('SecretPipelineWriter writing files', () => {
   it('refuses a folder that is a symbolic link, or that isn\'t a folder', async (t) => {
     const { parent, writer } = await setUp(t);
     const real = join(parent, 'real');
-    await mkdir(real);
+    await mkdir(real, { mode: 0o700 });
     const file = join(parent, 'file');
     await writeFile(file, 'a file');
     await assert.rejects(writer.writeProtectedSecretFiles(file));
@@ -355,7 +355,7 @@ describe('SecretPipelineWriter writing files', () => {
   it('refuses a folder every account can write, unless it is sticky', { skip: process.platform === 'win32' && 'Windows has no modes.' }, async (t) => {
     const { parent, writer } = await setUp(t);
     const open = join(parent, 'open');
-    await mkdir(open);
+    await mkdir(open, { mode: 0o700 });
     await chmod(open, 0o777);
     await assert.rejects(writer.writeProtectedSecretFiles(open), (e: unknown) => e instanceof InvalidArgumentError && /every account/.test(e.message));
     await assert.rejects(writer.writeJsonSecrets(join(open, 'secrets.json')), InvalidArgumentError);
@@ -369,7 +369,7 @@ describe('SecretPipelineWriter writing files', () => {
   it('refuses a folder its group can write, or under a folder another account could write', { skip: process.platform === 'win32' && 'Windows has no modes.' }, async (t) => {
     const { parent, writer } = await setUp(t);
     const shared = join(parent, 'shared');
-    await mkdir(shared);
+    await mkdir(shared, { mode: 0o700 });
     await chmod(shared, 0o770);
     await assert.rejects(writer.writeProtectedSecretFiles(shared), (e: unknown) => e instanceof InvalidArgumentError && /can be written by its group/.test(e.message));
     assert.deepEqual(await readdir(shared), []);
@@ -385,7 +385,7 @@ describe('SecretPipelineWriter writing files', () => {
   it('writes the JSON file into place by rename, replacing a link, leaving no temporary file', async (t) => {
     const { parent, writer, decrypt } = await setUp(t);
     const folder = join(parent, 'config');
-    await mkdir(folder);
+    await mkdir(folder, { mode: 0o700 });
     const elsewhere = join(parent, 'elsewhere.json');
     await writeFile(elsewhere, '{}');
     const path = join(folder, 'secrets.json');
@@ -440,11 +440,11 @@ describe('SecretPipelineWriter writing files with replaceExisting', () => {
 
   for (const [what, place] of [
     ['a file in another case', (folder: string) => writeFile(join(folder, 'ITEM'), 'old')],
-    ['a folder', (folder: string) => mkdir(join(folder, 'item'))],
+    ['a folder', (folder: string) => mkdir(join(folder, 'item'), { mode: 0o700 })],
   ] as const) {
     it(`writes nothing into a folder already holding ${what} by one of the names`, async (t) => {
       const { writer, folder } = await setUp(t, { item: 'new', zzz: 'new' }, ['item', 'zzz']);
-      await mkdir(folder);
+      await mkdir(folder, { mode: 0o700 });
       await place(folder);
       const before = await readdir(folder);
 
@@ -470,7 +470,7 @@ describe('SecretPipelineWriter writing files with replaceExisting', () => {
 
   it("doesn't replace a file that appears after the check, and leaves no temporary file", async (t) => {
     const { folder } = await setUp(t, { item: 'x' }, ['item']);
-    await mkdir(folder);
+    await mkdir(folder, { mode: 0o700 });
     // What appears at the name between writeProtectedSecretFiles' check and the file's final step.
     await writeFile(join(folder, 'item'), 'appeared');
 
