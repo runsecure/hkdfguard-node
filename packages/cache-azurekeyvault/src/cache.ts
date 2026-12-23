@@ -18,7 +18,7 @@ export interface AzureKeyVaultSecretCacheOptions {
    * (and its `additionalPolicies` array) is left as it is. The capture policy is added after the
    * application's per-retry policies, so every policy of the application's sees only redacted bodies.
    * Options that would replace the pipeline the policy is in, or the vault URL, are refused:
-   * `pipeline`, `endpoint` and `baseUrl`.
+   * `pipeline`, `endpoint` and `baseUrl`; so is `disableChallengeResourceVerification` set to true.
    */
   readonly clientOptions?: SecretClientOptions;
 }
@@ -85,15 +85,13 @@ export class AzureKeyVaultSecretCache extends RemoteSecretCache {
    * @param logger optional; see RemoteSecretCache
    * @throws TypeError vaultUrl isn't a string, credential has no `getToken`, keyRing is missing, or
    *   options, clientOptions or its additionalPolicies isn't an object (an array)
-   * @throws InvalidArgumentError vaultUrl is empty or isn't a URL, or clientOptions sets an option
+   * @throws InvalidArgumentError vaultUrl isn't an https origin alone (no credentials, path, query or fragment), or clientOptions sets an option
    *   the cache refuses
    */
   constructor(vaultUrl: string, credential: KeyVaultCredential, keyRing: KeyRing, logger?: Logger, options: AzureKeyVaultSecretCacheOptions = {}) {
     super(keyRing, SecretNameMatching.ignoreAsciiCase, logger);
     if (typeof vaultUrl !== 'string') throw new TypeError('vaultUrl must be a string.');
-    if (vaultUrl === '' || !URL.canParse(vaultUrl)) {
-      throw new InvalidArgumentError('vaultUrl must be the vault\'s URL: https://{vault}.vault.azure.net/');
-    }
+    checkVaultUrl(vaultUrl);
     if (typeof credential !== 'object' || credential === null || typeof credential.getToken !== 'function') {
       throw new TypeError('credential must be an Azure TokenCredential (from @azure/identity, for example).');
     }
@@ -138,11 +136,36 @@ export class AzureKeyVaultSecretCache extends RemoteSecretCache {
   }
 }
 
+/**
+ * Refuses a vault URL the client would send its bearer token somewhere unintended with: anything but
+ * https, or one carrying credentials, a path, a query or a fragment - Key Vault's URL is its origin
+ * alone, `https://{vault}.vault.azure.net/`. The URL is never quoted: it might hold credentials.
+ */
+function checkVaultUrl(vaultUrl: string): void {
+  const example = 'https://{vault}.vault.azure.net/';
+  let url: URL;
+  try {
+    url = new URL(vaultUrl);
+  } catch {
+    throw new InvalidArgumentError(`vaultUrl must be the vault's URL: ${example}`);
+  }
+  if (url.protocol !== 'https:') throw new InvalidArgumentError(`vaultUrl must be an https URL: ${example}`);
+  if (url.username !== '' || url.password !== '') throw new InvalidArgumentError(`vaultUrl must not hold credentials: ${example}`);
+  if (url.pathname !== '/' || vaultUrl.includes('?') || vaultUrl.includes('#')) {
+    throw new InvalidArgumentError(`vaultUrl must be the vault's origin alone, with no path, query or fragment: ${example}`);
+  }
+}
+
 // A copy of the caller's client options, with the capture policy after every per-retry policy of theirs.
 function clientOptionsWithCapture(clientOptions: SecretClientOptions): SecretClientOptions {
   if (typeof clientOptions !== 'object' || clientOptions === null) throw new TypeError('clientOptions must be an object.');
   for (const [name, reason] of Object.entries(REFUSED_OPTIONS)) {
     if (name in clientOptions) throw new InvalidArgumentError(`clientOptions must not set ${name}: ${reason}.`);
+  }
+  const verification = (clientOptions as { disableChallengeResourceVerification?: unknown }).disableChallengeResourceVerification;
+  if (verification !== undefined && verification !== false) {
+    throw new InvalidArgumentError('clientOptions must not set disableChallengeResourceVerification: without that check, a vault URL that '
+      + 'isn\'t Key Vault\'s would be sent the bearer token.');
   }
   const additional = clientOptions.additionalPolicies ?? [];
   if (!Array.isArray(additional)) throw new TypeError('clientOptions.additionalPolicies must be an array.');

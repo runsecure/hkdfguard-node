@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { describe, it, type TestContext } from 'node:test';
 import { AeadAlgorithm, aeadValueLength, isZero } from '@runsecure/hkdfguard-abstractions';
 import {
-  directoryOutsideKeyRoots, KEY_FILE_ROOTS_VARIABLE, NATIVE_ACCESS_TIMEOUT_MS, pre094Payload, writeNativeKeyFile,
+  directoryOutsideKeyRoots, KEY_FILE_ROOTS_VARIABLE, MAC_ACE_GENERIC_ALL, MAC_ACE_GENERIC_READ, MAC_ACE_GENERIC_WRITE, NATIVE_ACCESS_TIMEOUT_MS,
+  pre094Payload, rawMacAclSetter, writeNativeKeyFile,
 } from '@runsecure/hkdfguard-test-support';
 import { lstatStatus, unixProbe } from './darwin.js';
 import { UntrustedError } from './errors.js';
@@ -380,6 +381,29 @@ describe('the macOS loader against the real system', { skip: process.platform !=
       assert.equal(refusal(path), undefined);
     } finally {
       for (const target of [path, folder]) execFileSync('chmod', ['-N', target]);
+      rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
+  it('sees an entry granting only a generic right, which libc has no name for', (t) => {
+    const setRawAcl = rawMacAclSetter();
+    if (setRawAcl === null) {
+      t.skip('needs /usr/bin/cc to set a raw ACL');
+      return;
+    }
+    const folder = realpathSync(mkdtempSync(join(tmpdir(), 'hkdfguard-acl-')));
+    const path = join(folder, MAC_FILE_NAME);
+    writeFileSync(path, new Uint8Array([0]));
+    try {
+      for (const rights of [MAC_ACE_GENERIC_WRITE, MAC_ACE_GENERIC_ALL, 1 << 30]) { // the last a right this check doesn't know
+        setRawAcl(path, rights);
+        assert.deepEqual(lstatStatus(path).aclWriteGrants, [{ kind: 'group', id: 12 }], `rights 0x${rights.toString(16)}`);
+        execFileSync('chmod', ['-N', path]);
+      }
+      setRawAcl(path, MAC_ACE_GENERIC_READ);
+      assert.deepEqual(lstatStatus(path).aclWriteGrants, []);
+    } finally {
+      execFileSync('chmod', ['-N', path]);
       rmSync(folder, { recursive: true, force: true });
     }
   });

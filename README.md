@@ -330,7 +330,8 @@ minimum library version still answers an older release signed before an identity
 
 On macOS the loader also reads each path component's extended ACL, which `ls -l`'s mode bits don't
 show. An allow entry that gives anyone but the install's owners a write-type right (write, append,
-delete, delete a child, write attributes, write the ACL, change the owner) refuses the load, as
+delete, delete a child, write attributes, write the ACL, change the owner, or the generic write or
+all rights, which `ls -le` doesn't show) refuses the load, as
 the same grant in the mode bits would; administrators may hold one only on the system directories
 above an install. Deny entries, read-only grants and inherit-only entries don't count. Remove an
 entry with `chmod -a`.

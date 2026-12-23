@@ -2,6 +2,7 @@ import { strict as assert } from 'node:assert';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Readable } from 'node:stream';
+import { inspect } from 'node:util';
 import { describe, it, type TestContext } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { SpanStatusCode } from '@opentelemetry/api';
@@ -64,11 +65,15 @@ class FakeKeyVault {
   readonly unexpectedRequests: string[] = [];
   /** Every 200 body SecretClient deserialized. */
   readonly bodiesSeenBySecretClient: string[] = [];
+  /** Every body, of any status, that {@link everyBodyRecorder} saw. */
+  readonly everyBodySeen: string[] = [];
   /** When set, an authorized Get Secret is answered with this status and an error body - failuresLeft times, or every time while that is undefined. */
   failWith: number | undefined;
   failuresLeft: number | undefined;
   /** When set, an authorized Get Secret is answered with this body as it is. */
   rawBody: string | undefined;
+  /** The status rawBody is answered with; 200 when unset. */
+  rawStatus: number | undefined;
   /** Runs inside every authorized Get Secret before it answers, e.g. to hold it open. */
   onGet: ((name: string) => void | Promise<void>) | undefined;
   /** Hands every body over already read, as bodyAsText, whatever the request asks. */
@@ -111,6 +116,16 @@ class FakeKeyVault {
     sendRequest: async (request, next) => {
       const response = await next(request);
       if (response.status === 200) this.bodiesSeenBySecretClient.push(response.bodyAsText ?? '');
+      return response;
+    },
+  };
+
+  /** A per-call policy - outermost - recording the body of every response, whatever its status. */
+  readonly everyBodyRecorder: PipelinePolicy = {
+    name: 'everyBodyRecorder',
+    sendRequest: async (request, next) => {
+      const response = await next(request);
+      if (request.headers.get('authorization') !== null) this.everyBodySeen.push(response.bodyAsText ?? '');
       return response;
     },
   };
@@ -185,7 +200,7 @@ class FakeKeyVault {
       this.compressed++;
       headers['Content-Encoding'] = 'gzip';
     }
-    respond(response, 200, content, headers);
+    respond(response, this.rawStatus ?? 200, content, headers);
   }
 }
 
@@ -440,6 +455,34 @@ describe('AzureKeyVaultSecretCache: fetching and caching', () => {
     });
   }
 
+  for (const status of [201, 203, 400, 404, 500]) {
+    it(`never lets a value in a ${status} response reach the error or anything outside the policy`, async (t) => {
+      const vault = await FakeKeyVault.start(t);
+      const logger = capturingLogger();
+      const cache = create(vault, newRing(), { logger: logger.logger, clientOptions: { additionalPolicies: [{ policy: vault.everyBodyRecorder, position: 'perCall' }] } });
+      vault.rawStatus = status;
+      vault.rawBody = JSON.stringify({ value: 'LEAKED-SECRET-VALUE', id: `${VAULT}/secrets/item/0123`, error: { code: 'Odd', message: 'an odd answer' } });
+
+      const error = await cache.decrypt('item', new Uint8Array(64)).then(() => undefined, (e: unknown) => e);
+      const seen = [inspect(error, { depth: Infinity, showHidden: true }), JSON.stringify(error) ?? '', String(error), ...logger.entries.map((entry) => inspect(entry, { depth: Infinity })), ...vault.everyBodySeen];
+      for (const text of seen) assert.ok(!text.includes('LEAKED-SECRET-VALUE'), text);
+    });
+  }
+
+  it('drops a non-JSON-object body of an answer that isn\'t a 200, and keeps an error answer\'s own body', async (t) => {
+    const vault = await FakeKeyVault.start(t);
+    const cache = create(vault, newRing(), { clientOptions: { additionalPolicies: [{ policy: vault.everyBodyRecorder, position: 'perCall' }] } });
+    vault.rawStatus = 500;
+    vault.rawBody = '["LEAKED-SECRET-VALUE"]';
+    await assert.rejects(cache.decrypt('item', new Uint8Array(64)), restError(500));
+    assert.deepEqual(vault.everyBodySeen, ['{}']);
+
+    vault.rawBody = undefined;
+    vault.rawStatus = undefined;
+    vault.failWith = 403;
+    await assert.rejects(cache.decrypt('item', new Uint8Array(64)), (e: unknown) => restError(403)(e) && /Forbidden from the fake vault/.test(String((e as Error).message)));
+  });
+
   it("reports a 404 that isn't Key Vault's SecretNotFound as a failure, not a missing secret", async (t) => {
     const vault = await FakeKeyVault.start(t);
     const cache = create(vault);
@@ -669,6 +712,31 @@ describe('AzureKeyVaultSecretCache: logging and telemetry', () => {
 });
 
 describe('AzureKeyVaultSecretCache: construction', () => {
+  it('refuses turning off the challenge resource check, which would send the token to any URL', async (t) => {
+    const vault = await FakeKeyVault.start(t);
+    for (const value of [true, 'yes', 1]) {
+      const clientOptions = { ...vault.clientOptions(), disableChallengeResourceVerification: value } as SecretClientOptions;
+      assert.throws(() => new AzureKeyVaultSecretCache(VAULT, credential(), newRing(), undefined, { clientOptions }),
+        (e: unknown) => e instanceof InvalidArgumentError && e.message.includes('disableChallengeResourceVerification'));
+    }
+    new AzureKeyVaultSecretCache(VAULT, credential(), newRing(), undefined, { clientOptions: { ...vault.clientOptions(), disableChallengeResourceVerification: false } });
+  });
+
+  it('accepts only an https vault origin, never quoting a refused URL', () => {
+    for (const url of [VAULT, `${VAULT}/`, 'https://x.vault.azure.cn', 'https://x.vault.azure.net:443/']) {
+      new AzureKeyVaultSecretCache(url, credential(), newRing());
+    }
+    for (const [url, why] of [
+      ['', 'vault\'s URL'], ['not a url', 'vault\'s URL'], ['http://x.vault.azure.net/', 'https'], ['ftp://x.vault.azure.net/', 'https'],
+      ['https://user:pa55word@x.vault.azure.net/', 'credentials'], ['https://user@x.vault.azure.net/', 'credentials'],
+      ['https://x.vault.azure.net/secrets', 'no path'], ['https://evil.example/x.vault.azure.net/', 'no path'],
+      ['https://x.vault.azure.net/?a=b', 'no path'], ['https://x.vault.azure.net/?', 'no path'], ['https://x.vault.azure.net/#f', 'no path'],
+    ] as const) {
+      assert.throws(() => new AzureKeyVaultSecretCache(url, credential(), newRing()),
+        (e: unknown) => e instanceof InvalidArgumentError && e.message.includes(why) && !e.message.includes('pa55word') && (url === '' || !e.message.includes(url)), url);
+    }
+  });
+
   for (const option of ['pipeline', 'endpoint', 'baseUrl']) {
     it(`refuses the client option ${option}, which would bypass the capture or send it elsewhere`, async (t) => {
       const vault = await FakeKeyVault.start(t);

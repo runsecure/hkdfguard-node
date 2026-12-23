@@ -958,13 +958,102 @@ static napi_value mapped_load_commands(napi_env env, napi_callback_info info) {
   return array;
 }
 
+/* --- An extended ACL's rights, read whole -------------------------------------------------------
+ * libc's acl_perm_t has no names for the generic rights (sys/kauth.h KAUTH_ACE_GENERIC_*), which the
+ * kernel expands when it evaluates an entry - GENERIC_WRITE grants write, GENERIC_ALL everything -
+ * and acl_get_perm_np can't test them, so an entry carrying only them reads as granting nothing (as
+ * ls -le shows it). Each entry's rights word is therefore read whole from the ACL's external form, a
+ * struct kauth_filesec in native byte order, which keeps every bit. */
+#define FILESEC_MAGIC 0x012cc16dU
+#define FILESEC_HEADER_SIZE 44 /* magic, owner and group GUIDs, entry count, ACL flags */
+#define FILESEC_COUNT_AT 36
+#define FILESEC_NO_ACL 0xffffffffU
+#define ACE_SIZE 24 /* GUID, flags, rights */
+#define ACE_FLAGS_AT 16
+#define ACE_RIGHTS_AT 20
+#define ACE_KIND_MASK 0xfU                     /* KAUTH_ACE_PERMIT (1) or DENY (2): ACL_EXTENDED_ALLOW and _DENY */
+#define ACE_ONLY_INHERIT ((uint32_t)ACL_ENTRY_ONLY_INHERIT) /* the same bit in both forms */
+#define ACE_GENERIC_ALL (1U << 21)
+#define ACE_GENERIC_EXECUTE (1U << 22)
+#define ACE_GENERIC_WRITE (1U << 23)
+#define ACE_GENERIC_READ (1U << 24)
+/* Every right this check knows the meaning of; any other bit is taken as granting write. */
+#define ACE_KNOWN_RIGHTS                                                                                      \
+  ((uint32_t)(ACL_READ_DATA | ACL_WRITE_DATA | ACL_EXECUTE | ACL_DELETE | ACL_APPEND_DATA | ACL_DELETE_CHILD | \
+              ACL_READ_ATTRIBUTES | ACL_WRITE_ATTRIBUTES | ACL_READ_EXTATTRIBUTES | ACL_WRITE_EXTATTRIBUTES |  \
+              ACL_READ_SECURITY | ACL_WRITE_SECURITY | ACL_CHANGE_OWNER | ACL_SYNCHRONIZE) |                  \
+   ACE_GENERIC_ALL | ACE_GENERIC_EXECUTE | ACE_GENERIC_WRITE | ACE_GENERIC_READ)
+
+typedef struct {
+  uint32_t flags;  /* kind and entry flags */
+  uint32_t rights; /* every right bit */
+} raw_ace;
+
+/* acl's entries as its external form records them, in the order acl_get_entry walks them; NULL,
+ * with errno set, if it can't be read or isn't the form expected. free() it. */
+static raw_ace* raw_aces(acl_t acl, uint32_t* count) {
+  *count = 0;
+  ssize_t size = acl_size(acl);
+  if (size < FILESEC_HEADER_SIZE || size > (1 << 20)) {
+    if (size >= 0 || errno == 0) errno = EINVAL;
+    return NULL;
+  }
+  uint8_t* external = malloc((size_t)size);
+  if (external == NULL) return NULL;
+  ssize_t copied = acl_copy_ext_native(external, acl, size);
+  uint32_t magic = 0, entries = 0;
+  if (copied >= FILESEC_HEADER_SIZE && copied <= size) {
+    memcpy(&magic, external, sizeof magic);
+    memcpy(&entries, external + FILESEC_COUNT_AT, sizeof entries);
+    if (entries == FILESEC_NO_ACL) entries = 0;
+  }
+  if (copied < FILESEC_HEADER_SIZE || copied > size || magic != FILESEC_MAGIC
+      || (uint64_t)copied != FILESEC_HEADER_SIZE + (uint64_t)entries * ACE_SIZE) {
+    int error = copied < 0 && errno != 0 ? errno : EINVAL;
+    free(external);
+    errno = error;
+    return NULL;
+  }
+  raw_ace* aces = malloc(entries == 0 ? 1 : (size_t)entries * sizeof *aces);
+  if (aces != NULL) {
+    for (uint32_t i = 0; i < entries; i++) {
+      const uint8_t* ace = external + FILESEC_HEADER_SIZE + (size_t)i * ACE_SIZE;
+      memcpy(&aces[i].flags, ace + ACE_FLAGS_AT, sizeof aces[i].flags);
+      memcpy(&aces[i].rights, ace + ACE_RIGHTS_AT, sizeof aces[i].rights);
+    }
+    *count = entries;
+  }
+  free(external);
+  return aces;
+}
+
+/* Whether the raw entry recorded at index is the one acl_get_entry gave, by its tag and whether it is
+ * only inherited: the two forms are paired by position, so a mismatch is refused, never guessed. */
+static int raw_ace_matches(const raw_ace* aces, uint32_t count, uint32_t index, acl_tag_t tag, acl_flagset_t flagset) {
+  if (index >= count) return 0;
+  int only_inherit = acl_get_flag_np(flagset, ACL_ENTRY_ONLY_INHERIT) == 1;
+  return (aces[index].flags & ACE_KIND_MASK) == (uint32_t)tag && ((aces[index].flags & ACE_ONLY_INHERIT) != 0) == only_inherit;
+}
+
+/* acl_get_entry, ending the list only where it can end. It reports the end as EINVAL after an entry;
+ * EINVAL for the first is a failure: macOS reports a path with no entries as having no ACL at all
+ * (ENOENT from acl_get_link_np), so an ACL whose first entry can't be read is one that can't be read.
+ * 1: an entry; 0: the end; -1, with errno set: a failure. */
+static int next_entry(acl_t acl, int which, acl_entry_t* entry) {
+  if (acl_get_entry(acl, which, entry) == 0) return 1;
+  if (errno == EINVAL && which != ACL_FIRST_ENTRY) return 0;
+  if (errno == 0) errno = EIO;
+  return -1;
+}
+
 /* The rights an extended ACL entry can grant that change a file or directory, what is in it, or
  * who may: write data or add a file, append or add a subdirectory, delete, delete a child, write
- * attributes or extended attributes, write the ACL and mode, change the owner. */
-static const acl_perm_t ACL_WRITE_RIGHTS[] = {
-  ACL_WRITE_DATA, ACL_APPEND_DATA, ACL_DELETE, ACL_DELETE_CHILD, ACL_WRITE_ATTRIBUTES, ACL_WRITE_EXTATTRIBUTES, ACL_WRITE_SECURITY,
-  ACL_CHANGE_OWNER,
-};
+ * attributes or extended attributes, write the ACL and mode, change the owner - and GENERIC_ALL and
+ * GENERIC_WRITE, which the kernel expands to them. A right this check doesn't know counts too. */
+#define ACE_WRITE_RIGHTS                                                                                        \
+  ((uint32_t)(ACL_WRITE_DATA | ACL_APPEND_DATA | ACL_DELETE | ACL_DELETE_CHILD | ACL_WRITE_ATTRIBUTES |          \
+              ACL_WRITE_EXTATTRIBUTES | ACL_WRITE_SECURITY | ACL_CHANGE_OWNER) |                                \
+   ACE_GENERIC_ALL | ACE_GENERIC_WRITE)
 
 /* aclWriteGrants(path): every principal an allow entry of path's own extended ACL (a symbolic link
  * not followed) gives a write-type right, as [{ kind: 'user' | 'group' | 'unknown', id }] - unknown,
@@ -995,25 +1084,33 @@ static napi_value acl_write_grants(napi_env env, napi_callback_info info) {
     return js_int(env, error);
   }
 
+  uint32_t raw_count = 0;
+  raw_ace* aces = raw_aces(acl, &raw_count);
+  if (aces == NULL) {
+    error = errno;
+    acl_free(acl);
+    return js_int(env, error == 0 ? EIO : error);
+  }
   napi_value grants;
   if (napi_create_array(env, &grants) != napi_ok) goto napi_failed;
   uint32_t count = 0;
+  uint32_t index = 0;
   acl_entry_t entry;
-  for (int which = ACL_FIRST_ENTRY; acl_get_entry(acl, which, &entry) == 0; which = ACL_NEXT_ENTRY) {
+  for (int which = ACL_FIRST_ENTRY;; which = ACL_NEXT_ENTRY, index++) {
+    int found = next_entry(acl, which, &entry);
+    if (found == 0) break;
     acl_tag_t tag;
-    acl_permset_t permset;
     acl_flagset_t flagset;
-    if (acl_get_tag_type(entry, &tag) != 0 || acl_get_permset(entry, &permset) != 0 || acl_get_flagset_np(entry, &flagset) != 0) {
-      error = errno;
+    if (found < 0 || acl_get_tag_type(entry, &tag) != 0 || acl_get_flagset_np(entry, &flagset) != 0
+        || !raw_ace_matches(aces, raw_count, index, tag, flagset)) {
+      error = found < 0 || errno != 0 ? errno : EINVAL;
+      free(aces);
       acl_free(acl);
-      return js_int(env, error == 0 ? EIO : error);
+      return js_int(env, error == 0 ? EINVAL : error);
     }
     if (tag != ACL_EXTENDED_ALLOW || acl_get_flag_np(flagset, ACL_ENTRY_ONLY_INHERIT) == 1) continue;
-    bool writes = false;
-    for (size_t i = 0; i < sizeof ACL_WRITE_RIGHTS / sizeof ACL_WRITE_RIGHTS[0]; i++) {
-      if (acl_get_perm_np(permset, ACL_WRITE_RIGHTS[i]) == 1) writes = true;
-    }
-    if (!writes) continue;
+    const uint32_t raw = aces[index].rights;
+    if ((raw & ACE_WRITE_RIGHTS) == 0 && (raw & ~ACE_KNOWN_RIGHTS) == 0) continue;
 
     const char* kind = "unknown";
     int64_t id = -1;
@@ -1038,10 +1135,14 @@ static napi_value acl_write_grants(napi_env env, napi_callback_info info) {
     if (napi_set_named_property(env, item, "id", value) != napi_ok) goto napi_failed;
     if (napi_set_element(env, grants, count++, item) != napi_ok) goto napi_failed;
   }
+  free(aces);
   acl_free(acl);
+  /* Every entry the external form records was walked. */
+  if (index != raw_count) return js_int(env, EINVAL);
   return grants;
 
 napi_failed:
+  free(aces);
   acl_free(acl);
   napi_throw_error(env, NULL, "hkdfguard_native: aclWriteGrants failed");
   return NULL;

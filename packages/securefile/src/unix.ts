@@ -38,10 +38,15 @@ export interface AclWriter {
   readonly rights: string;
 }
 
-/** The macOS extended-ACL rights the add-on reports, in the order of its bits; every one lets a principal change a path. */
+/**
+ * The macOS extended-ACL rights the add-on reports, in the order of its bits; every one lets a
+ * principal change a path. The generic rights, which the kernel expands (GENERIC_WRITE to write,
+ * GENERIC_ALL to everything), are read from the entry's whole rights word, since libc can't test
+ * them; so is any right the add-on doesn't know, which counts as one that lets a principal write.
+ */
 export const MAC_WRITE_RIGHTS: readonly string[] = [
   'write data (add file)', 'append data (add subdirectory)', 'delete', 'delete child', 'write attributes', 'write extended attributes',
-  'write security', 'change owner',
+  'write security', 'change owner', 'generic all', 'generic write', 'a right this check does not know',
 ];
 
 // POSIX ACL entry tags (acl_ea.h), and the one permission bit that matters here.

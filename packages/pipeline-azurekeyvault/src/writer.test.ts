@@ -1,4 +1,5 @@
 import { strict as assert } from 'node:assert';
+import { inspect } from 'node:util';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { describe, it, type TestContext } from 'node:test';
@@ -43,6 +44,20 @@ class FakeKeyVault {
   failWith: number | undefined;
   /** When set, an authorized Get Secret is answered with this body as it is. */
   rawBody: string | undefined;
+  /** The status rawBody is answered with; 200 when unset. */
+  rawStatus: number | undefined;
+  /** Every body, of any status, that {@link everyBodyRecorder} saw. */
+  readonly everyBodySeen: string[] = [];
+
+  /** A per-call policy - outermost - recording the body of every response, whatever its status. */
+  readonly everyBodyRecorder: PipelinePolicy = {
+    name: 'everyBodyRecorder',
+    sendRequest: async (request, next) => {
+      const response = await next(request);
+      if (request.headers.get('authorization') !== null) this.everyBodySeen.push(response.bodyAsText ?? '');
+      return response;
+    },
+  };
   /** Hands every body over already read, as bodyAsText, whatever the request asks. */
   alwaysBuffer = false;
   /** Compresses every 200 body with gzip, when the request accepts it. */
@@ -149,7 +164,7 @@ class FakeKeyVault {
       content = gzipSync(content);
       headers['Content-Encoding'] = 'gzip';
     }
-    respond(response, 200, content, headers);
+    respond(response, this.rawStatus ?? 200, content, headers);
   }
 }
 
@@ -296,6 +311,20 @@ describe('AzureKeyVaultSecretPipelineWriter', () => {
     }
   });
 
+  for (const status of [201, 203, 400, 404, 500]) {
+    it(`never lets a value in a ${status} response reach the error or anything outside the policy`, async (t) => {
+      const { vault, create } = await setUp(t);
+      const writer = create(['Item'], vault.clientOptions({ additionalPolicies: [{ policy: vault.everyBodyRecorder, position: 'perCall' }] }));
+      vault.rawStatus = status;
+      vault.rawBody = JSON.stringify({ value: 'LEAKED-SECRET-VALUE', id: `${VAULT}/secrets/Item/1`, error: { code: 'Odd', message: 'an odd answer' } });
+      const error = await writer.pullSecrets().then(() => undefined, (e: unknown) => e);
+      assert.notEqual(error, undefined);
+      for (const text of [inspect(error, { depth: Infinity, showHidden: true }), String(error), ...vault.everyBodySeen]) {
+        assert.ok(!text.includes('LEAKED-SECRET-VALUE'), text);
+      }
+    });
+  }
+
   it('finds nothing in a response without a string value', async (t) => {
     const { vault, create } = await setUp(t);
     vault.rawBody = `{"value":5,"id":"${VAULT}/secrets/Item/1"}`;
@@ -328,6 +357,12 @@ describe('AzureKeyVaultSecretPipelineWriter', () => {
     assert.throws(() => create(VAULT, credential(), null as unknown as object), TypeError);
     for (const option of ['pipeline', 'endpoint', 'baseUrl']) {
       assert.throws(() => create(VAULT, credential(), { clientOptions: { [option]: 'x' } }), InvalidArgumentError);
+    }
+    assert.throws(() => create(VAULT, credential(), { clientOptions: { disableChallengeResourceVerification: true } }),
+      (e: unknown) => e instanceof InvalidArgumentError && e.message.includes('disableChallengeResourceVerification'));
+    create(VAULT, credential(), { clientOptions: { disableChallengeResourceVerification: false } });
+    for (const url of ['http://x.vault.azure.net/', 'https://u:pa55word@x.vault.azure.net/', 'https://x.vault.azure.net/secrets', 'https://x.vault.azure.net/?q', 'https://x.vault.azure.net/#f']) {
+      assert.throws(() => create(url, credential()), (e: unknown) => e instanceof InvalidArgumentError && !e.message.includes('pa55word'), url);
     }
     assert.throws(() => create(VAULT, credential(), { clientOptions: { additionalPolicies: {} } }), TypeError);
 

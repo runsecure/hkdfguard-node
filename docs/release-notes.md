@@ -132,6 +132,26 @@ unchanged; the repository's compatibility corpora check it.
 
 ### Fixes
 
+- **Azure Key Vault: a value in a failed response no longer reaches an error.** The cache and the
+  writer took the secret out of a 200 response only. Any other answer went to `SecretClient` as it
+  was, and its error, which logs and error reporters print, carried the body: a hostile or
+  misconfigured endpoint answering 203, or an error, with `{"value": ...}` put the value there.
+  **Every answer now has a top-level `value` blanked**, and a body that isn't a JSON object is
+  replaced by `{}`; Key Vault's own error codes and messages are kept. Python made the same change.
+- **Azure Key Vault: `vaultUrl` must be an https origin, and the challenge check can't be turned
+  off.** A `vaultUrl` that isn't https, or that holds credentials, a path, a query or a fragment, now
+  throws `InvalidArgumentError`, without quoting it. `clientOptions.disableChallengeResourceVerification`
+  set to anything but `false` is refused: without that check, a URL that isn't Key Vault's is sent
+  the bearer token.
+- **macOS: an ACL entry granting only a generic right is seen.** The securefile checks and the native
+  loader read each extended-ACL entry's rights through libc, which has no names for the generic
+  rights. An entry granting only `GENERIC_WRITE` or `GENERIC_ALL`, which the kernel honours and
+  `ls -le` shows as granting nothing, let whoever it named write a trusted file or the native library
+  unseen. Each entry's rights word is now read whole, and those rights, or any right the check
+  doesn't know, count as write. Go made the same change.
+- **macOS: an ACL whose first entry can't be read is refused.** Both took a failure reading the first
+  entry for an empty ACL. macOS reports a path with no entries as having no ACL at all, so such a
+  failure now refuses the path, as does an ACL whose entries don't match its stored form.
 - **macOS: every `DYLD_*` variable is refused, and the native library's dependencies are checked.**
   The loader refused eight named `DYLD_*` variables, so others such as `DYLD_ROOT_PATH` and
   `DYLD_SHARED_CACHE_DIR` were allowed. **Any `DYLD_*` variable but the `DYLD_PRINT_*` diagnostics

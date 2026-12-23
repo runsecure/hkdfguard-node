@@ -1,6 +1,11 @@
 import { strict as assert } from 'node:assert';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
+import { MAC_ACE_GENERIC_ALL, MAC_ACE_GENERIC_READ, MAC_ACE_GENERIC_WRITE, rawMacAclSetter } from '@runsecure/hkdfguard-test-support';
 import { KeyFileError } from './errors.js';
 import { KeyFileTrust } from './trust.js';
 import { unixAddon, type MacAclEntry, type UnixAddon } from './native.js';
@@ -248,6 +253,45 @@ describe('access control lists', () => {
     refused(() => resolve(DEPLOYER_TRUST), 'EACCES', 'resolves to no user or group');
     writers.set(KEY_FILE, [{ kind: 'user', id: ROOT, rights: 'write' }]);
     assert.equal(resolve(DEPLOYER_TRUST), KEY_FILE);
+  });
+
+  it('names the generic rights and an unknown one a macOS entry grants, as rights that let a principal write', () => {
+    const entries: MacAclEntry[] = [
+      { allow: true, inheritOnly: false, kind: 'group', id: 12, rights: 1 << 8 },
+      { allow: true, inheritOnly: false, kind: 'group', id: 12, rights: 1 << 9 },
+      { allow: true, inheritOnly: false, kind: 'group', id: 12, rights: 1 << 10 },
+    ];
+    assert.deepEqual(macAclWriters(entries).map((w) => w.rights), ['generic all', 'generic write', 'a right this check does not know']);
+    assert.equal(MAC_WRITE_RIGHTS.length, 11);
+  });
+
+  it("reads a macOS entry granting only a generic right, which libc can't name, from the real ACL", (t) => {
+    const setRawAcl = rawMacAclSetter();
+    if (process.platform !== 'darwin' || setRawAcl === null) {
+      t.skip('macOS, with /usr/bin/cc to set a raw ACL');
+      return;
+    }
+    const folder = mkdtempSync(join(tmpdir(), 'hkdfguard-acl-'));
+    const path = join(folder, 'v1.key');
+    writeFileSync(path, 'x');
+    try {
+      for (const [rights, named] of [[MAC_ACE_GENERIC_WRITE, 'generic write'], [MAC_ACE_GENERIC_ALL, 'generic all'], [1 << 30, 'a right this check does not know']] as const) {
+        setRawAcl(path, rights);
+        assert.deepEqual(aclWriters(path, unixAddon(), 'darwin'), [{ kind: 'group', id: 12, rights: named }]);
+        execFileSync('chmod', ['-N', path]);
+      }
+      setRawAcl(path, MAC_ACE_GENERIC_READ);
+      assert.deepEqual(aclWriters(path, unixAddon(), 'darwin'), []);
+      // Entries read by position from both forms stay paired: a deny, a read-only grant, and a write grant.
+      execFileSync('chmod', ['-N', path]);
+      execFileSync('chmod', ['+a', 'everyone deny delete', path]);
+      execFileSync('chmod', ['+a', 'user:nobody allow read', path]);
+      execFileSync('chmod', ['+a', 'group:staff allow append', path]);
+      assert.deepEqual(aclWriters(path, unixAddon(), 'darwin'), [{ kind: 'group', id: 20, rights: 'append data (add subdirectory)' }]);
+    } finally {
+      execFileSync('chmod', ['-N', path]);
+      rmSync(folder, { recursive: true, force: true });
+    }
   });
 
   it("reads a path's ACL through the add-on, refusing one it can't read, on Linux and macOS alike", () => {

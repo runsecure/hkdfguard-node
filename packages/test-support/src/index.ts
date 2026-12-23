@@ -13,3 +13,4 @@ export {
   CollectingStream, decryptPipelineValue, LARGE_VALUE_LENGTH, PIPELINE_FORMAT_LIMIT, readTar, secretPipelineWriterContract, type PipelineStoreUnderTest,
   type PipelineWriterFixture, type TarEntry,
 } from './pipeline.js';
+export { MAC_ACE_GENERIC_ALL, MAC_ACE_GENERIC_READ, MAC_ACE_GENERIC_WRITE, rawMacAclSetter } from './macacl.js';
