@@ -11,6 +11,12 @@ fix. Tick an item off once it's fixed or a decision is recorded against it.
 - **Overall:** no critical or high-severity vulnerability in the code. Two medium findings (one
   depends on GitHub settings that could not be inspected), two low-to-medium, and a set of lows and
   hardening notes.
+- **Second review:** the same scope again at commit `53b7aa7`, after the three remediation phases,
+  checking each fix and looking for what the first review missed. Its findings are in
+  [Second review](#second-review-commit-53b7aa7), numbered on from the first (M3, LM3–LM6, L15–L27,
+  H15). Line numbers there refer to `53b7aa7`. Again no critical or high finding: one medium, four
+  low-to-medium, thirteen lows and a hardening group. Six of the first review's fixes (LM1, L5, L9,
+  L10, H2, H9) have gaps; each is cross-referenced from its entry below.
 
 **How sure we are.** *Reproduced* means a proof of concept ran against the built `dist` on Linux
 under Node 22. *Code-traced* means the path was confirmed by reading the code but not run.
@@ -23,6 +29,7 @@ was run on Windows or macOS, and the C add-ons were not fuzzed.
 - [Low to medium](#low-to-medium): LM1 certificate parser differential, LM2 Vault path parameters
 - [Low](#low): L1–L14
 - [Hardening](#hardening): H1–H14
+- [Second review](#second-review-commit-53b7aa7): M3, LM3–LM6, L15–L27, H15
 - [Needs checking outside the repo](#needs-checking-outside-the-repo)
 - [Found sound](#found-sound)
 
@@ -154,6 +161,7 @@ the settings checked.
 
 - [x] Fixed in options-certificate (2026-12-22, phase 1 of the remediation plan, `42186ba`). Not refused: wrapped as PEM, the outer certificate parses the same in both readers.
 - [x] Fixed in integration-hashicorpvault (2026-12-22, phase 1 of the remediation plan, `42186ba`). Tested end to end: the hidden CA is no longer trusted.
+- [ ] Second review: the fix covers `parseCertificate` but not `parseCertificates`, which still reads a DER file holding PEM text as the embedded certificate. See [LM4](#lm4-a-der-certificate-file-holding-pem-text-is-read-as-the-embedded-certificate).
 
 **Where:** `packages/options-certificate/src/x509.ts:24-32`.
 
@@ -346,6 +354,7 @@ responses of the configured origin, and drop cached states after repeated 412s.
 ### L5. A superseded ephemeral key can stay decryptable for about twice the retention
 
 - [x] Fixed (2026-12-22, phase 2 of the remediation plan, `d0aba79`): the rotation records when it supersedes a key, and an unref'd timer retires it when its retention runs out (also with rotation disabled). The README sizing rule is now `ceil(retention / interval) + 2`.
+- [ ] Second review: a key superseded by a direct `KeyRing.add`, not a rotation, gets no retirement time. See [L24](#l24-a-key-superseded-by-keyringadd-is-never-retired).
 
 **Where:** `packages/dek/src/keyring.ts`: `Rotation.retire` (372–389), called from `#rotateOnce`
 (352), driven by `setInterval` (246).
@@ -451,6 +460,7 @@ exception and in any log. Every other message in scope avoids echoing values.
 ### L9. Windows: any account that can read a trusted file can stall the event loop
 
 - [x] Fixed (2026-12-22, phase 2 of the remediation plan, `d0aba79`; not yet run on Windows): the async API opens on a worker thread (`openFileAsync`, `napi_async_work`); a path whose open timed out is refused at once with `EBUSY` for 30 seconds, in securefile itself, so both caches and every other caller get it. The README says to limit who may read the folder. The wiring is tested with a fake add-on on every platform; the C compiles with mingw-w64 (`-Wall -Wextra -Werror`).
+- [ ] Second review: the quarantine doesn't cover opens already queued, so concurrent lookups of one oplocked file each hold a thread-pool thread. See [LM6](#lm6-windows-one-oplocked-file-can-saturate-libuvs-thread-pool).
 
 **Where:** `packages/securefile/native/hkdfguard_securefile.c:346-400` (`OPEN_TIMEOUT_MS 5000`,
 `open_for_reading`, run synchronously on the JS thread); `packages/securefile/src/trustedfile.ts:315-323`;
@@ -475,6 +485,7 @@ be limited to the service and deployers.
 ### L10. Windows: the trusted file is opened, following reparse points, before any trust check
 
 - [x] Fixed (2026-12-22, phase 2 of the remediation plan, `d0aba79`; not yet run on Windows): every folder is checked from the drive root down (attributes before permissions) before the open; the open uses `FILE_FLAG_OPEN_REPARSE_POINT` and `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, and a handle that is a reparse point or not a disk file is refused. The post-open checks stay. `windows.ts`'s claim is corrected. Any reparse point on the file is refused, including deduplicated and cloud-placeholder files, as folders already were.
+- [ ] Second review: callers still `stat` by path first, and short names are expanded before the path's form is checked. See [L21](#l21-windows-links-on-the-path-are-still-followed-before-the-trust-check).
 
 **Where:** `packages/securefile/src/trustedfile.ts:228-248`. `open(addon, full)` at line 234 runs
 before `verifyFinalPath` (243), `verifyTrustedOnly` (247) and `verifyFolders` (248). The open itself
@@ -601,7 +612,7 @@ FUSE.
 
 Not vulnerabilities on their own. Listed roughly by value.
 
-- [x] **H1. PKCS#12 key derivation blocks the event loop.** Fixed (2026-12-22, phase 3 of the remediation plan, `4eacbab`): the budget charges hash blocks (`ceil(keyLength / hashLength) × iterations`), at most 600,000 iterations per derivation and 2,400,000 blocks per file, checked before any hashing; the comment no longer claims reading can't take long. `pkcs12Kdf`
+- [x] **H1. PKCS#12 key derivation blocks the event loop.** Fixed (2026-12-22, phase 3 of the remediation plan, `4eacbab`): the budget charges hash blocks (`ceil(keyLength / hashLength) × iterations`), at most 600,000 iterations per derivation and 2,400,000 blocks per file, checked before any hashing; the comment no longer claims reading can't take long. **Second review:** the comment's "a few seconds at worst" still understates it (about 8–14 s); see H15. `pkcs12Kdf`
   (`packages/abstractions/src/internal/pkcs12.ts:291-341`) is a synchronous JS loop of `createHash`
   calls.
   - Measured: 1,000,000 SHA-1 iterations for a 24-byte 3DES key took about 10 s; 1,000,000 SHA-512
@@ -612,7 +623,7 @@ Not vulnerabilities on their own. Listed roughly by value.
     minutes".
   - Fix: charge `ceil(length / u) × iterations`, lower the caps (600k per derivation is plenty), or
     derive off-thread.
-- [x] **H2. DER memory amplification before any MAC check.** Fixed (2026-12-22, phase 3 of the remediation plan, `4eacbab`): `children` stops at 4,096 elements per container (`MAX_CHILDREN`), and `sequence()` and `only()` at their maximum; 1 MiB of NULs is refused in well under a second. `der.children`
+- [x] **H2. DER memory amplification before any MAC check.** Fixed (2026-12-22, phase 3 of the remediation plan, `4eacbab`): `children` stops at 4,096 elements per container (`MAX_CHILDREN`), and `sequence()` and `only()` at their maximum; 1 MiB of NULs is refused in well under a second. **Second review:** nested constructed OCTET STRINGs and indefinite-length containers still amplify; see [L19](#l19-the-der-amplification-fix-h2-misses-two-shapes). `der.children`
   (`packages/abstractions/src/internal/der.ts:80-89`). A 4 MiB file of two-byte elements built about
   2.1 million elements: 2.2 s, 564 MiB heap. A 1 MiB file (the Vault limit): 630 ms, 139 MiB. Fix:
   cap the element count per container, or have `sequence()` stop at `maximum + 1`.
@@ -647,7 +658,7 @@ Not vulnerabilities on their own. Listed roughly by value.
   - A UniversalString code point above 0x10FFFF throws `RangeError`, not `DerError`.
   - Fix: fold ASCII only (or require an exact round-trip), decode with
     `new TextDecoder('utf-8', { fatal: true })`, range-check code points.
-- [x] **H9. Release job privileges.** Fixed (2026-12-22, phase 1 of the remediation plan, `42186ba`): build and pack run without `id-token`; the attest and publish jobs download the tarballs and check each `.sha256` first; npm is installed with its integrity checked. Untested on GitHub until a pre-release runs.
+- [x] **H9. Release job privileges.** Fixed (2026-12-22, phase 1 of the remediation plan, `42186ba`): build and pack run without `id-token`; the attest and publish jobs download the tarballs and check each `.sha256` first; npm is installed with its integrity checked. Untested on GitHub until a pre-release runs. **Second review:** the `.sha256` files travel in the artifact they protect, so they catch corruption, not replacement; see [LM5](#lm5-the-release-sha256-files-dont-authenticate-the-artifact-handoff).
   - `release.yml:159-196`: the job holding `id-token: write` and `attestations: write` runs `npm ci`,
     `node-gyp` and `tsc`. A compromised locked dev dependency would run with the ability to mint the
     npm OIDC token. Build and pack in a job without `id-token`, then attest and publish in a job that
@@ -747,6 +758,665 @@ Not vulnerabilities on their own. Listed roughly by value.
     which is always true. **Fixed (2026-12-22, phase 3 of the remediation plan, `4eacbab`):** a property every object inherits is read with `Object.hasOwn`; the generated client is unchanged (it has none).
   - Stale names in comments: `src/trustedkeyfile.ts` in the securefile C header;
     `packages/keywrapping-native-v1/...` in `provision-linux-test-key.sh:78`. **Fixed (2026-12-22, phase 3 of the remediation plan, `4eacbab`):** the C header names `src/trustedfile.ts`; the script's marker keeps the old path, now commented as an identifier every port's copy matches, since changing it would make the other ports' scripts treat a Node-written policy as foreign.
+
+---
+
+## Second review (commit `53b7aa7`)
+
+The whole scope again, after the three remediation phases: every non-test source file read in
+full, and the remediation diff `9135227..53b7aa7` line by line. Line numbers below refer to
+`53b7aa7`.
+
+**How sure we are.** Nothing was run in this pass: no proof of concept, and nothing on Windows or
+macOS. Everything here is *code-traced* unless marked *unconfirmed*. Claims about how Node, Vault,
+Windows or `icacls` behave come from their documentation and known behaviour, not from tests.
+
+### Medium
+
+#### M3. A fresh release dispatch after a failed one can publish two commits under one version
+
+- [ ] Fixed
+
+**Where:** `.github/workflows/release.yml:172` (the version check), `:354-359` (publish), `:403-406`
+(the release note).
+
+```bash
+if npm view "$name@$VERSION" version >/dev/null 2>&1; then
+  echo "$name@$VERSION is already published; skipping"
+  continue
+fi
+```
+
+**Mechanism.** The `version` job refuses a version only if its tag exists, and the tag is created
+at the very end, by `github-release`. A package already on npm is skipped without comparing its
+content.
+
+**Trigger:**
+1. Run N publishes some or all packages, then fails before the tag exists. One documented way is
+   `github-release` failing because the Actions app isn't on the `v*` ruleset's bypass list.
+2. A commit lands on main without a version bump.
+3. The maintainer dispatches again instead of "Re-run failed jobs".
+
+**What happens:** the new run passes the version check, packs the new HEAD, skips the packages
+already published, and publishes the rest from the new commit.
+
+**Impact:**
+- One exact-pinned version is a mix of two commits on npm.
+- The tag, the GitHub Release tarballs and the attestations describe commit B, while npm serves
+  commit A for some packages.
+- The release note's "the attached tarballs are exactly what was published" is false.
+- `gh attestation verify` on a Release tarball vouches for bytes npm never served.
+
+**Who:** no attacker is needed; it is an integrity failure. A write collaborator could use the
+window by merging between the two runs.
+
+**Documented?** Only as "a run that failed part-way can be re-run" (`:348`).
+
+**Fix:**
+1. When a version already exists, compare `npm view "$name@$VERSION" dist.integrity` with the local
+   tarball's sha512, and fail on a mismatch.
+2. On the first pre-release, check that `npm view` of an absent version exits non-zero on npm
+   11.20. If it exits 0 with empty output, every package is skipped and the run still succeeds;
+   test for non-empty output.
+
+### Low to medium
+
+#### LM3. A caller-supplied Vault `agent` leaves certificate verification to `NODE_TLS_REJECT_UNAUTHORIZED`
+
+- [ ] Fixed
+
+**Where:** `packages/integration-hashicorpvault/src/http.ts:269-271`; `src/client.ts:813-816`;
+`src/http.ts:310-316` (`VaultConnector`); `src/connection.ts:231-255` (the TLS version guard).
+
+```ts
+if (agent !== undefined) return { agent, own: false };
+...
+const sent = (target.https ? httpsRequest : httpRequest)({
+  hostname: to.hostname, port: target.port, path: target.path, method: request.method, headers,
+  agent: target.https ? shared.httpsAgent : shared.httpAgent,
+});
+```
+
+**Mechanism.** The request sets no `rejectUnauthorized`, so a caller's agent that doesn't set it
+falls back to Node's default. `NODE_TLS_REJECT_UNAUTHORIZED=0` turns that default off for the whole
+process.
+
+**Who:** whoever sets the process environment (or an operator who set it for another library),
+together with a network MITM.
+
+**Trigger:** `new VaultClient(provider, { agent: new https.Agent({ ca }) })`, the shape the
+`VaultConnectionOptions.agent` doc suggests, run with `NODE_TLS_REJECT_UNAUTHORIZED=0`.
+
+**Impact:**
+- Vault's certificate goes unverified, so the token and secrets can be read on the path.
+- No `HKDFGUARD_VAULT_TLS_UNVERIFIED` warning is logged.
+- The same applies to `VaultConnector`, which the Vault cache and pipeline use.
+
+**Documented?** No: it contradicts `docs/how-to/use-hashicorp-vault-client.md:57-58` and this
+review's own "Found sound".
+
+**Fix:** refuse an agent whose `options.rejectUnauthorized` isn't `true`, or set
+`rejectUnauthorized: true` on each request. Agent options are believed to override request options,
+so an explicit `false` on the agent would still win; refusing is the surer fix.
+
+**Related:**
+- `checkAgentTlsVersion`'s pattern `/^(SSLv|TLSv1_method|TLSv1_1_)/` misses
+  `secureProtocol: 'TLSv1_client_method'` (which pins TLS 1.0), and `'TLS_method'` and
+  `'TLS_client_method'` (which have no minimum). This needs a caller to misconfigure the agent.
+- `client.options.agent.options` can still be changed in-process after L3's freeze.
+
+#### LM4. A DER certificate file holding PEM text is read as the embedded certificate
+
+- [ ] Fixed
+
+**Where:** `packages/options-certificate/src/files.ts:50-57`.
+
+```ts
+if (data.indexOf('-----BEGIN', 0, 'latin1') < 0) return [parseCertificate(data, `'${path}'`)];
+for (const block of pemBlocks(data, failIn(path))) { ... }
+```
+
+**Mechanism.** LM1's fix hardened `parseCertificate` only. `parseCertificates` decides between DER
+and PEM by searching the whole file for `-----BEGIN`. LM1's test (`dn.test.ts:118-136`) never goes
+through `parseCertificates`.
+
+**Who:** as LM1: whoever influences the bytes of a certificate the operator installs, such as a
+partner's certificate, or a CA that copies requester-chosen content into an extension.
+
+**Trigger:** a DER file for certificate A with `\n-----BEGIN CERTIFICATE-----…-----END
+CERTIFICATE-----` in an extension's value, which is LM1's input. The file takes the PEM branch and
+returns `[B]`; A is never parsed. `openssl x509 -inform der` and the file's hash both show A.
+
+**Reach:** `File.Path` with `Format: Pem` (`loader.ts:283`) and `Linux.CertificateFile`
+(`loader.ts:246`). PKCS#12 bags and store certificates call `parseCertificate` directly, so they
+are not affected.
+
+**Impact:**
+- With `requirePrivateKey: false`, `createSecureContext` sets `ca` to B (`loaded.ts:347-350`): the
+  application trusts an unreviewed CA, and B's dates are the ones checked.
+- With a key, nothing checks B's signature, so B needs only the operator's public key. Its subject
+  and validity are then attacker-chosen, which bypasses A's expiry.
+- A `Thumbprint` pin stops both.
+
+**Fix:** treat a file whose first byte is `0x30` as DER, or refuse DER that contains `-----BEGIN`.
+Add a `parseCertificates` case to LM1's test.
+
+#### LM5. The release `.sha256` files don't authenticate the artifact handoff
+
+- [ ] Fixed
+
+**Where:** `.github/workflows/release.yml:233` (hashes written), `:266`, `:302` (checked), `:373-377`
+(`github-release`, unchecked), `:185` (header comment).
+
+```bash
+(cd artifacts/packages && for file in *.tgz; do sha256sum "$file" > "$file.sha256"; done)
+```
+
+**Mechanism.**
+- The hashes are written in `pack` and uploaded in the same artifact as the tarballs, so anything
+  that can replace the artifact replaces the hashes too. They catch transport corruption only.
+- `publish-order.txt` isn't hashed, and `github-release` checks nothing.
+- `attest`, `publish-npm` and `github-release` each download `release-packages` again, after a
+  separate approval wait. Nothing ties the bytes published to the bytes attested.
+
+**Who:** a compromised locked dependency.
+- In `pack`, which runs `tsc` and npm, it can simply change the tarballs before they are hashed.
+- In `build` (same run; `check.sh` runs all 163 locked packages in the tests, on three OSes) it
+  would need the runner's artifact-service token, to delete and re-upload `release-packages`
+  during an approval wait. *Unconfirmed:* it depends on whether that token stays valid after its
+  job ends.
+
+**Documented?** H9 is recorded as fixed. Its token-minting part is correct; this is the part it
+doesn't cover. The header comment at `:185` ("everything that runs code from the lockfile is here")
+is wrong, since `build` runs far more of it.
+
+**Fix:** have `pack` emit one digest over the tarballs and `publish-order.txt` as a job output, and
+have all three consumers verify against `needs.pack.outputs`. An artifact token can't change job
+outputs. Correct the comment.
+
+#### LM6. Windows: one oplocked file can saturate libuv's thread pool
+
+- [ ] Fixed
+
+**Where:** `packages/securefile/src/trustedfile.ts:256-260` (`withWindowsFileAsync`), `:268-275`
+(`beforeWindowsOpen`), `:337-352` (the quarantine); `packages/securefile/native/hkdfguard_securefile.c:506-510`;
+`packages/cache/src/filepersecret.ts:226`.
+
+**Mechanism.** `refuseWhileTimedOut` runs only before an open is queued, and `rememberTimedOut`
+only after an open has timed out. `FilePerSecretCache` doesn't de-duplicate misses ("concurrent
+lookups of a name not yet cached may each load the file").
+
+**Who:** a local account that can read one secret file. It takes an oplock and never acknowledges
+the break.
+
+**Trigger:** N concurrent lookups of that name. All of them pass the quarantine check and queue an
+open, and each open holds a thread-pool thread for 5 s, four at a time by default.
+
+**Impact:** every other thread-pool user (`dns.lookup`, async fs, crypto, zlib, TPM calls) stalls
+for about N/4 × 5 s; 100 lookups is roughly two minutes. With many oplocked files it happens again
+every 35 s per file.
+
+**Documented?** README:511 mentions only a five-second hold.
+
+**Status:** JS and C code-traced; the oplock and cancel behaviour is *unconfirmed* on Windows.
+
+**Fix:** de-duplicate in-flight opens per path (share one promise), re-check the quarantine in the
+worker, or open on a dedicated thread.
+
+### Low
+
+#### L15. Every Vault GET is retried as replay-safe
+
+- [ ] Fixed
+
+**Where:** `packages/integration-hashicorpvault/src/retry.ts:27-28, 63-66`.
+
+```ts
+// Methods whose replay changes nothing Vault holds.
+const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'LIST']);
+```
+
+**Trigger:** `client.read('database/creds/role')`, and likewise `aws/creds/*` and other
+dynamic-secret engines, issues a new credential and lease on every GET. A lost answer, or a 500,
+502 or 504, replays it up to `retryMax` times.
+
+**Impact:** live credentials that nobody holds or revokes until their TTL, the class L1 named for
+writes. A GET of the legacy `cubbyhole/response` with a wrapping token is single-use, and would
+fail on replay as `unwrap` does.
+
+**Who:** a flaky network, or a proxy that drops answers.
+
+**Documented?** As "a read is retried as vault-client-go retries it". The comment "changes nothing"
+is wrong for these paths.
+
+**Fix:** treat GETs under `*/creds/*` and `cubbyhole/response` as writes, or document the replay
+and let callers pass a policy.
+
+#### L16. Control characters in a generic Vault path are retried as a network failure, and logged raw
+
+- [ ] Fixed
+
+**Where:** `packages/integration-hashicorpvault/src/sender.ts:113-125` (`v1Path` refuses only `?`,
+`#` and dot segments); `src/client.ts:765-772, 785-787`; `src/retry.ts:64`.
+
+**Who:** whoever controls a path the application passes to `read`, `write`, `list` or `delete`,
+such as a tenant-supplied secret name. Generated methods escape their parameters and aren't
+affected.
+
+**Trigger:** `client.read('secret/x\n2026-… FORGED LINE')`. Node's `request()` throws
+`ERR_UNESCAPED_CHARACTERS` synchronously inside `#sendOnce`. The catch treats it as a failure with
+`mayHaveReachedVault: false`, so `defaultRetryPolicy` retries it, even for a write.
+
+**Impact:**
+- The logger receives `Vault request GET ${withoutQuery(path)} failed (…); retry 1 of 2` with the
+  raw newline: log forging.
+- The call waits 2–4.5 s over two pointless retries before the TypeError.
+- With no retries left, the raw path lands in the TimeoutError message.
+- `putProtectedToken` failures (`ERR_HKDFGUARD_INVALID_VAULT_TOKEN`) take the same retry path.
+
+**Fix:** refuse anything outside `\x21-\x7e` in `v1Path`, and retry only errors that carry a
+network `code`.
+
+#### L17. An empty single-segment Vault parameter is accepted
+
+- [ ] Fixed
+
+**Where:** `packages/integration-hashicorpvault/src/sender.ts:77-84` (`escapeSingleSegment('')`
+returns `''`).
+
+**Trigger:** `client.secrets.transitRotateKey('')` builds `/v1/transit/keys//rotate`. Go's ServeMux
+is believed to answer `//` with a 301 to the cleaned path, the mechanism `sender.ts:29-31` cites for
+dot segments.
+
+**Impact:**
+- With `followRedirects: true` the POST is replayed at `transit/keys/rotate`, which creates or
+  updates a key named `rotate` (likewise `config`, `trim`): a sibling endpoint, though not a
+  victim's key.
+- With redirects off (the default) it fails closed with `VaultRedirectError`.
+
+**Who:** whoever controls a caller-supplied name.
+
+**Status:** client side code-traced; Vault's 301 *unconfirmed*.
+
+**Fix:** refuse `''`, and add the case to `generated-api.test.ts:42-45`.
+
+#### L18. PKCS #1 v1.5 decryption with a provider key is refused only if Node throws
+
+- [ ] Fixed
+
+**Where:** `packages/options-certificate/src/loaded.ts:164-170` (`ProviderKeySource.decrypt`),
+`:445-451` (`decryptionRefused`); compare `StoreKeySource.decrypt`, `:42-46`.
+
+```ts
+return privateDecrypt({ key: this.#object(), ...decryptOptions(decryption) }, ciphertext);
+... if (/RSA_PKCS1_PADDING is no longer supported/.test(...))
+```
+
+**Mechanism.** The store key source refuses `pkcs1` itself. The provider key source relies on
+Node's implicit-rejection check failing for a provider key.
+
+**Trigger:** a tpm2 or pkcs11 provider build whose `set_ctx_params` ignores the unknown parameter
+and returns success, or Node started with `--security-revert=CVE-2023-46809`.
+
+**Impact:** the TPM or token answers bad padding with an error of its own: a Bleichenbacher oracle
+for an application that exposes `decrypt(…, { padding: RSA_PKCS1_PADDING })` results.
+
+**Documented?** The README (136-138, 247-248) says it is refused.
+
+**Status:** *unconfirmed*: depends on the provider build.
+
+**Fix:** refuse `pkcs1` in `ProviderKeySource.decrypt`, as `StoreKeySource` does.
+
+#### L19. The DER amplification fix (H2) misses two shapes
+
+- [ ] Fixed
+
+**Where:** `packages/abstractions/src/internal/der.ts:182-200` (`octets`, `collect`) and `:53-61`
+(`readAt`, indefinite lengths). Reached from `pkcs12.ts:200`, before `verifyMac`.
+
+```ts
+for (const segment of children(element)) {
+  ...
+  if (segment.constructed) collect(segment, what, into, depth + 1);
+  else into.push(octets(segment, what));
+}
+```
+
+**Mechanism.**
+- `MAX_CHILDREN` (4,096) is per container, and `collect` recurses up to 32 deep, so the total
+  number of segments is bounded only by the file's size.
+- `readAt` walks every child of an indefinite-length (`0x80`) element with no `MAX_CHILDREN` check;
+  the cap applies only in `children()`.
+
+**Who:** whoever supplies a PKCS#12 file: a certificate file (at most 4 MiB) or a Vault store (at
+most 1 MiB). No password needed.
+
+**Trigger:**
+- Nested: PFX → ContentInfo → `[0]` → a constructed OCTET STRING holding about 128 constructed
+  OCTET STRINGs, each holding 4,096 empty primitives (`04 00`). A 1 MiB file gives about 524,000
+  segments, each kept as a `Buffer` until the join; 4 MiB gives about 2.1 million.
+- Indefinite: `30 80`, about 2 million `04 00`, then `00 00`. `der.read` (the first line of
+  `readPkcs12`) builds and discards about 2 million elements before `children()` refuses.
+
+**Impact (estimated):** the nested shape, roughly 60–80 MB of heap at 1 MiB and 250–300 MB at
+4 MiB, plus synchronous CPU, about half of H2's original. The indefinite shape keeps no heap, but
+likely keeps H2's CPU cost (about 2 s per 4 MiB).
+
+**Fix:** give `octets` a total segment budget (or sum the lengths in one pass and copy without a
+`Buffer` per segment), and apply `MAX_CHILDREN` in `readAt`'s indefinite-length loop. Add tests for
+both shapes.
+
+#### L20. `Thumbprint` on a trust-only file pins only the first certificate
+
+- [ ] Fixed or documented
+
+**Where:** `packages/options-certificate/src/loader.ts:143`; `src/loaded.ts:347-350, 390`;
+`README.md:71-75`.
+
+**Mechanism.** The pin is checked against `loaded.certificate.raw`, but `createSecureContext`
+trusts the leaf and the whole chain as `ca`. The other certificates in a PEM bundle or PKCS#12
+become trust anchors unpinned.
+
+**Who:** a writer of the trusted file, so this is a semantics or documentation gap rather than an
+attack. The README says the pin "takes only that one".
+
+**Fix:** with `Thumbprint` and no key, trust only the pinned certificate, or say in the README that
+the rest of the file is trusted too.
+
+#### L21. Windows: links on the path are still followed before the trust check
+
+- [ ] Fixed
+
+L10's fix promises that a symbolic link or a junction to `\\host\share` on the path is refused with
+no SMB connection. Three places break that:
+
+- **Callers `stat` by path first**, with Node `fs`, which follows reparse points and passes no
+  `SECURITY_SQOS` flags:
+  - `packages/cache-jsonsecretsfile/src/cache.ts:130` (`statSync(this.filePath)`) and `:320`
+    (`stat(path)` in `signatureOf`, before every load);
+  - `packages/cache/src/filepersecret.ts:115`;
+  - `packages/integration-hashicorpvault/src/tls.ts:259, 268` (`readdirSync(directory)`, then
+    `statSync` on every entry, before `readTrustedFileSync`).
+- **`fullPath()` calls `GetLongPathNameW` before `verifyPathForm`** when the path holds `~`
+  (`packages/securefile/src/trustedfile.ts:365-367`). A configured UNC path or a link component is
+  contacted before it is refused, contradicting `windows.ts:11-12`.
+- **The pre-open walk stops silently at a missing folder** (`trustedfile.ts:318, 322`). A default
+  `C:\` lets Authenticated Users create folders, so a missing first-level folder can be created as
+  a junction between the walk and `CreateFileW`. `windows.ts:16-17` documents this race.
+
+**Who:** as L10: a local account that can create an entry in a folder on the configured path, or
+in the CA directory.
+
+**Impact:** outbound SMB authentication as the service account (NetNTLM capture or relay). No
+content is trusted; the read is still refused.
+
+**Status:** ordering code-traced; *unconfirmed* on Windows.
+
+**Fix:** replace the callers' `stat`s with the add-on's attribute call (or drop them and let
+`readTrustedFile` answer), and run `verifyPathForm` on the path as given before expanding short
+names.
+
+#### L22. The pipeline's output-folder check can be passed through a symbolic link above the folder
+
+- [ ] Fixed
+
+**Where:** `packages/pipeline/src/writer.ts:544-572` (`prepareFolder`, `checkFolderStatus`);
+`:204-205` (docstring).
+
+```ts
+await mkdir(folder, { recursive: true, mode: SECRET_FOLDER_MODE });
+...
+for (let child = resolve(folder), parent = dirname(child); parent !== child; ...) {
+  checkFolderStatus(parent, await stat(parent), account);
+}
+```
+
+**Mechanism.**
+- The walk is over the lexical path (`resolve`, not `realpath`), and each parent is `stat`ed, which
+  follows links. A link's own owner is never checked, nor the real parents of its target.
+- A sticky parent returns early.
+- `mkdir -p` runs through any link before any check.
+
+**Who:** another local account on the host running the pipeline (a shared CI runner, say) that can
+create entries in a sticky, world-writable folder such as `/tmp`.
+
+**Trigger:**
+1. The operator calls `writeProtectedSecretFiles('/tmp/out/secrets')`, and `/tmp/out` doesn't exist
+   yet.
+2. The attacker has pre-created `/tmp/out` as a symlink to a folder the victim owns, so every check
+   passes.
+3. Because they own the link, they re-point it after the check to a folder of their own that holds
+   `secrets/`. The temporary file, rename or link then land there.
+
+**Impact:**
+- The attacker receives name-bound ciphertext (already mode 0644).
+- They can withhold the output, or swap in older ciphertext of the same names, rolling back a
+  rotated secret.
+- They can make the files land in a victim-owned folder of their choosing, but can't choose the
+  content.
+
+**Limits:** Linux with `fs.protected_symlinks=1` (the usual default) refuses to follow another
+account's link in a sticky folder, so the `/tmp` variant is realistic mainly on macOS, or with that
+setting off. *Unconfirmed* on a host.
+
+**Documented?** Contradictory. The comment at 536-543 says the folders above are "held to the same
+rule". The public docstring at 204-205 still says "Only the folder itself is checked".
+
+**Fix:** `lstat` each component and refuse links not owned by root or this account (or walk the
+`realpath`), then correct the docstring.
+
+#### L23. FUSE: an attacker-mounted filesystem passes the trusted-file checks
+
+- [ ] Fixed or accepted
+
+**Where:** `packages/securefile/src/unix.ts:284-287` (FUSE isn't in `NETWORK_FILESYSTEMS`);
+`src/trustedfile.ts:457-465`.
+
+**Who:** a local account that owns a directory on the configured path, on a host with
+`user_allow_other` set, or code running as the service's own uid (which the trust model treats as
+untrusted).
+
+**Trigger:** they `fusermount` over their directory. The mount root and everything below it can
+report uid 0, mode 0644 and no ACL.
+
+**Impact:**
+- `resolveTrusted`, `verifyLocalFilesystem` and the open all pass, and attacker-chosen bytes are
+  returned as trusted. Without FUSE, the same path is refused for its owner.
+- The FUSE daemon can leave an `lstat` unanswered. `lstatSync` runs on the main thread, so the
+  process hangs.
+
+**Limits:** it can't reach a correctly placed, root-owned path, because `fusermount` needs the mount
+point to be the user's own.
+
+**Documented?** L14 records FUSE as allowed deliberately, but with no attacker-mounted scenario.
+
+**Status:** resolve logic code-traced; `fusermount` semantics *unconfirmed*.
+
+**Fix:** refuse FUSE (`0x65735546`) at or above the file unless the mount's owner is root (from
+`/proc/self/mountinfo`'s `user_id=`), or record the decision against this scenario.
+
+#### L24. A key superseded by `KeyRing.add` is never retired
+
+- [ ] Fixed
+
+**Where:** `packages/dek/src/keyring.ts:91` (`KeyRing.add`), `:351` and `:394-398`.
+
+```ts
+if (version !== current && !this.supersededAt.has(version)) this.supersededAt.set(version, now);
+```
+
+**Mechanism.** `supersededAt` is stamped in `#rotateOnce`, or by the first `retire` after. `retire`
+is called only from a rotation, or from a timer that an earlier `retire` set.
+
+**Trigger:** the application calls the public `KeyRing.add(higher, key)` on a ring whose current
+key is ephemeral.
+
+**Impact:**
+- With `disableEphemeralKeyRotation`, nothing ever calls `retire`, so the superseded key stays
+  registered and decryptable until the process exits.
+- With rotation on, its retention starts at the next scheduled rotation: up to interval + retention,
+  L5's original behaviour.
+
+**Who:** an in-process caller using the public API; there is no outside attacker.
+
+**Documented?** It contradicts the doc comment above `retire` (378-383): "with scheduled rotation
+disabled as well".
+
+**Fix:** have `KeyRing.add` tell the rotation when it supersedes a key, stamping the time and
+calling `#scheduleRetirement`.
+
+#### L25. "Refuse to move latest backwards" passes on any registry error
+
+- [ ] Fixed
+
+**Where:** `.github/workflows/release.yml:333-343`.
+
+```bash
+current="$(npm view "$first" dist-tags.latest 2>/dev/null || true)"
+...
+if (!current) process.exit(0);
+```
+
+**Mechanism.** Any registry or network error looks the same as a new package, and skips the guard.
+Only the first package in the order is consulted.
+
+**Impact:** a lower version dispatched from main during a registry error moves `latest` back on all
+22 packages.
+
+**Who:** needs the maintainer's dispatch and a matching version on main.
+
+**Fix:** treat only `E404` as absent, and fail on any other error.
+
+#### L26. The recommended check command installs floating tool versions
+
+- [ ] Fixed or accepted
+
+**Where:** `scripts/check.sh:14, 41, 48, 89`; `README.md:771`.
+
+```bash
+npx -y -p node@22 -p npm@10 -c scripts/check.sh
+```
+
+**Impact:** it installs whatever `node@22.x` and `npm@10.x` are current, without a prompt and with
+their install scripts, then runs the suite. That happens on developer and native-test hosts that
+hold provisioned test keys.
+
+**Who:** someone who compromises the npm `node` wrapper package or an npm 10.x release. CI uses
+`setup-node` and isn't affected.
+
+**Fix:** pin exact versions in the advice, or point at `setup-node`/nvm instead.
+
+#### L27. Windows test provisioning merges into a pre-existing test folder's ACL
+
+- [ ] Fixed
+
+**Where:** `packages/native-interop/scripts/provision-windows-test-key.ps1:651-657`.
+
+```powershell
+if ($null -eq (Get-EntryAttributes $testFolder)) { New-ProtectedFolder $testFolder $testGrants }
+Invoke-Icacls $testFolder /L /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*$($testSid.Value):(OI)(CI)F"
+Invoke-Icacls $testFolder /L /setowner '*S-1-5-32-544'
+```
+
+**Mechanism.** `/inheritance:r` removes only inherited ACEs, and `/grant:r` replaces explicit grants
+only for the three SIDs named. An explicit ACE for any other SID survives, and nothing below the
+folder is reset.
+
+**Who:** an account that can create an entry in the key-file root. The script accepts create-only
+access for `HkdfGuardDeployers` (lines 278-287), so another deployer.
+
+**Trigger:** the attacker pre-creates `<root>\<victim>-tests` with `attacker:(OI)(CI)F`, or wins the
+gap between line 651 and `New-ProtectedFolder`. The administrator then runs the script.
+
+**Impact:** the folder ends up owned by Administrators, so it looks script-made, while the attacker
+keeps full control of the test key files. Test-only, and the attacker is already a deployer the
+production model trusts.
+
+**Documented?** No: it contradicts the comment at 654-655 ("nobody else anything") and the header at
+13-16.
+
+**Status:** script code-traced; `icacls` semantics *unconfirmed*.
+
+**Fix:** refuse a pre-existing folder not owned by a trusted SID, or replace the whole DACL (a
+protected `Set-Acl`) instead of merging into it.
+
+### Hardening
+
+- [ ] **H15. Smaller items from the second review.**
+  - `withSpan` can run the operation twice (`packages/diagnostics/src/telemetry.ts:109-118`). If a
+    tracer calls its callback later rather than synchronously, the operation runs untraced at once
+    and again when the tracer calls `traced`. A late second `decrypt` writes plaintext into a
+    `result` buffer the caller may already have wiped or reused. This breaks the OpenTelemetry
+    contract, so it is speculative. Fix: a `started` flag that makes `traced` a no-op after the
+    fallback.
+  - The PKCS#12 budget comment (`packages/abstractions/src/internal/pkcs12.ts:36-41`) says "a few
+    seconds at worst". By H1's timings (3.3–5.7 µs a hash), 2,400,000 blocks is about 8–14 s of
+    blocked event loop. A no-password trust-only file costs two candidates × 600,000 SHA-512
+    iterations, about 7 s, before any MAC check. Correct the comment, or lower the caps.
+  - A latent over-read of up to 4 bytes in `security_descriptor`
+    (`packages/native-interop/native/hkdfguard_native.c:1355-1360`): `Mask` is read before the ACE
+    type is examined, so a header-only ACE last in the DACL is read past. Reaching it needs
+    `WRITE_DAC` on the install folders (an administrator), and the value goes only to
+    `winVerifyTrustedOnly`, which refuses unknown ACE types. Fix: check
+    `header->AceSize >= sizeof(ACE_HEADER) + sizeof(ACCESS_MASK)` first.
+  - Vault request headers are built on a plain `{}` (`packages/integration-hashicorpvault/src/client.ts:801-805`).
+    `HEADER_NAME` admits `constructor`, `toString` and `__proto__`, so an inherited value is sent or
+    the prototype replaced. Not security-relevant on its own. Fix: `Object.create(null)`.
+  - The Azure pipeline writer reads any 404 as missing (`packages/pipeline-azurekeyvault/src/writer.ts:122`);
+    the cache requires `error.code === 'SecretNotFound'`. A proxy's 404 becomes
+    `SecretsNotFoundError` instead of the transport fault. It fails closed. Fix: match the cache.
+  - The AWS cache skips its name check when a retry ends in not-found
+    (`packages/cache-awssecretsmanager/src/cache.ts:106-113`). If a first attempt's 2xx body was
+    captured, something outside the capture then failed retryably, and the second attempt answered
+    `ResourceNotFoundException`, the captured value is cached without the `answered !== name` check.
+    Only the store could arrange this. Fix: return "missing" only when nothing was captured.
+  - `NEVER_TRUSTED` (`packages/securefile/src/windows.ts:69-106`) still lacks S-1-18-2 (service
+    asserted identity, held by every service logon) and S-1-3-1 (Creator Group). `28109ce` added
+    S-1-18-1 and S-1-5-10, which this review also found. As with H14, this matters only if an
+    administrator lists one.
+  - macOS: `/Library` and `/Library/Application Support` are accepted when root-owned and writable by
+    `admin` or `wheel`, with no sticky bit (`packages/native-interop/src/macpolicy.ts:22-23, 87`). An
+    `admin` member could rename `HkdfGuard` aside between verification and `dlopen`;
+    `macVerifyLoadedImage` compares only the path, and `macVerifyMappedImage` only the version and
+    dependency names. Documented (check 2 in the header). Whether stock macOS makes those folders
+    group-writable is *unconfirmed*. Fix, if wanted: require the sticky bit or no group write.
+  - To check on the platforms (no trigger established):
+    - Windows: `windows_group_matches` (`hkdfguard_certificate.c:304-323`) fails every operation if
+      a third-party KSP doesn't implement `NCRYPT_ALGORITHM_GROUP_PROPERTY`: fail-closed, but an
+      availability regression.
+    - Windows: whether an oplock can be taken on a handle opened with only `FILE_READ_ATTRIBUTES`,
+      which listing the parent folder grants. If so, L9's "limit who may read the file" isn't enough.
+    - Windows: a long path reported as `ERROR_PATH_NOT_FOUND` becomes `ENOENT`, which the caches read
+      as "no value". Not attacker-controlled.
+    - macOS: `SecItemCopyMatching` in `copy_items` (`hkdfguard_certificate.c:895-925`) runs without
+      `interaction_off()`. Confirm that an identity search on a locked keychain can't prompt.
+    - macOS: the `kSecMatchSearchList` confinement was confirmed for certificates only; confirm it
+      for an identity's key too.
+
+### Fixes from the first review checked and found correct
+
+M1, LM1 (`parseCertificate`, and the Vault half), LM2 (apart from L17), L1 (apart from L15), L2,
+L3, L4, L6, L7, L8, L11, L12, L13, H3, H4, H5, H6, H7, H8, H10, H11, H12, H13 and the H14 items, by
+reading. M2's code is right; its gate is still the GitHub settings below.
+
+### Found sound in the second review
+
+- **AEAD and keys:** unchanged ground from the first review; `keyring.ts`'s rotation, early
+  rotation and retirement are serialised, and `close()` leaves no use after close.
+- **Template resolution after M1:** a plain source's value is never decrypted in `#locate` and is
+  inserted verbatim; the reader and resolver share escape and position logic.
+- **SDK capture binding:** AWS on the command's own stack, Azure through `AsyncLocalStorage`,
+  Google through a per-call deserializer; no concurrent call's body can be captured.
+- **Azure changes (`101afd4`):** `checkVaultUrl`, `disableChallengeResourceVerification` refused,
+  `withoutValue` on every non-200, and `perRetry` placement checked against the installed SDK.
+- **The three add-ons:** no memory-safety bug beyond the latent over-read in H15. Lengths capped
+  before casts, inputs copied before queuing, outputs re-validated and wiped, every external
+  type-tagged, every promise settled, no N-API call off the main thread.
+- **Library loading:** the add-on's signatures match all three native libraries' headers; no
+  use-after-unmap with in-flight async work.
+- **Release workflow:** `workflow_dispatch` only; the version reaches bash through `env:` and an
+  anchored regex; `id-token` only in `attest` and `publish-npm`, which run no repository or
+  lockfile code; action SHAs match their tags; the pinned npm's integrity matches the registry's.
 
 ---
 
