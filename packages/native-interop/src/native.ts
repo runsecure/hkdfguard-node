@@ -39,6 +39,10 @@ export interface NativeAddon {
   verifiedSigner?(path: string): { subject: string; ekus: string[]; rootCertificate: Uint8Array } | { status: number } | { error: string };
   /** WinVerifyTrust's HRESULT for a revocation-checking pass over `path` (network allowed). */
   revocationStatus?(path: string): number;
+  /** Windows: this process's [minimum, maximum, flags] (GetProcessWorkingSetSizeEx), or Windows' error code. */
+  workingSetSize?(): [bigint, bigint, number] | number;
+  /** Windows: SetProcessWorkingSetSizeEx for this process; 0, or Windows' error code. */
+  setWorkingSetSize?(minimum: bigint, maximum: bigint, flags: number): number;
 }
 
 let addon: NativeAddon | undefined;

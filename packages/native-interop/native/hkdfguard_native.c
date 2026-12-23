@@ -1076,6 +1076,66 @@ static napi_value file_attributes(napi_env env, napi_callback_info info) {
   return js_int(env, attributes);
 }
 
+/* workingSetSize(): this process's [minimum, maximum, flags] from GetProcessWorkingSetSizeEx, the
+ * sizes as bigints; or, if Windows refuses, its error code as a number. NativeSessionMemory
+ * (src/sessionmemory.ts) decides what to set. */
+static napi_value working_set_size(napi_env env, napi_callback_info info) {
+  (void)info;
+  SIZE_T minimum = 0, maximum = 0;
+  DWORD flags = 0;
+  if (!GetProcessWorkingSetSizeEx(GetCurrentProcess(), &minimum, &maximum, &flags)) {
+    return js_int(env, (int64_t)GetLastError());
+  }
+  napi_value result, item;
+  CHECK(napi_create_array_with_length(env, 3, &result));
+  CHECK(napi_create_bigint_uint64(env, (uint64_t)minimum, &item));
+  CHECK(napi_set_element(env, result, 0, item));
+  CHECK(napi_create_bigint_uint64(env, (uint64_t)maximum, &item));
+  CHECK(napi_set_element(env, result, 1, item));
+  CHECK(napi_create_uint32(env, (uint32_t)flags, &item));
+  CHECK(napi_set_element(env, result, 2, item));
+  return result;
+}
+
+/* A working-set size argument: a bigint that fits SIZE_T. 0 (with a RangeError pending) if not. */
+static int size_arg(napi_env env, napi_value value, SIZE_T* size) {
+  uint64_t number = 0;
+  bool lossless = false;
+  if (napi_get_value_bigint_uint64(env, value, &number, &lossless) != napi_ok) {
+    napi_throw_type_error(env, NULL, "A working-set size must be a bigint.");
+    return 0;
+  }
+  if (!lossless || number > (uint64_t)SIZE_MAX) {
+    napi_throw_range_error(env, NULL, "A working-set size must be from 0 to the largest SIZE_T.");
+    return 0;
+  }
+  *size = (SIZE_T)number;
+  return 1;
+}
+
+/* setWorkingSetSize(minimum, maximum, flags): SetProcessWorkingSetSizeEx for this process; 0, or
+ * Windows' error code if it refuses. */
+static napi_value set_working_set_size(napi_env env, napi_callback_info info) {
+  size_t argc = 3;
+  napi_value argv[3];
+  CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+  if (argc != 3) {
+    napi_throw_type_error(env, NULL, "setWorkingSetSize takes a minimum, a maximum and flags.");
+    return NULL;
+  }
+  SIZE_T minimum = 0, maximum = 0;
+  uint32_t flags = 0;
+  if (!size_arg(env, argv[0], &minimum) || !size_arg(env, argv[1], &maximum)) return NULL;
+  if (napi_get_value_uint32(env, argv[2], &flags) != napi_ok) {
+    napi_throw_type_error(env, NULL, "The working-set flags must be a number.");
+    return NULL;
+  }
+  if (!SetProcessWorkingSetSizeEx(GetCurrentProcess(), minimum, maximum, (DWORD)flags)) {
+    return js_int(env, (int64_t)GetLastError());
+  }
+  return js_int(env, 0);
+}
+
 static napi_value sid_string(napi_env env, PSID sid) {
   LPSTR text = NULL;
   if (sid == NULL || !ConvertSidToStringSidA(sid, &text)) return js_string(env, "");
@@ -1343,6 +1403,8 @@ NAPI_MODULE_INIT() {
     { "describeSid", NULL, describe_sid, NULL, NULL, NULL, napi_enumerable, NULL },
     { "verifiedSigner", NULL, verified_signer, NULL, NULL, NULL, napi_enumerable, NULL },
     { "revocationStatus", NULL, revocation_status, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "workingSetSize", NULL, working_set_size, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "setWorkingSetSize", NULL, set_working_set_size, NULL, NULL, NULL, napi_enumerable, NULL },
 #endif
   };
   if (napi_define_properties(env, exports, sizeof properties / sizeof properties[0], properties) != napi_ok) {

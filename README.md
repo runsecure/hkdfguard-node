@@ -180,7 +180,7 @@ interface; the `pipeline-*` writers use `pipeline`, which uses `cache` only for
 |---|---|---|
 | `@runsecure/hkdfguard-diagnostics` | HkdfGuard.Diagnostics | OpenTelemetry names and helpers, sensitive-logging flags, logging (any console-shaped logger) |
 | `@runsecure/hkdfguard-abstractions` | HkdfGuard.Abstractions | Interfaces (`CryptoProvider`, `CryptoProviderFactory`, `KeyRing`, `ProtectedCache`, `PipelineDataProtector`, `SecretPipelineWriter`, ...), `AeadAlgorithm`, `EphemeralKeyStorage`, shared rules and errors |
-| `@runsecure/hkdfguard-native-interop` | HkdfGuard.Native.Interop | Loads the OS's native HkdfGuard library (TPM2, Secure Enclave, Platform Crypto Provider), with its load protections, and binds its C API: `HkdfGuardNative`, `Status`, `NativeCapabilities`, `hardenProcess`, `allowMacUserInstall` |
+| `@runsecure/hkdfguard-native-interop` | HkdfGuard.Native.Interop | Loads the OS's native HkdfGuard library (TPM2, Secure Enclave, Platform Crypto Provider), with its load protections, and binds its C API: `HkdfGuardNative`, `Status`, `NativeCapabilities`, `hardenProcess`, `NativeSessionMemory`, `allowMacUserInstall` |
 | `@runsecure/hkdfguard-native` | HkdfGuard.Native | `NativeCryptoProviderFactory` (key files and native ephemeral keys, the DEK held in the native library), `NativeCryptoProvider`, `NativeSecretSource` (passwords from `hkdfguard protect` files, Linux) and `NativeKeyError` |
 | `@runsecure/hkdfguard-cryptoprovider-managed` | HkdfGuard.CryptoProvider.Managed | In-memory keys: `ManagedCryptoProviderFactory` for managed ephemeral keys, and the pipeline's `PipelineDataProtector` (whose `writeDek` writes its key to `hkdfguard wrap` or `seal-dek` from a buffer zeroed once written), each AES-256-GCM or ChaCha20-Poly1305 |
 | `@runsecure/hkdfguard-dek` | HkdfGuard.DataEncryptionKey, HkdfGuard.Options | Key rings with rotation, data protectors, the stored format, `buildKeyRing`, and options read from an `appsettings.json` section |
@@ -357,6 +357,50 @@ beneath a key file root. A refusal throws `KeyFileRefusedError`, with `status` a
 (the library's refresh found the file changed) throws `NativeKeyError` with the
 `KeyFileRefusedError` as its `cause`. There is no fallback that reads key files with Node's own
 file I/O: whoever can replace a key file chooses the key new data is encrypted under.
+
+### Locked session memory on Windows
+
+The Windows native library locks each session's keys into RAM with `VirtualLock`: 28 KiB a
+session, plus 4 KiB once per process. Windows bounds what a process may lock by its minimum working
+set, which starts at 200 KiB - about six sessions - and the library never raises it. Under the
+default `SessionRequireLockedMemory` of 1, the session past what fits fails with
+`Status.memoryProtectionFailed` (-118). Call `NativeSessionMemory.reserve` once, early in startup,
+before the first key ring is built:
+
+```ts
+import { NativeSessionMemory } from '@runsecure/hkdfguard-native-interop';
+
+NativeSessionMemory.reserve(8 + 2);   // SessionMaxSessions, plus the native ephemeral keys held at once
+```
+
+Count every session the process holds at once:
+
+- each key file, once per identity that uses it, up to the policy's `SessionMaxSessions` (8 by
+  default, at most 64). Rings over the same key file share its session, and the session outlives
+  the ring until it has gone unused for `SessionIdleSeconds` (15 minutes by default), so count a
+  key file a ring used recently as well as one in use.
+- each native ephemeral key held (`ephemeralKeyStorage: 'Native'`), up to
+  `SessionMaxWrappedSessions` (16 by default, at most 256). Its session ends when its ring closes.
+  Managed ephemeral keys lock nothing.
+
+Sizing for the policy's limits (`8 + 16` by default) covers anything the library will open. Add
+room for anything else the process locks. Each call adds to what earlier calls reserved, so call it
+once. A process that holds no more than two or three keys at once doesn't need it.
+
+It raises the maximum working set and then the minimum, keeping each limit hard or soft as it was
+(soft by default: Windows doesn't hold the process to it, and only locked pages are guaranteed to
+stay in RAM). It needs the "Increase a process working set" right
+(`SeIncreaseWorkingSetPrivilege`), which Windows grants to Users by default; if Windows refuses, it
+throws `WorkingSetError` (with Windows' error code as `windowsError`) and changes nothing. A count
+that isn't a whole number from 1 to 320 throws `InvalidArgumentError`.
+`NativeSessionMemory.bytesFor(sessions)` gives the number of bytes it adds.
+
+On Linux and macOS it does nothing, so cross-platform code can call it unconditionally. There the
+library locks with `mlock`, bounded by `RLIMIT_MEMLOCK`, which the service's configuration sets
+(`LimitMEMLOCK=` in a systemd unit), not the process.
+
+Don't set the policy's `SessionRequireLockedMemory` to 0 to avoid this: sessions then open with keys
+that can be paged out to disk.
 
 ### Process hardening
 

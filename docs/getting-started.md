@@ -414,9 +414,10 @@ if you replace a version's key file in place, values the old DEK wrote stop decr
 
 On Windows, the native library locks each open key's memory into RAM, 28 KiB per key file or
 in-memory key, plus 4 KiB once per process, and Windows limits how much a process may lock by its
-minimum working set. The default fits about six keys. Node has no API to raise it, so a process
-that holds more keys at once fails with status -118; set the policy's `SessionUseVbsEnclave`, or
-raise the working set from a native module before building the ring.
+minimum working set. The default fits about six keys, and a process that holds more at once fails
+with status -118. Before building the ring, call `NativeSessionMemory.reserve(sessions)` from
+`@runsecure/hkdfguard-native-interop` with the keys the process holds at once; see the README's
+*Locked session memory on Windows*.
 
 How old a DEK may get before it stops encrypting is the native library's policy, not your code's:
 its `encrypt_max_age_seconds` and `max_age_seconds` limits, which are unset by default. Past the

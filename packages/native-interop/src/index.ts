@@ -25,8 +25,9 @@ export {
   type NativeCallResult, type NativeCapabilitySet,
 } from './library.js';
 export { allowMacUserInstall, hardenProcess, type ProcessHardeningOptions } from './hardening.js';
+export { NativeSessionMemory } from './sessionmemory.js';
 export {
   INVALID_KEY_FILE, isFileStatus, keyFileErrorCode, KeyFileRefusedError, NativeContractError, NotInstalledError, StatusError,
-  UnsupportedPlatformError, UntrustedError,
+  UnsupportedPlatformError, UntrustedError, WorkingSetError,
 } from './errors.js';
 export { Status } from './status.js';

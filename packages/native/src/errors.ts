@@ -68,10 +68,10 @@ export const OUTSIDE_ROOTS_ADVICE =
 /**
  * What fixes memoryProtectionFailed on Windows when SessionUseVbsEnclave is not set: the library
  * locks 28 KiB per session (4 KiB more once per process) with VirtualLock, which the process's
- * minimum working set limits, and leaves raising it to the host.
+ * minimum working set limits, and leaves raising it to the host - NativeSessionMemory.reserve.
  */
 export const WINDOWS_WORKING_SET_ADVICE =
-  " On Windows this usually means the process's minimum working set is too small for the sessions it holds: before the first session, raise the process's maximum and then minimum working set (SetProcessWorkingSetSizeEx) by 4 KiB plus 28 KiB per session (SessionMaxSessions plus the wrapped-key sessions held at once), or set SessionUseVbsEnclave.";
+  " On Windows this usually means the process's minimum working set is too small for the sessions it holds: before the first session, call NativeSessionMemory.reserve(sessions) from @runsecure/hkdfguard-native-interop with the sessions the process holds at once (SessionMaxSessions plus the native ephemeral keys held), which raises it by 4 KiB plus 28 KiB per session, or set SessionUseVbsEnclave.";
 
 /**
  * A native policy setting as this platform's policy spells it: Linux's policy.toml (`linux`), the

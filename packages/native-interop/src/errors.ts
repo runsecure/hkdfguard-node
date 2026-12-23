@@ -117,3 +117,20 @@ export function classify(error: unknown): Error {
   const message = error instanceof Error ? error.message : String(error);
   return new UntrustedError(message, { cause: error });
 }
+
+/**
+ * Windows refused to read or raise this process's working set for the native library's locked
+ * session memory (see NativeSessionMemory.reserve). `windowsError` is Windows' error code - 1314,
+ * ERROR_PRIVILEGE_NOT_HELD, when the account lacks "Increase a process working set".
+ */
+export class WorkingSetError extends HkdfGuardError {
+  constructor(
+    /** The Windows function that failed: GetProcessWorkingSetSizeEx or SetProcessWorkingSetSizeEx. */
+    readonly operation: string,
+    /** Windows' error code (GetLastError). */
+    readonly windowsError: number,
+  ) {
+    super('ERR_HKDFGUARD_NATIVE_WORKING_SET',
+      `${operation} could not raise the working set for the native library's locked session memory: Windows error ${windowsError}.`);
+  }
+}

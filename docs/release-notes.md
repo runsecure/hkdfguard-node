@@ -124,6 +124,11 @@ unchanged; the repository's compatibility corpora check it.
   A store certificate must meet every pin given; with a `Thumbprint`, a store's `Subject` may be
   left out, and a file or Linux certificate that isn't the one pinned is refused. .NET has
   `Thumbprint` too, but no `Issuer`.
+- **`NativeSessionMemory.reserve(sessions)`** in `@runsecure/hkdfguard-native-interop`. On Windows
+  it raises the process's working set by 4 KiB plus 28 KiB per session, so that more than about six
+  keys can be held at once without status -118 (`memoryProtectionFailed`); elsewhere it does
+  nothing. Windows refusing throws `WorkingSetError` and changes nothing. The -118 error on Windows
+  now points to it. Python has the same; .NET's guide raises `Process.MinWorkingSet` instead.
 
 ### Fixes
 
