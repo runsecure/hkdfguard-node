@@ -672,6 +672,25 @@ describe('failures', () => {
     assert.deepEqual(sent[0]!.input, { SecretId: 'item' });
   });
 
+  it('refuses not-found when an earlier attempt\'s body was captured', async () => {
+    // A double that runs the command's own middleware for one 200 attempt, as the SDK would, and then
+    // fails the call as a later attempt answering not-found would.
+    const double: GetSecretValueClient = {
+      async send(command) {
+        const handler = command.middlewareStack.resolve(async () => ({
+          response: { statusCode: 200, headers: {}, body: utf8(JSON.stringify({ Name: 'other', SecretString: 's3cret' })) },
+          output: {},
+        }) as never, {} as never);
+        await handler({ input: command.input } as never);
+        throw Object.assign(new Error('not found'), { name: 'ResourceNotFoundException' });
+      },
+    };
+    const cache = new AwsSecretsManagerSecretCache(double, newRing());
+
+    await assert.rejects(cache.decrypt('item', new Uint8Array(16)),
+      (e: unknown) => e instanceof InvalidSecretDataError && e.message.includes('then, on a later attempt, ResourceNotFoundException'));
+  });
+
   it('passes the lookup\'s signal to send, and always some options', async () => {
     const options: unknown[] = [];
     const double: GetSecretValueClient = {

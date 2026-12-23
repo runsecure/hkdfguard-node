@@ -805,7 +805,8 @@ export class VaultClient extends VaultApis {
     progress: { connected: boolean },
   ): Promise<Sent> {
     deadline.check();
-    const headers: OutgoingHttpHeaders = {};
+    // No prototype: a custom header named constructor, toString or __proto__ is a header like any other.
+    const headers: OutgoingHttpHeaders = Object.create(null) as OutgoingHttpHeaders;
     for (const [name, value] of request.headers) {
       const existing = headers[name];
       headers[name] = existing === undefined ? value : [...(Array.isArray(existing) ? existing : [String(existing)]), value];

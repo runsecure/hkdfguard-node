@@ -76,7 +76,7 @@ describe('ComponentTelemetry', () => {
     });
   }
 
-  for (const failAt of ['start', 'span', 'after', 'drop', 'skip'] as const) {
+  for (const failAt of ['start', 'span', 'after', 'drop', 'skip', 'late'] as const) {
     it(`a tracer that throws or misbehaves (${failAt}) changes neither what an operation returns nor what it throws, and it runs once`, async () => {
       const component = HkdfGuardTelemetry.root;
       const restore = withSensitiveLogging(component, true);
@@ -89,6 +89,9 @@ describe('ComponentTelemetry', () => {
         assert.equal(runs, 2);
         assert.equal(await component.withSpan('async', async () => { runs++; return 42; }), 42);
         await assert.rejects(component.withSpan('async failed', async () => { runs++; throw new Error('failed later'); }), /failed later/);
+        assert.equal(runs, 4);
+        // A tracer that calls back late doesn't run any of them a second time.
+        await new Promise(setImmediate);
         assert.equal(runs, 4);
       } finally {
         failing.dispose();

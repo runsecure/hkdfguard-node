@@ -63,7 +63,8 @@ export const ALWAYS_TRUSTED: readonly string[] = [SYSTEM, ADMINISTRATORS, TRUSTE
  * Organization, Power Users, Remote Desktop Users); every service (All Services, and the Local
  * Service and Network Service accounts many services share); every app container (All Application Packages, All Restricted
  * Application Packages); and the placeholders for whoever owns or creates an item (Creator Owner,
- * Owner Rights). A domain's Domain Users, Domain Guests and Domain Computers groups are refused too
+ * Creator Group, Owner Rights), or whatever vouched for a logon (authentication authority and
+ * service asserted identity). A domain's Domain Users, Domain Guests and Domain Computers groups are refused too
  * (see {@link isNeverTrusted}).
  */
 export const NEVER_TRUSTED: ReadonlySet<string> = new Set([
@@ -84,6 +85,7 @@ export const NEVER_TRUSTED: ReadonlySet<string> = new Set([
   'S-1-15-2-1', // All Application Packages
   'S-1-15-2-2', // All Restricted Application Packages
   'S-1-3-0', // Creator Owner
+  'S-1-3-1', // Creator Group: whatever the creator's primary group is
   'S-1-3-4', // Owner Rights
   'S-1-5-13', // Terminal Server User
   'S-1-5-10', // Self: whichever account the object (a user or computer) stands for
@@ -93,6 +95,7 @@ export const NEVER_TRUSTED: ReadonlySet<string> = new Set([
   'S-1-5-32-568', // IIS_IUSRS: every IIS application pool
   'S-1-5-32-554', // Pre-Windows 2000 Compatible Access
   'S-1-18-1', // Authentication authority asserted identity: every account a domain controller vouched for
+  'S-1-18-2', // Service asserted identity: every service logon
   'S-1-5-1000', // Other Organization
   'S-1-5-64-10', // NTLM Authentication
   'S-1-5-64-14', // SChannel Authentication

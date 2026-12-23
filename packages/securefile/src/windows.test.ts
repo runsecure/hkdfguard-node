@@ -76,7 +76,7 @@ describe('Windows trusted principals', () => {
   it('refuse every other principal that stands for a class of accounts, or whoever owns a file', () => {
     for (const sid of ['S-1-5-32-546', 'S-1-5-2', 'S-1-5-3', 'S-1-5-6', 'S-1-5-14', 'S-1-2-0', 'S-1-2-1', 'S-1-5-113', 'S-1-5-15', 'S-1-15-2-1',
       'S-1-15-2-2', 'S-1-3-0', 'S-1-3-4', 'S-1-5-13', 'S-1-5-1000', 'S-1-5-64-10', 'S-1-5-64-14', 'S-1-5-64-21', 'S-1-5-80-0', 'S-1-5-32-547',
-      'S-1-5-32-555', 'S-1-5-19', 'S-1-5-20', 'S-1-5-10', 'S-1-5-12', 'S-1-5-33', 'S-1-5-17', 'S-1-5-32-568', 'S-1-5-32-554', 'S-1-18-1']) {
+      'S-1-5-32-555', 'S-1-5-19', 'S-1-5-20', 'S-1-5-10', 'S-1-5-12', 'S-1-5-33', 'S-1-5-17', 'S-1-5-32-568', 'S-1-5-32-554', 'S-1-18-1', 'S-1-18-2', 'S-1-3-1']) {
       invalidArgument(() => trusted(sid), 'a whole class of accounts');
     }
     // A domain's Domain Users, Domain Guests and Domain Computers; its other groups and accounts are names to trust.

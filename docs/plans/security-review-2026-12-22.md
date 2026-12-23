@@ -1342,44 +1342,44 @@ protected `Set-Acl`) instead of merging into it.
 
 ### Hardening
 
-- [ ] **H15. Smaller items from the second review.**
+- [ ] **H15. Smaller items from the second review.** Every item but "to check on the platforms" is fixed or documented (2026-12-23, phase 6); those wait for the Windows and macOS sessions.
   - `withSpan` can run the operation twice (`packages/diagnostics/src/telemetry.ts:109-118`). If a
     tracer calls its callback later rather than synchronously, the operation runs untraced at once
     and again when the tracer calls `traced`. A late second `decrypt` writes plaintext into a
     `result` buffer the caller may already have wiped or reused. This breaks the OpenTelemetry
     contract, so it is speculative. Fix: a `started` flag that makes `traced` a no-op after the
-    fallback.
+    fallback. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)):** once the fallback has run the operation untraced, a late `traced` only ends its span; tested with a tracer that calls back after `startActiveSpan` returns.
   - The PKCS#12 budget comment (`packages/abstractions/src/internal/pkcs12.ts:36-41`) says "a few
     seconds at worst". By H1's timings (3.3–5.7 µs a hash), 2,400,000 blocks is about 8–14 s of
     blocked event loop. A no-password trust-only file costs two candidates × 600,000 SHA-512
-    iterations, about 7 s, before any MAC check. Correct the comment, or lower the caps.
+    iterations, about 7 s, before any MAC check. Correct the comment, or lower the caps. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)):** the comment gives these figures and advises reading such files off the hot path; the caps are unchanged.
   - A latent over-read of up to 4 bytes in `security_descriptor`
     (`packages/native-interop/native/hkdfguard_native.c:1355-1360`): `Mask` is read before the ACE
     type is examined, so a header-only ACE last in the DACL is read past. Reaching it needs
     `WRITE_DAC` on the install folders (an administrator), and the value goes only to
     `winVerifyTrustedOnly`, which refuses unknown ACE types. Fix: check
-    `header->AceSize >= sizeof(ACE_HEADER) + sizeof(ACCESS_MASK)` first.
+    `header->AceSize >= sizeof(ACE_HEADER) + sizeof(ACCESS_MASK)` first. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md); not yet run on Windows):** an ACE too short for its mask, or for the SID its type carries (`IsValidSid` and the length its sub-authority count gives), refuses the descriptor. Compiles with mingw-w64 `-Wall -Wextra -Werror` (with `-Wno-missing-field-initializers` for older code this mingw flags) and with gcc for Linux.
   - Vault request headers are built on a plain `{}` (`packages/integration-hashicorpvault/src/client.ts:801-805`).
     `HEADER_NAME` admits `constructor`, `toString` and `__proto__`, so an inherited value is sent or
-    the prototype replaced. Not security-relevant on its own. Fix: `Object.create(null)`.
+    the prototype replaced. Not security-relevant on its own. Fix: `Object.create(null)`. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)):** in `#sendOnce` and `vaultHeaders`; tested with custom headers named `constructor` and `toString`.
   - The Azure pipeline writer reads any 404 as missing (`packages/pipeline-azurekeyvault/src/writer.ts:122`);
     the cache requires `error.code === 'SecretNotFound'`. A proxy's 404 becomes
-    `SecretsNotFoundError` instead of the transport fault. It fails closed. Fix: match the cache.
+    `SecretsNotFoundError` instead of the transport fault. It fails closed. Fix: match the cache. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)):** only `SecretNotFound` is missing; tested with a 404 of another code.
   - The AWS cache skips its name check when a retry ends in not-found
     (`packages/cache-awssecretsmanager/src/cache.ts:106-113`). If a first attempt's 2xx body was
     captured, something outside the capture then failed retryably, and the second attempt answered
     `ResourceNotFoundException`, the captured value is cached without the `answered !== name` check.
-    Only the store could arrange this. Fix: return "missing" only when nothing was captured.
+    Only the store could arrange this. Fix: return "missing" only when nothing was captured. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)):** not-found after a capture rejects with `InvalidSecretDataError`; tested with a client that captures a 200 and then fails not-found.
   - `NEVER_TRUSTED` (`packages/securefile/src/windows.ts:69-106`) still lacks S-1-18-2 (service
     asserted identity, held by every service logon) and S-1-3-1 (Creator Group). `28109ce` added
     S-1-18-1 and S-1-5-10, which this review also found. As with H14, this matters only if an
-    administrator lists one.
+    administrator lists one. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)):** both added, with tests.
   - macOS: `/Library` and `/Library/Application Support` are accepted when root-owned and writable by
     `admin` or `wheel`, with no sticky bit (`packages/native-interop/src/macpolicy.ts:22-23, 87`). An
     `admin` member could rename `HkdfGuard` aside between verification and `dlopen`;
     `macVerifyLoadedImage` compares only the path, and `macVerifyMappedImage` only the version and
     dependency names. Documented (check 2 in the header). Whether stock macOS makes those folders
-    group-writable is *unconfirmed*. Fix, if wanted: require the sticky bit or no group write.
+    group-writable is *unconfirmed*. Fix, if wanted: require the sticky bit or no group write. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)):** decision D15, documented in `macpolicy.ts`'s check 2; no code change.
   - To check on the platforms (no trigger established):
     - Windows: `windows_group_matches` (`hkdfguard_certificate.c:304-323`) fails every operation if
       a third-party KSP doesn't implement `NCRYPT_ALGORITHM_GROUP_PROPERTY`: fail-closed, but an

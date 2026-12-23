@@ -155,7 +155,7 @@ export function decryptToken(protector: DataProtector, protectedToken: string, w
  * The headers every request carries - `X-Vault-Request: true`, and X-Vault-Namespace when
  * `namespace` is given - added to `headers`.
  */
-export function vaultHeaders(namespace: string | undefined, headers: OutgoingHttpHeaders = {}): OutgoingHttpHeaders {
+export function vaultHeaders(namespace: string | undefined, headers: OutgoingHttpHeaders = Object.create(null) as OutgoingHttpHeaders): OutgoingHttpHeaders {
   headers[REQUEST_HEADER] = 'true';
   if (namespace !== undefined) headers[NAMESPACE_HEADER] = namespace;
   return headers;

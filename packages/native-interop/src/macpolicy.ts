@@ -20,7 +20,11 @@ import { ENOENT, ENOTDIR, FileType, PERM_GROUP_WRITE, PERM_OTHER_WRITE, type Acl
  *  2. Path integrity. No component of the path, from the file up to /, may be a symbolic link, or
  *     writable by anyone but its owner - except that the system directories above an install
  *     (/, /Library, /Library/Application Support, /Users) may also be writable by the wheel or
- *     admin group when root owns them. Every component of a system install must be owned by root;
+ *     admin group when root owns them. No sticky bit is required there, so a member of admin could
+ *     rename the HkdfGuard folder aside between these checks and dlopen, and the later checks
+ *     compare only the path, version and dependency names; that is accepted, since admin members
+ *     can already replace anything under /Library. (Whether stock macOS makes those folders group
+ *     writable is unconfirmed; if it does, this is to be revisited.) Every component of a system install must be owned by root;
  *     of a user install, by root or the current user. An extended ACL entry that lets anyone else
  *     change a component refuses it too, as the same grant in the mode bits would; deny entries,
  *     read-only grants and inherit-only entries don't.

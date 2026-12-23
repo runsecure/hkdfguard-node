@@ -430,6 +430,20 @@ unchanged; the repository's compatibility corpora check it.
 - **Test-host provisioning checks the TPM key folder.** The Linux script refuses a `${KEY_DIR}` that
   isn't root's alone or is a link, refuses a key file that is a link, uses `chgrp -h`, and on
   `--remove` checks the packages and folders before deleting anything.
+- **A tracer that calls back late can't run an operation twice.** If `startActiveSpan` returned
+  without calling its callback, the operation ran untraced, and ran again when the tracer called
+  back, so a late `decrypt` could write into a buffer the caller had already wiped. A late callback
+  now only ends its span.
+- **Missing means the store said so.** The Azure Key Vault pipeline writer reports a secret
+  missing only on Key Vault's own `SecretNotFound`, as the cache does; any other 404, from a proxy
+  or a wrong URL, is a `RestError`. The AWS Secrets Manager cache refuses a call whose retry ended
+  in `ResourceNotFoundException` after an earlier attempt's value was captured, rather than caching
+  that value unchecked.
+- **Vault custom headers named like `constructor` or `toString` are sent as given**, not merged
+  with what a plain object inherits.
+- **Windows: Service asserted identity (S-1-18-2) and Creator Group (S-1-3-1)** are refused as a
+  `KeyFileTrust`. The native library's ACL reader refuses an access control entry too short for what
+  its type holds, instead of reading past it.
 
 ### Telemetry and logging
 

@@ -108,7 +108,13 @@ export class AwsSecretsManagerSecretCache extends RemoteSecretCache {
       // A body the capture refused fails the call with the capture's own error; report that one,
       // whatever a middleware outside it made of it.
       if (capture.failed) throw capture.failure;
-      if (isNotFound(error)) return;
+      if (isNotFound(error)) {
+        // A retry ended in not-found after an earlier attempt's body reached the sink: returning
+        // would cache that value without the name check below, so refuse instead.
+        if (!capture.captured) return;
+        throw new InvalidSecretDataError(`Secrets Manager answered a request for secret '${name}' with a value and then, `
+          + 'on a later attempt, ResourceNotFoundException.');
+      }
       throw error;
     }
 

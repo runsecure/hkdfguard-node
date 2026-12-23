@@ -325,6 +325,14 @@ describe('AzureKeyVaultSecretPipelineWriter', () => {
     });
   }
 
+  it("reports a 404 that isn't Key Vault's SecretNotFound as a failure, not a missing secret", async (t) => {
+    const { vault, create } = await setUp(t);
+    vault.set('Item', 'value');
+    vault.failWith = 404; // answered with error code InternalServerError: what a proxy or a wrong path might say
+    await assert.rejects(create(['Item']).pullSecrets(),
+      (e: unknown) => (e as { name?: unknown }).name === 'RestError' && (e as { statusCode?: unknown }).statusCode === 404);
+  });
+
   it('finds nothing in a response without a string value', async (t) => {
     const { vault, create } = await setUp(t);
     vault.rawBody = `{"value":5,"id":"${VAULT}/secrets/Item/1"}`;

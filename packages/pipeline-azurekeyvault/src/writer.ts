@@ -48,8 +48,8 @@ const SECRET_NAME = /^[A-Za-z0-9-]+$/;
  * secrets (the Key Vault Secrets User role), never `list`. Key Vault compares names ignoring case; so
  * do file names, so two names differing only in case are refused.
  *
- * A secret that doesn't exist (HTTP 404) or whose value is empty is missing. Any other failure
- * (access denied, a disabled secret, the vault unreachable) rejects with the Azure SDK's RestError, a
+ * A secret that doesn't exist (Key Vault's 404 SecretNotFound) or whose value is empty is missing. Any
+ * other failure (access denied, a disabled secret, the vault unreachable, a 404 from a proxy) rejects with the Azure SDK's RestError, a
  * credential that can't get a token with the credential's own error, and a response that isn't Key
  * Vault's JSON - or a JSON object value holding a key twice - with InvalidSecretDataError.
  *
@@ -102,8 +102,8 @@ export class AzureKeyVaultSecretPipelineWriter extends SecretPipelineWriter {
   }
 
   /**
-   * @throws RestError (rejecting) any Key Vault failure but 404 (access denied, a disabled secret, the
-   *   vault unreachable); a credential that can't get a token rejects with its own error
+   * @throws RestError (rejecting) any Key Vault failure but a 404 SecretNotFound (access denied, a
+   *   disabled secret, the vault unreachable, a 404 from a proxy); a credential that can't get a token rejects with its own error
    * @throws InvalidSecretDataError (rejecting) the response isn't Key Vault's JSON or its id names
    *   another secret, or a JSON object value holds a key twice
    */
@@ -118,8 +118,9 @@ export class AzureKeyVaultSecretPipelineWriter extends SecretPipelineWriter {
     try {
       await captureWithin(capture, () => this.#client.getSecret(name, { abortSignal: signal }));
     } catch (error) {
-      // Missing: nothing handed over.
-      if (isRestError(error) && error.statusCode === 404) return;
+      // Missing - Key Vault's own SecretNotFound, nothing handed over. Any other 404 (a proxy, a wrong
+      // vault URL path) is a fault to report, as the cache reports it, not "no such secret".
+      if (isRestError(error) && error.statusCode === 404 && error.code === 'SecretNotFound') return;
       throw error;
     }
     if (!capture.captured) {
@@ -240,6 +241,6 @@ function clientOptionsWithCapture(clientOptions: SecretClientOptions): SecretCli
 
 // The SDK's RestError (@azure/core-rest-pipeline), recognized by name as the SDK's own isRestError
 // does, so any copy of the SDK the application installed is recognized.
-function isRestError(error: unknown): error is { name: 'RestError'; statusCode?: number } {
+function isRestError(error: unknown): error is { name: 'RestError'; statusCode?: number; code?: string } {
   return typeof error === 'object' && error !== null && (error as { name?: unknown }).name === 'RestError';
 }

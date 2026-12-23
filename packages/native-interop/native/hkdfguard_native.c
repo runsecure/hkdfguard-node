@@ -33,6 +33,7 @@
 #if !defined(_FORTIFY_SOURCE) && defined(__OPTIMIZE__) && !defined(_MSC_VER)
 #define _FORTIFY_SOURCE 2
 #endif
+#include <stddef.h>
 #include <node_api.h>
 
 #include <stdint.h>
@@ -1353,13 +1354,28 @@ static napi_value security_descriptor(napi_env env, napi_callback_info info) {
       }
       ACE_HEADER* header = raw;
       ACCESS_ALLOWED_ACE* ace = raw; /* the mask follows the header in every standard ACE */
+      int sid_follows_mask = header->AceType == ACCESS_ALLOWED_ACE_TYPE || header->AceType == ACCESS_DENIED_ACE_TYPE
+        || header->AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE || header->AceType == ACCESS_DENIED_CALLBACK_ACE_TYPE;
+      /* Nothing past the ACE's own size is read: an ACE too short for its mask, or for the SID its
+         type puts after the mask (checked count first, then the length the count gives), refuses
+         the whole descriptor rather than reading the next ACE or past the ACL. */
+      DWORD sid_offset = (DWORD)offsetof(ACCESS_ALLOWED_ACE, SidStart);
+      BOOL too_short = header->AceSize < sizeof(ACE_HEADER) + sizeof(ACCESS_MASK);
+      if (!too_short && sid_follows_mask) {
+        too_short = header->AceSize < sid_offset + GetSidLengthRequired(0)
+          || header->AceSize < sid_offset + GetSidLengthRequired(((SID*)&ace->SidStart)->SubAuthorityCount)
+          || !IsValidSid((PSID)&ace->SidStart);
+      }
+      if (too_short) {
+        LocalFree(descriptor);
+        napi_throw_error(env, NULL, "hkdfguard_native: the DACL holds an access control entry too short for what its type says it holds");
+        return NULL;
+      }
       napi_value entry;
       napi_create_object(env, &entry);
       napi_set_named_property(env, entry, "type", js_int(env, header->AceType));
       napi_set_named_property(env, entry, "flags", js_int(env, header->AceFlags));
       napi_set_named_property(env, entry, "mask", js_int(env, ace->Mask));
-      int sid_follows_mask = header->AceType == ACCESS_ALLOWED_ACE_TYPE || header->AceType == ACCESS_DENIED_ACE_TYPE
-        || header->AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE || header->AceType == ACCESS_DENIED_CALLBACK_ACE_TYPE;
       napi_set_named_property(env, entry, "sid", sid_follows_mask ? sid_string(env, (PSID)&ace->SidStart) : js_string(env, ""));
       napi_set_element(env, aces, i, entry);
     }

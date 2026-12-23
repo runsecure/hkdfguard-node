@@ -155,6 +155,15 @@ describe('VaultClient requests', () => {
     assert.throws(() => client.setCustomHeaders({ 'X-Bad': ['a\nb'] }), RangeError);
   });
 
+  it('sends custom headers named like Object.prototype properties as given', async () => {
+    const client = h.client();
+    client.setCustomHeaders({ constructor: ['c'], toString: ['t'] });
+    await client.read('a');
+    const received = h.vault.single();
+    assert.equal(received.header('constructor'), 'c');
+    assert.equal(received.header('toString'), 't');
+  });
+
   it("replaces the client's content type with a custom one", async () => {
     await h.client().write('a', { x: 1 }, { customHeaders: { 'Content-Type': ['application/merge-patch+json'] } });
     assert.equal(h.vault.single().header('Content-Type'), 'application/merge-patch+json');

@@ -71,11 +71,19 @@ export class ComponentTelemetry {
    * failed to start the span, to record on it or to end it, and whatever its startActiveSpan returns
    * (a wrapper that drops the callback's result, or never calls it). Otherwise a tracing fault could fail an
    * operation that had already taken effect - a key added to a ring, say - or hide its real error.
+   * A tracer that doesn't call back before startActiveSpan returns gets the operation run untraced
+   * then; if it calls back later, that span is only ended, and the operation doesn't run again.
    */
   withSpan<T>(spanName: string, operation: (span: Span) => T): T {
     // Held in an object: the compiler can't see a closure's assignment to a local variable.
-    const ran: { outcome?: { value: T } | { error: unknown } } = {};
+    const ran: { outcome?: { value: T } | { error: unknown }; abandoned?: boolean } = {};
     const traced = (span: Span): T => {
+      // Called after the fallback ran the operation untraced, or a second time: never run it again
+      // - a late decrypt would write plaintext into a buffer the caller may already have wiped.
+      if (ran.abandoned || ran.outcome !== undefined) {
+        quietly(() => span.end());
+        return undefined as T;
+      }
       let result: T;
       try {
         result = operation(span);
@@ -114,8 +122,12 @@ export class ComponentTelemetry {
       // Whatever the tracer threw is ignored as well: the operation's own outcome, below, stands.
     }
     const { outcome } = ran;
-    // The tracer threw before running the operation, or never ran it: run it untraced.
-    if (outcome === undefined) return operation(trace.wrapSpanContext(INVALID_SPAN_CONTEXT));
+    // The tracer threw before running the operation, or never ran it: run it untraced, and make a
+    // later call of traced a no-op.
+    if (outcome === undefined) {
+      ran.abandoned = true;
+      return operation(trace.wrapSpanContext(INVALID_SPAN_CONTEXT));
+    }
     // The operation ran: its own error (even one the tracer swallowed), or its result, stands.
     if ('error' in outcome) throw outcome.error;
     return outcome.value;

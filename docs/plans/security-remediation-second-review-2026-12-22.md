@@ -37,7 +37,20 @@ Phase 5 is done here (2026-12-23), with each fix's test failing on the old code,
   replaces the planned `Set-Acl` and `icacls /reset /T`, which act through a path and could follow a
   link the test account planted. It parses in PowerShell 7 but is **not yet run on Windows**.
 
-The Windows and FUSE checks are left for the platform sessions, with phase 6 (H15) next.
+The Windows and FUSE checks are left for the platform sessions.
+
+Phase 6 (H15) is done (2026-12-23), in the planned order, each code fix with a test that fails on
+the old code:
+- `withSpan` runs the operation once.
+- The ACE over-read is closed, and a SID that doesn't fit its ACE is refused too.
+- AWS refuses not-found after a capture, and the Azure writer requires `SecretNotFound`.
+- Vault headers are built on `Object.create(null)`, in `vaultHeaders` as well.
+- The two SIDs are added.
+- The PKCS#12 comment is corrected.
+- D15 is recorded in `macpolicy.ts`.
+
+The native change compiles with mingw-w64 and gcc but is **not yet run on Windows**. H15's "to
+check on the platforms" items stay open for the Windows and macOS sessions.
 
 ## 1. Summary
 

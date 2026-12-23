@@ -35,8 +35,11 @@ export const MAX_ITERATIONS = 600_000;
 /**
  * The most hash blocks all of a file's derivations may compute: each derivation is charged its
  * iterations times the blocks it needs (a 24-byte 3DES key from 20-byte SHA-1 digests is two). The
- * PKCS#12 derivation is a JavaScript loop on the calling thread, at roughly 0.5-5 microseconds a
- * block, so this bounds reading a file to a few seconds at worst - never minutes.
+ * PKCS#12 derivation is a JavaScript loop on the calling thread, measured at 3.3-5.7 microseconds a
+ * SHA-512 block, so a file at this cap blocks the event loop for about 8-14 seconds - not minutes,
+ * but long enough to matter. A trust-only file with no password costs two candidate passwords at
+ * MAX_ITERATIONS each before any MAC is checked: about 7 seconds. Read such files at startup, or
+ * off the event loop's hot path.
  */
 export const MAX_TOTAL_ITERATIONS = 2_400_000;
 /**
