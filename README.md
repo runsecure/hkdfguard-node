@@ -768,8 +768,12 @@ published package to check it ships no tests or sources - from any host:
 ```sh
 scripts/check.sh                                 # everything
 scripts/check.sh packages/native-interop         # one package's tests
-npx -y -p node@22 -p npm@10 -c scripts/check.sh # with an older node or npm on PATH
+npx -y -p node@22.24.0 -p npm@10.9.11 -c scripts/check.sh # with an older node or npm on PATH
 ```
+
+With an older node or npm, `nvm use` (which reads `.nvmrc`) is the simpler switch. The `npx` line
+pins exact versions on purpose: `npx` installs whatever a range such as `node@22` matches, without
+asking, and runs its install scripts.
 
 The securefile package's rules are tested against simulated filesystems and security descriptors on every
 platform, and against real files on Windows, Linux and macOS (each platform's suite skipped on the

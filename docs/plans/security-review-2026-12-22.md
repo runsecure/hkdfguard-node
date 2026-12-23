@@ -658,7 +658,7 @@ Not vulnerabilities on their own. Listed roughly by value.
   - A UniversalString code point above 0x10FFFF throws `RangeError`, not `DerError`.
   - Fix: fold ASCII only (or require an exact round-trip), decode with
     `new TextDecoder('utf-8', { fatal: true })`, range-check code points.
-- [x] **H9. Release job privileges.** Fixed (2026-12-22, phase 1 of the remediation plan, `42186ba`): build and pack run without `id-token`; the attest and publish jobs download the tarballs and check each `.sha256` first; npm is installed with its integrity checked. Untested on GitHub until a pre-release runs. **Second review:** the `.sha256` files travel in the artifact they protect, so they catch corruption, not replacement; see [LM5](#lm5-the-release-sha256-files-dont-authenticate-the-artifact-handoff).
+- [x] **H9. Release job privileges.** Fixed (2026-12-22, phase 1 of the remediation plan, `42186ba`): build and pack run without `id-token`; the attest and publish jobs download the tarballs and check each `.sha256` first; npm is installed with its integrity checked. Untested on GitHub until a pre-release runs. **Second review:** the `.sha256` files travel in the artifact they protect, so they catch corruption, not replacement; see [LM5](#lm5-the-release-sha256-files-dont-authenticate-the-artifact-handoff). Closed with LM5 (phase 4 of the second remediation plan).
   - `release.yml:159-196`: the job holding `id-token: write` and `attestations: write` runs `npm ci`,
     `node-gyp` and `tsc`. A compromised locked dev dependency would run with the ability to mint the
     npm OIDC token. Build and pack in a job without `id-token`, then attest and publish in a job that
@@ -775,7 +775,7 @@ Windows or `icacls` behave come from their documentation and known behaviour, no
 
 #### M3. A fresh release dispatch after a failed one can publish two commits under one version
 
-- [ ] Fixed
+- [x] Fixed (2026-12-22, phase 4 of the [second remediation plan](security-remediation-second-review-2026-12-22.md); not yet run on GitHub): a version npm already has is skipped only if its `dist.integrity` is the local tarball's SHA-512, and otherwise fails the run. Only E404 counts as absent: npm 11.20.0 answers an absent version with exit 1 and an E404 error, checked against the registry. The "re-run" note now says that only "Re-run failed jobs" resumes a part-published version.
 
 **Where:** `.github/workflows/release.yml:172` (the version check), `:354-359` (publish), `:403-406`
 (the release note).
@@ -903,7 +903,7 @@ Add a `parseCertificates` case to LM1's test.
 
 #### LM5. The release `.sha256` files don't authenticate the artifact handoff
 
-- [ ] Fixed
+- [x] Fixed (2026-12-22, phase 4 of the [second remediation plan](security-remediation-second-review-2026-12-22.md); not yet run on GitHub): `pack` outputs one SHA-256 digest over every file in the artifact (tarballs, `.sha256` files and `publish-order.txt`); `attest`, `publish-npm` and `github-release` each recompute it after download and fail on a mismatch. The header comment is corrected. Left open, and recorded in the header: a compromised dependency running inside `pack` itself.
 
 **Where:** `.github/workflows/release.yml:233` (hashes written), `:266`, `:302` (checked), `:373-377`
 (`github-release`, unchecked), `:185` (header comment).
@@ -1267,7 +1267,7 @@ calling `#scheduleRetirement`.
 
 #### L25. "Refuse to move latest backwards" passes on any registry error
 
-- [ ] Fixed
+- [x] Fixed (2026-12-22, phase 4 of the [second remediation plan](security-remediation-second-review-2026-12-22.md); not yet run on GitHub): every package in the publish order is checked, an E404 alone means "not on the registry yet", and any other `npm view` failure stops the run.
 
 **Where:** `.github/workflows/release.yml:333-343`.
 
@@ -1289,7 +1289,7 @@ Only the first package in the order is consulted.
 
 #### L26. The recommended check command installs floating tool versions
 
-- [ ] Fixed or accepted
+- [x] Fixed (2026-12-22, phase 4 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)): `check.sh` and the README give `npx -y -p node@22.24.0 -p npm@10.9.11` (checked to install those versions) and recommend `nvm use` first.
 
 **Where:** `scripts/check.sh:14, 41, 48, 89`; `README.md:771`.
 

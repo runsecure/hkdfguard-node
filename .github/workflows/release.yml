@@ -26,17 +26,26 @@
 #                   on a malformed version, or unless every package and every reference between
 #                   them is already at it), and refuses a version whose tag already exists.
 #   build           build.yml, the same reusable workflow ci.yml runs, on every supported OS.
-#   pack            builds and packs every published package from this commit, once, and records
-#                   each tarball's SHA-256. No signing rights: it runs npm ci and tsc, so a
-#                   compromised build dependency here can't mint a token (security review H9).
-#   attest          checks each tarball against its recorded SHA-256 and attests the provenance of
-#                   those exact tarballs, in the "release" environment. It installs and runs nothing
-#                   from the repository.
-#   publish-npm     checks the tarballs again and publishes them to npm with provenance, in the
-#                   "release" environment. Off until the repository variable HKDFGUARD_PUBLISH_NPM
-#                   is "true".
-#   github-release  creates the tag and the GitHub Release with the tarballs and their SHA-256s, in
-#                   the "release" environment too.
+#   pack            builds and packs every published package from this commit, once, records each
+#                   tarball's SHA-256, and gives one digest over the whole artifact as a job
+#                   output. No signing rights: it runs npm ci and tsc, so a compromised build
+#                   dependency here can't mint a token (security review H9).
+#   attest          checks the artifact against pack's digest and attests the provenance of those
+#                   exact tarballs, in the "release" environment. It installs and runs nothing from
+#                   the repository.
+#   publish-npm     checks the artifact against pack's digest again and publishes the tarballs to
+#                   npm with provenance, in the "release" environment. A version npm already has is
+#                   skipped only if npm holds these exact bytes. Off until the repository variable
+#                   HKDFGUARD_PUBLISH_NPM is "true".
+#   github-release  checks the artifact once more, then creates the tag and the GitHub Release with
+#                   the tarballs and their SHA-256s, in the "release" environment too.
+#
+# Why a digest in a job output, not only the .sha256 files beside the tarballs (security review
+# LM5): the artifact is uploaded once and downloaded by three jobs, each after its own approval
+# wait, and anything that could replace the artifact in between could replace its .sha256 files
+# with it. A job's outputs can't be changed once it has finished, so the digest ties the bytes
+# attested, published and released to the bytes pack made. It can't vouch for pack itself: a
+# compromised build dependency running inside pack can change the tarballs before they are hashed.
 #
 # attest, publish-npm and github-release each wait for the "release" environment, so with required
 # reviewers a release is approved once per job; version, build and pack, which sign and publish
@@ -182,7 +191,9 @@ jobs:
     permissions:
       contents: read
 
-  # Builds and packs with no signing rights: everything that runs code from the lockfile is here.
+  # Builds and packs with no signing rights. build and pack are the jobs that run code from the
+  # lockfile (build runs every package's tests, on every OS); none of the jobs that sign, publish
+  # or release runs any of it.
   pack:
     needs: [version, build]
     runs-on: ubuntu-24.04
@@ -190,6 +201,8 @@ jobs:
       contents: read
     env:
       VERSION: ${{ needs.version.outputs.version }}
+    outputs:
+      digest: ${{ steps.pack.outputs.digest }}
     steps:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -216,7 +229,11 @@ jobs:
       # Every published package, in the workspace order - which is dependency order - into
       # artifacts/packages, with publish-order.txt naming each tarball and its package for
       # publish-npm. Each tarball must carry the released version.
+      # The digest: SHA-256 over the SHA-256 of every file in the artifact, by path, sorted. The
+      # jobs downloading the artifact compute it the same way and compare with this output, so a
+      # file changed, added or removed after this step fails them (see the header).
       - name: Pack every published package
+        id: pack
         shell: bash
         run: |
           set -euo pipefail
@@ -233,6 +250,9 @@ jobs:
           (cd artifacts/packages && for file in *.tgz; do sha256sum "$file" > "$file.sha256"; done)
           cat artifacts/publish-order.txt
           ls -l artifacts/packages
+          digest="$(cd artifacts && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
+          echo "Artifact digest: $digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Upload the release packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -258,12 +278,18 @@ jobs:
           name: release-packages
           path: release
 
-      - name: Check every tarball against its SHA-256
+      - name: Check the artifact against pack's digest
         shell: bash
+        env:
+          EXPECTED: ${{ needs.pack.outputs.digest }}
         run: |
           set -euo pipefail
-          cd release/packages
-          for file in *.tgz; do sha256sum --check --strict "$file.sha256"; done
+          actual="$(cd release && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
+          if [[ ! "$EXPECTED" =~ ^[0-9a-f]{64}$ || "$actual" != "$EXPECTED" ]]; then
+            echo "::error::The release-packages artifact (digest $actual) isn't the one pack made (digest ${EXPECTED:-missing}): a file in it was changed, added or removed since."
+            exit 1
+          fi
+          echo "Artifact digest $actual matches pack's."
 
       # Signed, verifiable statement that these exact tarballs (by SHA-256) were built by this
       # workflow, from this commit, in this repository. Verify one with:
@@ -275,7 +301,7 @@ jobs:
           subject-path: release/packages/*.tgz
 
   publish-npm:
-    needs: [version, attest]
+    needs: [version, pack, attest]
     if: vars.HKDFGUARD_PUBLISH_NPM == 'true'
     runs-on: ubuntu-24.04 # provenance needs a GitHub-hosted runner
     # npm's trusted publisher for each package names this environment (see the header). Restrict
@@ -294,12 +320,18 @@ jobs:
           name: release-packages
           path: release
 
-      - name: Check every tarball against its SHA-256
+      - name: Check the artifact against pack's digest
         shell: bash
+        env:
+          EXPECTED: ${{ needs.pack.outputs.digest }}
         run: |
           set -euo pipefail
-          cd release/packages
-          for file in *.tgz; do sha256sum --check --strict "$file.sha256"; done
+          actual="$(cd release && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
+          if [[ ! "$EXPECTED" =~ ^[0-9a-f]{64}$ || "$actual" != "$EXPECTED" ]]; then
+            echo "::error::The release-packages artifact (digest $actual) isn't the one pack made (digest ${EXPECTED:-missing}): a file in it was changed, added or removed since."
+            exit 1
+          fi
+          echo "Artifact digest $actual matches pack's."
 
       - name: Set up Node.js
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
@@ -324,44 +356,90 @@ jobs:
           npm install --global --ignore-scripts "$RUNNER_TEMP/npm.tgz"
           npm --version
 
-      # "latest" never moves backwards: a version below the registry's latest is published only
-      # with a pre-release suffix (under "next").
+      # npm_view SPEC FIELD, for the two steps below: prints the registry's value of FIELD (a
+      # string), prints nothing when the registry has no such package or version (E404), and fails
+      # on anything else - a network or registry error must never read as "not there" (security
+      # review L25). npm 11 answers an absent version with exit 1 and {"error":{"code":"E404"}} on
+      # stdout, as it answers an absent package; an exit 0 with no value is unexpected, so it
+      # fails too.
+      - name: Write the registry helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/npm-view.sh" <<'HELPER'
+          npm_view() {
+            local answer status
+            answer="$(npm view "$1" "$2" --json 2>/dev/null </dev/null)" && status=0 || status=$?
+            ANSWER="$answer" STATUS="$status" WHAT="$1 $2" node -e '
+              const { ANSWER: answer, STATUS: status, WHAT: what } = process.env;
+              let value;
+              try { value = JSON.parse(answer); } catch { value = undefined; }
+              if (status === "0" && typeof value === "string" && value !== "") { process.stdout.write(value); process.exit(0); }
+              if (status !== "0" && value?.error?.code === "E404") process.exit(0);
+              const why = value?.error ? `${value.error.code}: ${value.error.summary}` : `answer ${JSON.stringify(answer.slice(0, 200))}`;
+              console.error(`::error::npm view ${what} failed (exit ${status}, ${why}).`);
+              process.exit(1);
+            '
+          }
+          HELPER
+
+      # "latest" never moves backwards: a version below a package's latest on the registry is
+      # published only with a pre-release suffix (under "next"). Every package is checked; one the
+      # registry doesn't have yet has no latest to compare with.
       - name: Refuse to move latest backwards
         if: env.DIST_TAG == 'latest'
         shell: bash
         run: |
           set -euo pipefail
-          read -r _ first < release/publish-order.txt
-          current="$(npm view "$first" dist-tags.latest 2>/dev/null || true)"
-          node -e '
-            const [current, next] = process.argv.slice(1);
-            if (!current) process.exit(0);
-            const parse = (v) => v.split("-")[0].split(".").map(Number);
-            const [a, b] = [parse(current), parse(next)];
-            for (let i = 0; i < 3; i++) {
-              if (b[i] > a[i]) process.exit(0);
-              if (b[i] < a[i]) { console.error(`::error::${next} is below the registry latest, ${current}.`); process.exit(1); }
-            }
-          ' "$current" "$VERSION"
+          source "$RUNNER_TEMP/npm-view.sh"
+          while read -r _ name <&3; do
+            current="$(npm_view "$name" dist-tags.latest)"
+            if [[ -z "$current" ]]; then
+              echo "$name: not on the registry yet"
+              continue
+            fi
+            node -e '
+              const [name, current, next] = process.argv.slice(1);
+              const parse = (v) => v.split("-")[0].split(".").map(Number);
+              const [a, b] = [parse(current), parse(next)];
+              for (let i = 0; i < 3; i++) {
+                if (b[i] > a[i]) break;
+                if (b[i] < a[i]) { console.error(`::error::${next} is below the registry latest of ${name}, ${current}.`); process.exit(1); }
+              }
+              console.log(`${name}: latest is ${current}`);
+            ' "$name" "$current" "$VERSION"
+          done 3< release/publish-order.txt
 
       # Publishes the attested tarballs themselves - the same bytes the GitHub Release carries -
-      # in dependency order. A version already on the registry is skipped, so a run that failed
-      # part-way can be re-run. npm authenticates with this job's OIDC token through trusted
+      # in dependency order. npm authenticates with this job's OIDC token through trusted
       # publishing (see the header); no npm token is stored or read.
+      #
+      # A version the registry already has is skipped only if it holds exactly this tarball (its
+      # dist.integrity is the tarball's SHA-512), and otherwise fails the run (security review M3).
+      # So "Re-run failed jobs" on a run that failed part-way finishes it, since it re-uses pack's
+      # artifact. A fresh dispatch of the same version packs main again, and if main has moved,
+      # fails here rather than publish one version from two commits; release a new version instead.
       - name: Publish to npm with provenance
         shell: bash
         run: |
           set -euo pipefail
-          while read -r tarball name; do
-            if npm view "$name@$VERSION" version >/dev/null 2>&1; then
-              echo "$name@$VERSION is already published; skipping"
-              continue
+          source "$RUNNER_TEMP/npm-view.sh"
+          while read -r tarball name <&3; do
+            file="release/packages/$tarball"
+            ours="sha512-$(openssl dgst -sha512 -binary "$file" | base64 --wrap=0)"
+            theirs="$(npm_view "$name@$VERSION" dist.integrity)"
+            if [[ -z "$theirs" ]]; then
+              npm publish "$file" --provenance --access public --tag "$DIST_TAG" </dev/null
+            elif [[ "$theirs" == "$ours" ]]; then
+              echo "$name@$VERSION is already published, from this same tarball; skipping"
+            else
+              echo "::error::$name@$VERSION is already on the registry with different content ($theirs, not this run's $ours): it was published from another commit or build. Release a new version."
+              exit 1
             fi
-            npm publish "release/packages/$tarball" --provenance --access public --tag "$DIST_TAG"
-          done < release/publish-order.txt
+          done 3< release/publish-order.txt
 
   github-release:
-    needs: [version, attest, publish-npm]
+    needs: [version, pack, attest, publish-npm]
     # After npm, so the release never announces packages npm refused; still runs when npm
     # publishing is switched off.
     if: ${{ !cancelled() && needs.attest.result == 'success' && (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped') }}
@@ -375,6 +453,19 @@ jobs:
         with:
           name: release-packages
           path: release
+
+      - name: Check the artifact against pack's digest
+        shell: bash
+        env:
+          EXPECTED: ${{ needs.pack.outputs.digest }}
+        run: |
+          set -euo pipefail
+          actual="$(cd release && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
+          if [[ ! "$EXPECTED" =~ ^[0-9a-f]{64}$ || "$actual" != "$EXPECTED" ]]; then
+            echo "::error::The release-packages artifact (digest $actual) isn't the one pack made (digest ${EXPECTED:-missing}): a file in it was changed, added or removed since."
+            exit 1
+          fi
+          echo "Artifact digest $actual matches pack's."
 
       # Creates the tag on this run's commit - the one built, attested and published - along with
       # the release.
@@ -396,12 +487,12 @@ jobs:
             echo "Publishing as a pre-release"
           fi
           if [[ "$PUBLISHED" == "success" ]]; then
-            where="Published to npm under the \`$DIST_TAG\` dist-tag, with provenance (\`npm audit signatures\`)."
+            where="Published to npm under the \`$DIST_TAG\` dist-tag, with provenance (\`npm audit signatures\`). The attached tarballs are exactly what was published."
           else
             where="Not published to npm by this release; install a tarball below with \`npm install <file>\`."
           fi
           gh release create "$TAG" release/packages/* \
             --target "$GITHUB_SHA" \
             --title "hkdfguard-node $VERSION" \
-            --notes "Every @runsecure/hkdfguard-* package at \`$VERSION\`. $where The attached tarballs are exactly what was published, with their SHA-256s and build-provenance attestations (\`gh attestation verify <file> --repo $REPOSITORY\`)." \
+            --notes "Every @runsecure/hkdfguard-* package at \`$VERSION\`. $where The tarballs are attached with their SHA-256s and build-provenance attestations (\`gh attestation verify <file> --repo $REPOSITORY\`)." \
             --generate-notes "${extra[@]}" --repo "$REPOSITORY"

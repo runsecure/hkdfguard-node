@@ -10,8 +10,11 @@
 #   scripts/check.sh                                 # every package
 #   scripts/check.sh packages/native-interop        # one or more package directories (tests only)
 #
-# Needs Node.js 22 or later and npm 10 or later. With an older node or npm on PATH:
-#   npx -y -p node@22 -p npm@10 -c scripts/check.sh
+# Needs Node.js 22 or later and npm 10 or later. With an older node or npm on PATH, switch with nvm
+# (`nvm use` reads .nvmrc), or run it under exact versions:
+#   npx -y -p node@22.24.0 -p npm@10.9.11 -c scripts/check.sh
+# Exact, never a range such as node@22: npx installs whatever a range matches, without asking, and
+# runs its install scripts, on hosts that may hold provisioned test keys (security review L26).
 #
 # Environment:
 #   HKDFGUARD_CHECK_INSTALL 0 skips the clean install (npm ci), keeping node_modules as it is.
@@ -36,16 +39,19 @@ cd "$(dirname "$0")/.."
 note() { echo; echo "==> $*"; }
 die() { echo "error: $*" >&2; exit 1; }
 
+# The pinned versions the header gives, for the advice below.
+readonly PINNED_RUN="npx -y -p node@22.24.0 -p npm@10.9.11 -c scripts/check.sh"
+
 command -v node >/dev/null || die "node is not on PATH"
 node_major="$(node -p 'process.versions.node.split(".")[0]')"
-[[ ${node_major} -ge 22 ]] || die "Node.js 22 or later is required (this is $(node --version)); run: npx -y -p node@22 -p npm@10 -c scripts/check.sh"
+[[ ${node_major} -ge 22 ]] || die "Node.js 22 or later is required (this is $(node --version)); run: nvm use, or ${PINNED_RUN}"
 # npm 10 is the npm Node.js 22 ships. An older npm - Debian's and Ubuntu's 9.2.0, say, left on PATH
 # by npx -p node@22 alone - exits 0 when a workspace's tests fail, so this script would report
 # success over failures, and its patched node-gyp links each add-on against the distribution's own
 # libnode (see the check after the install).
 command -v npm >/dev/null || die "npm is not on PATH"
 npm_major="$(npm --version | cut -d. -f1)"
-[[ ${npm_major} -ge 10 ]] || die "npm 10 or later is required (this is $(npm --version)); run: npx -y -p node@22 -p npm@10 -c scripts/check.sh"
+[[ ${npm_major} -ge 10 ]] || die "npm 10 or later is required (this is $(npm --version)); run: nvm use, or ${PINNED_RUN}"
 
 # Every published package - each workspace that isn't private - in the workspace order, which is
 # dependency order: the same list release.yml packs and publishes, found the same way.
@@ -86,7 +92,7 @@ if [[ $(uname -s) == Linux ]] && command -v readelf >/dev/null; then
     for addon in packages/*/build/Release/*.node; do
         [[ -e ${addon} ]] || continue
         if readelf -d "${addon}" | grep -q 'NEEDED.*\[libnode\.so'; then
-            die "${addon} is linked against a shared libnode: it was built by a distribution's node-gyp. Run with npm 10 or later (npx -y -p node@22 -p npm@10 -c scripts/check.sh), without HKDFGUARD_CHECK_INSTALL=0"
+            die "${addon} is linked against a shared libnode: it was built by a distribution's node-gyp. Run with npm 10 or later (nvm use, or ${PINNED_RUN}), without HKDFGUARD_CHECK_INSTALL=0"
         fi
     done
 fi
