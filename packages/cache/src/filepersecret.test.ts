@@ -302,11 +302,17 @@ describe('FilePerSecretCache: refusals', () => {
     const f = fixture(t);
     if (f === undefined) return;
     f.write('item', 'value');
-    const untrusted = new FilePerSecretCache(f.folder, KeyFileTrust.administratorsOnly, f.ring, new DefaultFormatProvider());
-
     const refused = (e: unknown) => e instanceof KeyFileError && e.code === 'EACCES' && e.message.includes('not trusted');
-    await assert.rejects(untrusted.decrypt('item', new Uint8Array(16)), refused);
-    await assert.rejects(untrusted.maxDecryptedLength('item'), refused);
+    const create = () => new FilePerSecretCache(f.folder, KeyFileTrust.administratorsOnly, f.ring, new DefaultFormatProvider());
+
+    if (process.platform === 'win32') {
+      // On Windows the folder is checked when the cache is made (security review L21).
+      assert.throws(create, refused);
+    } else {
+      const untrusted = create();
+      await assert.rejects(untrusted.decrypt('item', new Uint8Array(16)), refused);
+      await assert.rejects(untrusted.maxDecryptedLength('item'), refused);
+    }
     assert.equal(await get(f.cache(), 'item'), 'value');
   });
 
@@ -385,7 +391,8 @@ describe('FilePerSecretCache: construction', () => {
     writeFileSync(join(folder, 'file'), '');
     for (const missing of [join(folder, 'absent'), join(folder, 'file')]) {
       assert.throws(() => new FilePerSecretCache(missing, trust, ring, format),
-        (e: unknown) => e instanceof KeyFileError && e.code === 'ENOENT' && e.message.includes("doesn't exist"));
+        // On Windows the location check, made first, reports it (security review L21).
+        (e: unknown) => e instanceof KeyFileError && e.code === 'ENOENT' && /doesn't exist|was not found/.test(e.message));
     }
     assert.equal(new FilePerSecretCache(folder, trust, ring, format).folderPath, resolve(folder));
   });
