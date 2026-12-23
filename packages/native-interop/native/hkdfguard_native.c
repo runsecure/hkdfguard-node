@@ -57,6 +57,8 @@
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <sys/sysctl.h>
 #include <errno.h>
 #include <membership.h>
@@ -893,6 +895,69 @@ static napi_value product_version(napi_env env, napi_callback_info info) {
   return js_string(env, version);
 }
 
+/* inSharedCache(path): whether the dyld shared cache this process maps holds an image at path
+ * (_dyld_shared_cache_contains_path). Reads nothing from the file system. */
+static napi_value in_shared_cache(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+  char* path = utf8_arg(env, argv[0]);
+  if (path == NULL) return NULL;
+  bool contained = _dyld_shared_cache_contains_path(path);
+  free(path);
+  napi_value result;
+  CHECK(napi_get_boolean(env, contained, &result));
+  return result;
+}
+
+/* loadedImageNames(): the path dyld gives each image it has loaded into this process. */
+static napi_value loaded_image_names(napi_env env, napi_callback_info info) {
+  (void)info;
+  uint32_t count = _dyld_image_count();
+  napi_value result;
+  CHECK(napi_create_array(env, &result));
+  uint32_t length = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    const char* name = _dyld_get_image_name(i); /* NULL if another thread unloaded it meanwhile */
+    if (name == NULL) continue;
+    CHECK(napi_set_element(env, result, length++, js_string(env, name)));
+  }
+  return result;
+}
+
+/* mappedLoadCommands(library, symbol, limit): the mach header and load commands of the image dyld
+ * mapped the export from, copied from memory at dladdr's dli_fbase; null if dyld can't say, it
+ * isn't a 64-bit image, or they run past limit bytes. */
+static napi_value mapped_load_commands(napi_env env, napi_callback_info info) {
+  size_t argc = 3;
+  napi_value argv[3];
+  CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+  hkdfguard_library* library = library_arg(env, argv[0]);
+  if (library == NULL) return NULL;
+  char* symbol = utf8_arg(env, argv[1]);
+  if (symbol == NULL) return NULL;
+  uint32_t limit = 0;
+  if (napi_get_value_uint32(env, argv[2], &limit) != napi_ok) {
+    free(symbol);
+    napi_throw_type_error(env, NULL, "hkdfguard_native: the limit must be a number");
+    return NULL;
+  }
+  void* address = find_symbol(library->handle, symbol);
+  free(symbol);
+  Dl_info dl;
+  if (address == NULL || dladdr(address, &dl) == 0 || dl.dli_fbase == NULL) return js_null(env);
+  const struct mach_header_64* header = (const struct mach_header_64*)dl.dli_fbase;
+  if (header->magic != MH_MAGIC_64) return js_null(env);
+  size_t total = sizeof *header + (size_t)header->sizeofcmds;
+  if (total > limit) return js_null(env);
+  void* bytes = NULL;
+  napi_value buffer, array;
+  CHECK(napi_create_arraybuffer(env, total, &bytes, &buffer));
+  memcpy(bytes, header, total);
+  CHECK(napi_create_typedarray(env, napi_uint8_array, total, buffer, 0, &array));
+  return array;
+}
+
 /* The rights an extended ACL entry can grant that change a file or directory, what is in it, or
  * who may: write data or add a file, append or add a subdirectory, delete, delete a child, write
  * attributes or extended attributes, write the ACL and mode, change the owner. */
@@ -1394,6 +1459,9 @@ NAPI_MODULE_INIT() {
     { "productVersion", NULL, product_version, NULL, NULL, NULL, napi_enumerable, NULL },
     { "accountHome", NULL, account_home, NULL, NULL, NULL, napi_enumerable, NULL },
     { "aclWriteGrants", NULL, acl_write_grants, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "inSharedCache", NULL, in_shared_cache, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "loadedImageNames", NULL, loaded_image_names, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "mappedLoadCommands", NULL, mapped_load_commands, NULL, NULL, NULL, napi_enumerable, NULL },
 #endif
 #if defined(_WIN32)
     { "programFilesPath", NULL, program_files_path, NULL, NULL, NULL, napi_enumerable, NULL },

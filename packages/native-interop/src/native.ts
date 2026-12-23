@@ -30,6 +30,12 @@ export interface NativeAddon {
   accountHome?(): string | null;
   /** macOS: who an allow entry of the path's own extended ACL gives a write-type right; or the errno. */
   aclWriteGrants?(path: string): { kind: 'user' | 'group' | 'unknown'; id: number }[] | number;
+  /** macOS: whether dyld's shared cache holds an image at `path` (_dyld_shared_cache_contains_path). */
+  inSharedCache?(path: string): boolean;
+  /** macOS: the path dyld gives each image loaded into this process. */
+  loadedImageNames?(): string[];
+  /** macOS: the mach header and load commands of the image `symbol` was mapped from, read from memory; null if unknown or over `limit` bytes. */
+  mappedLoadCommands?(library: LibraryHandle, symbol: string, limit: number): Uint8Array | null;
   programFilesPath?(): string;
   fileAttributes?(path: string): number;
   /** Windows: [major, minor, patch] from the file's version resource, or null if it has none. */

@@ -28,13 +28,17 @@ import { ENOENT, ENOTDIR, FileType, PERM_GROUP_WRITE, PERM_OTHER_WRITE, type Acl
  *     pass checks the signer's certificates and notarization for revocation with Apple's servers;
  *     only a definite revocation refuses the load, so a host that can't reach them still starts.
  *     Its version - LC_ID_DYLIB's current_version, which the signature covers - must be at least
- *     MAC_MINIMUM_LIBRARY_VERSION, so an older genuine release can't be planted in its place. In a
- *     universal file every arm64 slice must meet it, since which of them dyld maps isn't decided
- *     here.
- *  4. What dyld loaded. dyld looks for the leaf name of the library - and of every library it
- *     loads - in each DYLD_LIBRARY_PATH directory first, and in the DYLD_FALLBACK_* ones when a
- *     path fails, so the loader refuses before dlopen if any of them is set, and after dlopen asks
- *     dyld (dladdr) which file it mapped.
+ *     MAC_MINIMUM_LIBRARY_VERSION, so an older genuine release can't be planted in its place. A
+ *     universal file is refused unless it holds exactly one arm64 slice, so the version and
+ *     dependencies read are those of the slice dyld maps.
+ *  4. What dyld loads. First of all, any DYLD_* variable but the DYLD_PRINT_* diagnostics refuses
+ *     the load (macRefuseShadowing): each injects code or changes where dyld finds a library - the
+ *     library's own, or the leaf name of any it loads. Every image the library depends on must be
+ *     named by an absolute path in dyld's shared cache - the system's own libraries and
+ *     frameworks, which nothing outside the cache can stand in for (macRequireTrustedDependencies).
+ *     After dlopen, dyld is asked (dladdr) which file it mapped; the load commands mapped in memory
+ *     must say what the file's did, and every dependency must be loaded under its own name
+ *     (macVerifyMappedImage). Anything else is unloaded and refused.
  */
 
 export const MAC_FILE_NAME = 'libhkdfguard.dylib';
@@ -76,6 +80,9 @@ const FAT_MAGIC = 0xcafebabe;
 const FAT_MAGIC_64 = 0xcafebabf;
 const CPU_TYPE_ARM64 = 0x0100000c;
 const LC_ID_DYLIB = 0xd;
+// The load commands that make dyld load another image: LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB,
+// LC_REEXPORT_DYLIB, LC_LAZY_LOAD_DYLIB, LC_LOAD_UPWARD_DYLIB.
+const LC_DEPENDENCIES: ReadonlySet<number> = new Set([0xc, 0x80000018, 0x8000001f, 0x20, 0x80000023]);
 
 const ADMINISTRATIVE_GROUPS = [0, 80]; // wheel and admin
 const SHARED_SYSTEM_DIRECTORIES = ['/', '/Library', '/Library/Application Support', '/Users'];
@@ -150,28 +157,29 @@ export function macChoosePath(probe: (path: string) => number, homeDirectory: st
 }
 
 /**
- * The dyld variables whose presence alone refuses the load: each makes dyld inject code into this
- * process, or load another file in place of a library it names - including the frameworks the
- * HkdfGuard native library calls with every DEK. None is set on a production host.
+ * The only DYLD_* variables allowed to be set: dyld's diagnostics, which print what it does and
+ * change nothing it loads. Every other one - DYLD_INSERT_LIBRARIES, DYLD_LIBRARY_PATH,
+ * DYLD_FRAMEWORK_PATH, the DYLD_FALLBACK_* and DYLD_VERSIONED_* paths, DYLD_IMAGE_SUFFIX,
+ * DYLD_ROOT_PATH, DYLD_SHARED_CACHE_DIR and any later addition - injects code into this process or
+ * changes where dyld finds a library, the frameworks the HkdfGuard native library calls with every
+ * DEK included. None is set on a production host.
  */
-export const MAC_REFUSED_DYLD_VARIABLES: readonly string[] = [
-  'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH', 'DYLD_FRAMEWORK_PATH', 'DYLD_FALLBACK_LIBRARY_PATH', 'DYLD_FALLBACK_FRAMEWORK_PATH',
-  'DYLD_VERSIONED_LIBRARY_PATH', 'DYLD_VERSIONED_FRAMEWORK_PATH', 'DYLD_IMAGE_SUFFIX',
-];
+export const MAC_ALLOWED_DYLD_PREFIX = 'DYLD_PRINT_';
 
 /**
- * Refuses, before anything is loaded, if one of {@link MAC_REFUSED_DYLD_VARIABLES} is set. A search
- * path is refused whatever it holds: dyld applies it to the leaf name of every library the native
- * library loads, not only its own, and which of those it would find there can't be told in advance.
+ * Refuses, before anything is loaded, if any DYLD_* variable but the DYLD_PRINT_* diagnostics (see
+ * {@link MAC_ALLOWED_DYLD_PREFIX}) is set to anything; set but empty is unset. A search path is
+ * refused whatever it holds: dyld applies it to the leaf name of every library the native library
+ * loads, not only its own, and which of those it would find there can't be told in advance.
  *
  * A guard against a misconfigured environment, not against whoever controls it: dyld acts on these
  * variables when the process starts, so code they injected has already run - and can hide - by the
  * time this looks. Running the host with the Hardened Runtime, which makes dyld ignore them, is what
  * keeps that code out.
  */
-export function macRefuseShadowing(getenv: (name: string) => string | undefined): void {
-  for (const name of MAC_REFUSED_DYLD_VARIABLES) {
-    if ((getenv(name) ?? '') !== '') {
+export function macRefuseShadowing(environment: Readonly<Record<string, string | undefined>>): void {
+  for (const name of Object.keys(environment).sort()) {
+    if (name.startsWith('DYLD_') && !name.startsWith(MAC_ALLOWED_DYLD_PREFIX) && (environment[name] ?? '') !== '') {
       throw new UntrustedError(`${name} is set, so dyld may inject code into this process or substitute a library the HkdfGuard native library uses; refusing to load it. Unset ${name}.`);
     }
   }
@@ -277,41 +285,61 @@ export function macFormatVersion(version: number): string {
   return `${version >>> 16}.${(version >>> 8) & 0xff}.${version & 0xff}`;
 }
 
-/**
- * LC_ID_DYLIB's current_version, read from the start of a Mach-O file: a thin arm64 image, or the
- * lowest among the arm64 slices of a fat one. `data` is at most the first MAC_VERSION_READ_LIMIT
- * bytes. Throws an Error describing what is wrong for anything malformed, truncated or not arm64.
- */
-export function macDylibCurrentVersion(data: Uint8Array): number {
-  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  if (data.length < 4) throw new Error('too short to be a Mach-O file');
-  const magic = view.getUint32(0, false);
-  if (magic === FAT_MAGIC || magic === FAT_MAGIC_64) return fatArm64Version(data, view, magic === FAT_MAGIC_64);
-  return thinArm64Version(data);
+/** What a Mach-O dylib's load commands say: its LC_ID_DYLIB current_version, and the images it loads, in order. */
+export interface MacDylibImage {
+  readonly version: number;
+  readonly dependencies: readonly string[];
 }
 
-function fatArm64Version(data: Uint8Array, view: DataView, wide: boolean): number {
+/**
+ * LC_ID_DYLIB's current_version, read from the start of a Mach-O file (see {@link macDylibImage}).
+ * Throws an Error describing what is wrong for anything malformed, truncated or not arm64.
+ */
+export function macDylibCurrentVersion(data: Uint8Array): number {
+  return macDylibImage(data).version;
+}
+
+/**
+ * The version and dependencies of a Mach-O file, read from its start: a thin arm64 image, or the
+ * one arm64 slice of a fat one. `data` is at most the first MAC_VERSION_READ_LIMIT bytes.
+ *
+ * A fat file with more than one arm64 slice - arm64 and arm64e, say - is refused: dyld picks the
+ * one it maps by the process's subtype, so what was read here might not be what runs.
+ *
+ * Throws an Error describing what is wrong for anything malformed, truncated, not arm64, or with
+ * more than one arm64 slice.
+ */
+export function macDylibImage(data: Uint8Array): MacDylibImage {
+  if (data.length < 4) throw new Error('too short to be a Mach-O file');
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const magic = view.getUint32(0, false);
+  if (magic === FAT_MAGIC || magic === FAT_MAGIC_64) return macThinArm64Image(data.subarray(fatArm64Offset(data, view, magic === FAT_MAGIC_64)));
+  return macThinArm64Image(data);
+}
+
+function fatArm64Offset(data: Uint8Array, view: DataView, wide: boolean): number {
   if (data.length < 8) throw new Error('truncated fat header');
   const count = view.getUint32(4, false);
   const entrySize = wide ? 32 : 20;
   if (count * entrySize + 8 > data.length) throw new Error(`fat header lists ${count} architectures, more than were read`);
-  // A fat file may list several arm64 slices (arm64 and arm64e, or the same one twice), each signed
-  // on its own, and dyld - not this - picks the one it maps. So every one of them must be readable,
-  // and the lowest version is the file's: a current slice can't vouch for an old one beside it.
-  let lowest: number | undefined;
+  const offsets: number[] = [];
   for (let i = 0; i < count; i++) {
     const entry = 8 + i * entrySize;
     if (view.getUint32(entry, false) !== CPU_TYPE_ARM64) continue;
-    const offset = wide ? Number(view.getBigUint64(entry + 8, false)) : view.getUint32(entry + 8, false);
-    if (offset >= data.length) throw new Error(`an arm64 slice starts at ${offset}, beyond the ${data.length} bytes read`);
-    const version = thinArm64Version(data.subarray(offset));
-    if (lowest === undefined || version < lowest) lowest = version;
+    offsets.push(wide ? Number(view.getBigUint64(entry + 8, false)) : view.getUint32(entry + 8, false));
   }
-  if (lowest === undefined) throw new Error('no arm64 slice');
-  return lowest;
+  if (offsets.length === 0) throw new Error('no arm64 slice');
+  if (offsets.length > 1) throw new Error(`${offsets.length} arm64 slices, where dyld would choose one by the process's subtype`);
+  const offset = offsets[0]!;
+  if (offset >= data.length) throw new Error(`the arm64 slice starts at ${offset}, beyond the ${data.length} bytes read`);
+  return offset;
 }
 
-function thinArm64Version(data: Uint8Array): number {
+/**
+ * The version and dependencies of a thin arm64 image: its mach header and load commands, from a
+ * file or as mapped in memory. Throws an Error for anything malformed, truncated or not arm64.
+ */
+export function macThinArm64Image(data: Uint8Array): MacDylibImage {
   const headerSize = 32; // mach_header_64
   if (data.length < headerSize) throw new Error('truncated Mach-O header');
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -320,35 +348,102 @@ function thinArm64Version(data: Uint8Array): number {
   const ncmds = view.getUint32(16, true);
   const end = headerSize + view.getUint32(20, true);
   if (end > data.length) throw new Error('load commands run past the bytes read');
+  let version: number | undefined;
+  const dependencies: string[] = [];
   let at = headerSize;
   for (let i = 0; i < ncmds; i++) {
     if (at + 8 > end) throw new Error(`load command ${i} runs past the load commands`);
     const cmd = view.getUint32(at, true);
     const size = view.getUint32(at + 4, true);
     if (size < 8 || size % 8 !== 0 || at + size > end) throw new Error(`load command ${i} has an invalid size ${size}`);
-    if (cmd === LC_ID_DYLIB) {
-      // cmd, cmdsize, name offset, timestamp, current_version, compatibility_version
-      if (size < 24) throw new Error('LC_ID_DYLIB is too short');
-      return view.getUint32(at + 16, true);
+    if (cmd === LC_ID_DYLIB || LC_DEPENDENCIES.has(cmd)) {
+      // dylib_command: cmd, cmdsize, name offset, timestamp, current_version, compatibility_version, then the name
+      if (size < 24) throw new Error(`load command ${i} is too short for a dylib command`);
+      if (cmd !== LC_ID_DYLIB) {
+        dependencies.push(dylibName(data, view, at, size, i));
+      } else if (version !== undefined) {
+        throw new Error('more than one LC_ID_DYLIB load command');
+      } else {
+        version = view.getUint32(at + 16, true);
+      }
     }
     at += size;
   }
-  throw new Error('no LC_ID_DYLIB load command');
+  if (version === undefined) throw new Error('no LC_ID_DYLIB load command');
+  return { version, dependencies };
+}
+
+function dylibName(data: Uint8Array, view: DataView, at: number, size: number, index: number): string {
+  const offset = view.getUint32(at + 8, true);
+  if (offset < 24 || offset >= size) throw new Error(`load command ${index} names its dylib outside itself`);
+  const raw = data.subarray(at + offset, at + size);
+  const nul = raw.indexOf(0);
+  if (nul <= 0) throw new Error(`load command ${index} has an unterminated or empty dylib name`);
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(raw.subarray(0, nul));
+  } catch {
+    throw new Error(`load command ${index} names its dylib in bytes that aren't UTF-8`);
+  }
 }
 
 /**
  * Refuses a library whose version, read from `data` (the start of the verified file at `path`), is
  * missing, unreadable or below MAC_MINIMUM_LIBRARY_VERSION.
+ * @returns what its load commands say, for macRequireTrustedDependencies and macVerifyMappedImage
  */
-export function macRequireMinimumVersion(path: string, data: Uint8Array): void {
-  let version: number;
+export function macRequireMinimumVersion(path: string, data: Uint8Array): MacDylibImage {
+  let image: MacDylibImage;
   try {
-    version = macDylibCurrentVersion(data);
+    image = macDylibImage(data);
   } catch (error) {
     throw new UntrustedError(`Could not read the version of the HkdfGuard native library '${path}' (${(error as Error).message}); refusing to load it.`);
   }
-  if (version < MAC_MINIMUM_LIBRARY_VERSION) {
-    throw new UntrustedError(`'${path}' is HkdfGuard native library version ${macFormatVersion(version)}, older than the minimum this package accepts (${macFormatVersion(MAC_MINIMUM_LIBRARY_VERSION)}); install a current release.`);
+  if (image.version < MAC_MINIMUM_LIBRARY_VERSION) {
+    throw new UntrustedError(`'${path}' is HkdfGuard native library version ${macFormatVersion(image.version)}, older than the minimum this package accepts (${macFormatVersion(MAC_MINIMUM_LIBRARY_VERSION)}); install a current release.`);
+  }
+  return image;
+}
+
+/**
+ * Requires every image the library makes dyld load to be named by an absolute path that dyld's
+ * shared cache holds (`inSharedCache`). A relative name (@rpath/..., @loader_path/...) is found by
+ * a search, and a name the cache lacks by the file system - and, when that file is missing, by its
+ * leaf name in DYLD_FALLBACK_LIBRARY_PATH's defaults, ~/lib and /usr/local/lib among them.
+ */
+export function macRequireTrustedDependencies(path: string, dependencies: readonly string[], inSharedCache: (path: string) => boolean): void {
+  for (const dependency of dependencies) {
+    if (!dependency.startsWith('/')) {
+      throw new UntrustedError(`'${path}' loads '${dependency}', which dyld finds by searching; the HkdfGuard native library depends only on system libraries named by absolute path. Refusing to load it.`);
+    }
+    if (!inSharedCache(dependency)) {
+      throw new UntrustedError(`'${path}' loads '${dependency}', which isn't in the system's dyld shared cache, so dyld would read it from the file system or search for it; refusing to load the HkdfGuard native library.`);
+    }
+  }
+}
+
+/**
+ * After dlopen: the load commands dyld mapped (`mappedLoadCommands`, the image's header and load
+ * commands read from memory; null if dyld can't say) must say what the verified file's did - its
+ * version and dependencies - so the slice dyld chose is the one checked; and each dependency must be
+ * among `loadedImages`, loaded under its own name.
+ */
+export function macVerifyMappedImage(path: string, verified: MacDylibImage, mappedLoadCommands: Uint8Array | null, loadedImages: readonly string[]): void {
+  let mapped: MacDylibImage | undefined;
+  try {
+    mapped = mappedLoadCommands === null ? undefined : macThinArm64Image(mappedLoadCommands);
+  } catch (error) {
+    throw new UntrustedError(`The image dyld mapped from '${path}' can't be read (${(error as Error).message}); it has been unloaded.`);
+  }
+  if (mapped === undefined || mapped.version !== verified.version
+    || mapped.dependencies.length !== verified.dependencies.length
+    || mapped.dependencies.some((dependency, i) => dependency !== verified.dependencies[i])) {
+    throw new UntrustedError(`The image dyld mapped from '${path}' is not the one verified: its version or dependencies differ from the file's. It has been unloaded.`);
+  }
+  const loaded = new Set(loadedImages);
+  for (const dependency of verified.dependencies) {
+    if (!loaded.has(dependency)) {
+      throw new UntrustedError(`'${path}' depends on '${dependency}', but dyld loaded no image by that name; the HkdfGuard native library has been unloaded.`);
+    }
   }
 }
 

@@ -3,9 +3,10 @@ import { closeSync, openSync, readSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import { NotInstalledError, UntrustedError } from './errors.js';
 import {
-  MAC_MINIMUM_LIBRARY_VERSION, MAC_SYSTEM_PATH, MAC_VERSION_READ_LIMIT, macChoosePath, macDylibCurrentVersion, macFormatVersion,
-  macHomeFromAccount, macPackVersion, macRequireMinimumVersion,
+  MAC_MINIMUM_LIBRARY_VERSION, MAC_SYSTEM_PATH, MAC_VERSION_READ_LIMIT, macChoosePath, macDylibCurrentVersion, macDylibImage, macFormatVersion,
+  macHomeFromAccount, macPackVersion, macRequireMinimumVersion, macRequireTrustedDependencies, macVerifyMappedImage, type MacDylibImage,
 } from './macpolicy.js';
+import { nativeAddon } from './native.js';
 import { ENOENT } from './unixpath.js';
 
 // Mach-O images built in memory for the version check, which runs on every platform.
@@ -23,6 +24,21 @@ function idDylib(v: number): Uint8Array {
   view.setUint32(20, version(1, 0, 0), true);
   cmd[24] = 0x78;
   return cmd;
+}
+
+const LC_LOAD_DYLIB = 0xc, LC_LOAD_WEAK_DYLIB = 0x80000018, LC_REEXPORT_DYLIB = 0x8000001f, LC_LAZY_LOAD_DYLIB = 0x20, LC_LOAD_UPWARD_DYLIB = 0x80000023;
+
+/** A dylib_command of type `cmd` naming `name` (or the raw bytes given), padded to 8 bytes. */
+function loadDylib(name: string | Uint8Array, cmd = LC_LOAD_DYLIB): Uint8Array {
+  const bytes = typeof name === 'string' ? new TextEncoder().encode(name) : name;
+  const size = Math.ceil((24 + bytes.length + 1) / 8) * 8;
+  const out = new Uint8Array(size);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, cmd, true);
+  view.setUint32(4, size, true);
+  view.setUint32(8, 24, true);
+  out.set(bytes, 24);
+  return out;
 }
 
 function otherCommand(): Uint8Array { // LC_UUID
@@ -117,17 +133,53 @@ describe('macOS library version', () => {
     assert.equal(macFormatVersion(version(0, 10, 0)), '0.10.0');
   });
 
-  it('takes the lowest version among several arm64 slices, wherever the old one is listed', () => {
+  it('refuses a fat image with more than one arm64 slice, whatever their versions', () => {
     const current = thinImage(ARM64, idDylib(version(1, 2, 0)));
     const old = thinImage(ARM64, idDylib(version(0, 8, 0)));
-    for (const slices of [[current, old], [old, current]]) {
+    for (const slices of [[current, old], [old, current], [current, current]]) {
       const data = fatImage(slices.map((image): [number, Uint8Array] => [ARM64, image]));
-      assert.equal(macDylibCurrentVersion(data), version(0, 8, 0));
-      untrusted(() => macRequireMinimumVersion('/lib.dylib', data), '0.8.0', '/lib.dylib');
+      assert.throws(() => macDylibCurrentVersion(data), /2 arm64 slices/);
+      untrusted(() => macRequireMinimumVersion('/lib.dylib', data), '2 arm64 slices', '/lib.dylib');
     }
-    // One that can't be read refuses the file, even beside one that can.
-    assert.throws(() => macDylibCurrentVersion(fatImage([[ARM64, current], [ARM64, thinImage(ARM64, otherCommand())]])), /LC_ID_DYLIB/);
-    assert.throws(() => macDylibCurrentVersion(fatImage([[ARM64, current], [ARM64, old]]).subarray(0, 2 * 4096)), /beyond/);
+  });
+
+  it('reads every kind of dependency, in order, and returns them with the version', () => {
+    const data = thinImage(ARM64, idDylib(version(0, 9, 4)), otherCommand(),
+      loadDylib('/usr/lib/libSystem.B.dylib'), loadDylib('/usr/lib/libweak.dylib', LC_LOAD_WEAK_DYLIB),
+      loadDylib('/usr/lib/libre.dylib', LC_REEXPORT_DYLIB), loadDylib('/usr/lib/liblazy.dylib', LC_LAZY_LOAD_DYLIB),
+      loadDylib('/usr/lib/libup.dylib', LC_LOAD_UPWARD_DYLIB));
+    assert.deepEqual(macRequireMinimumVersion('/lib.dylib', data), {
+      version: version(0, 9, 4),
+      dependencies: ['/usr/lib/libSystem.B.dylib', '/usr/lib/libweak.dylib', '/usr/lib/libre.dylib', '/usr/lib/liblazy.dylib', '/usr/lib/libup.dylib'],
+    });
+    // The fat file's one arm64 slice is what is read.
+    assert.deepEqual(macDylibImage(fatImage([[X86_64, thinImage(X86_64, idDylib(version(1, 0, 0)))], [ARM64, data]])).dependencies.length, 5);
+  });
+
+  it('refuses a malformed dependency or a second LC_ID_DYLIB', () => {
+    const id = idDylib(version(0, 9, 4));
+    const outside = loadDylib('/usr/lib/a.dylib');
+    new DataView(outside.buffer).setUint32(8, outside.length, true);
+    const inside = loadDylib('/usr/lib/a.dylib');
+    new DataView(inside.buffer).setUint32(8, 16, true);
+    const unterminated = loadDylib('/usr/lib/abcdefg'); // 24 + 16 + 1 rounds to 48: fill the padding
+    unterminated.fill(0x61, 24);
+    const tooShort = new Uint8Array(16);
+    new DataView(tooShort.buffer).setUint32(0, LC_LOAD_DYLIB, true);
+    new DataView(tooShort.buffer).setUint32(4, 16, true);
+    const cases: [string, Uint8Array, RegExp][] = [
+      ['name offset past the command', thinImage(ARM64, id, outside), /outside itself/],
+      ['name offset inside the header', thinImage(ARM64, id, inside), /outside itself/],
+      ['unterminated name', thinImage(ARM64, id, unterminated), /unterminated or empty/],
+      ['empty name', thinImage(ARM64, id, loadDylib('')), /unterminated or empty/],
+      ['name not UTF-8', thinImage(ARM64, id, loadDylib(new Uint8Array([0x2f, 0xff, 0xfe]))), /aren't UTF-8/],
+      ['dylib command too short', thinImage(ARM64, id, tooShort), /too short for a dylib command/],
+      ['two LC_ID_DYLIB', thinImage(ARM64, id, idDylib(version(0, 8, 0))), /more than one LC_ID_DYLIB/],
+    ];
+    for (const [name, data, pattern] of cases) {
+      assert.throws(() => macDylibImage(data), pattern, name);
+      untrusted(() => macRequireMinimumVersion('/lib.dylib', data), '/lib.dylib');
+    }
   });
 
   it('accepts the release installed on this machine, when there is one', (t) => {
@@ -149,7 +201,80 @@ describe('macOS library version', () => {
     } finally {
       closeSync(fd);
     }
-    assert.doesNotThrow(() => macRequireMinimumVersion(MAC_SYSTEM_PATH, buffer.subarray(0, total)));
+    const image = macRequireMinimumVersion(MAC_SYSTEM_PATH, buffer.subarray(0, total));
+    assert.ok(image.dependencies.length > 0);
+  });
+});
+
+describe('macOS library dependencies', () => {
+  const cache = new Set(['/usr/lib/libSystem.B.dylib', '/System/Library/Frameworks/Security.framework/Versions/A/Security']);
+  const inCache = (path: string) => cache.has(path);
+
+  it('accepts dependencies named by absolute path in the shared cache', () => {
+    macRequireTrustedDependencies('/lib.dylib', [...cache], inCache);
+    macRequireTrustedDependencies('/lib.dylib', [], () => assert.fail('nothing to look up'));
+  });
+
+  it('refuses one dyld finds by searching, without asking the cache', () => {
+    for (const dependency of ['@rpath/libtss.dylib', '@loader_path/libx.dylib', '@executable_path/libx.dylib', 'libx.dylib']) {
+      untrusted(() => macRequireTrustedDependencies('/lib.dylib', ['/usr/lib/libSystem.B.dylib', dependency], (path) => {
+        assert.notEqual(path, dependency);
+        return inCache(path);
+      }), dependency, 'searching', '/lib.dylib');
+    }
+  });
+
+  it('refuses an absolute one the shared cache lacks', () => {
+    untrusted(() => macRequireTrustedDependencies('/lib.dylib', ['/usr/lib/libSystem.B.dylib', '/usr/local/lib/libssl.dylib'], inCache),
+      '/usr/local/lib/libssl.dylib', 'shared cache');
+  });
+
+  it("accepts dependencies in this machine's shared cache, and refuses a file that isn't", (t) => {
+    if (process.platform !== 'darwin') {
+      t.skip('macOS only');
+      return;
+    }
+    const native = nativeAddon();
+    assert.equal(native.inSharedCache!('/usr/lib/libSystem.B.dylib'), true);
+    assert.equal(native.inSharedCache!('/System/Library/Frameworks/Security.framework/Versions/A/Security'), true);
+    assert.equal(native.inSharedCache!('/usr/local/lib/libnothing-here.dylib'), false);
+    assert.equal(native.inSharedCache!(MAC_SYSTEM_PATH), false);
+    assert.ok(native.loadedImageNames!().includes('/usr/lib/libSystem.B.dylib'));
+  });
+});
+
+describe('macOS mapped image', () => {
+  const dependencies = ['/usr/lib/libSystem.B.dylib', '/usr/lib/libobjc.A.dylib'];
+  const verified: MacDylibImage = { version: version(0, 9, 4), dependencies };
+  const mapped = (v: number, ...names: string[]) => thinImage(ARM64, idDylib(v), ...names.map((name) => loadDylib(name)));
+  const loaded = ['/usr/lib/dyld', ...dependencies, '/Library/Application Support/HkdfGuard/v1/libhkdfguard.dylib'];
+
+  it('accepts the image the file described, with every dependency loaded', () => {
+    macVerifyMappedImage('/lib.dylib', verified, mapped(version(0, 9, 4), ...dependencies), loaded);
+  });
+
+  it('refuses an image whose version or dependencies differ from the file', () => {
+    for (const [name, image] of [
+      ['an older version', mapped(version(0, 9, 3), ...dependencies)],
+      ['a dependency fewer', mapped(version(0, 9, 4), dependencies[0]!)],
+      ['a dependency more', mapped(version(0, 9, 4), ...dependencies, '/usr/lib/libz.1.dylib')],
+      ['another dependency', mapped(version(0, 9, 4), dependencies[0]!, '/tmp/libobjc.A.dylib')],
+      ['the dependencies reordered', mapped(version(0, 9, 4), dependencies[1]!, dependencies[0]!)],
+    ] as const) {
+      untrusted(() => macVerifyMappedImage('/lib.dylib', verified, image, loaded), 'not the one verified', '/lib.dylib');
+      assert.ok(name);
+    }
+  });
+
+  it("refuses when dyld can't say what it mapped, or it can't be read", () => {
+    untrusted(() => macVerifyMappedImage('/lib.dylib', verified, null, loaded), 'not the one verified');
+    untrusted(() => macVerifyMappedImage('/lib.dylib', verified, new Uint8Array(8), loaded), "can't be read", 'truncated');
+    untrusted(() => macVerifyMappedImage('/lib.dylib', verified, thinImage(X86_64, idDylib(version(0, 9, 4))), loaded), "can't be read", 'arm64');
+  });
+
+  it('refuses when a dependency was not loaded under its own name', () => {
+    untrusted(() => macVerifyMappedImage('/lib.dylib', verified, mapped(version(0, 9, 4), ...dependencies), ['/usr/lib/libSystem.B.dylib', '/tmp/libobjc.A.dylib']),
+      '/usr/lib/libobjc.A.dylib', 'unloaded');
   });
 });
 

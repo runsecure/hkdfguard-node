@@ -287,9 +287,11 @@ one. Check the downloaded package's build-provenance attestation
 installed files against the package manager's checksums (`dpkg --verify hkdfguard libhkdfguard1`,
 or `rpm -V` on an RPM distribution) after, and again whenever the host's integrity is in question;
 both print nothing when every file matches. See
-[Getting started](docs/getting-started.md#1-install-the-native-package). On macOS, any `DYLD_LIBRARY_PATH`,
-`DYLD_FALLBACK_LIBRARY_PATH` or `DYLD_FALLBACK_FRAMEWORK_PATH` refuses the load, as dyld would
-look in them for the library's dependencies as well as for the library.
+[Getting started](docs/getting-started.md#1-install-the-native-package). On macOS, any `DYLD_*` variable but the
+`DYLD_PRINT_*` diagnostics refuses the load, as dyld would look in a search path for the library's
+dependencies as well as for the library. Every dependency the library names must be an absolute
+path in dyld's shared cache, and after loading, the image dyld mapped must name the same version
+and dependencies as the verified file, each of them loaded under its own name.
 
 What the loader verifies is what the library links against - its import table and dependency
 closure - and what was actually loaded for it. A library the native library itself loads later, by

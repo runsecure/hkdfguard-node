@@ -3,8 +3,8 @@ import { constants } from 'node:os';
 import { UntrustedError } from './errors.js';
 import { BoundNativeLibrary } from './library.js';
 import {
-  MAC_VERSION_READ_LIMIT, macChoosePath, macDylibCurrentVersion, macFormatVersion, macHomeFromAccount, macRefuseShadowing, macRequireMinimumVersion, macRequireSupportedPlatform,
-  macVerifyLoadedImage, macVerifyLocation, macVerifyNotRevoked, macVerifySignature, PROBE_EXPORT,
+  MAC_VERSION_READ_LIMIT, macChoosePath, macFormatVersion, macHomeFromAccount, macRefuseShadowing, macRequireMinimumVersion, macRequireSupportedPlatform,
+  macRequireTrustedDependencies, macVerifyLoadedImage, macVerifyLocation, macVerifyMappedImage, macVerifyNotRevoked, macVerifySignature, PROBE_EXPORT,
 } from './macpolicy.js';
 import { nativeAddon } from './native.js';
 import { macStatusDescriptions } from './status.js';
@@ -47,6 +47,8 @@ export function lstatStatus(path: string): FileStatus {
  * when `allowUserInstall` (allowMacUserInstall) - the per-user one.
  */
 export function loadDarwinLibrary(allowUserInstall: boolean): BoundNativeLibrary {
+  // First, before this package's add-on is loaded.
+  macRefuseShadowing(process.env);
   const native = nativeAddon();
   macRequireSupportedPlatform(process.arch, native.productVersion!());
 
@@ -57,12 +59,12 @@ export function loadDarwinLibrary(allowUserInstall: boolean): BoundNativeLibrary
   macVerifySignature(path, native.checkCodeSignature!);
   macVerifyNotRevoked(path, (file, requirement) => native.checkCodeSignature!(file, requirement, true));
   const start = readStart(path);
-  macRequireMinimumVersion(path, start);
-  const version = macFormatVersion(macDylibCurrentVersion(start));
-  macRefuseShadowing((name) => process.env[name]);
+  const image = macRequireMinimumVersion(path, start);
+  const version = macFormatVersion(image.version);
+  macRequireTrustedDependencies(path, image.dependencies, native.inSharedCache!);
 
-  // dyld may still map a different file than the path asks for, so the loaded image is checked and,
-  // if it isn't the verified file, unloaded. The library's own dependencies are absolute system paths.
+  // dyld may still map a different file, or slice, than was verified, so the loaded image is checked
+  // and, if it isn't the verified one, unloaded.
   let handle;
   try {
     handle = native.load(path);
@@ -71,6 +73,7 @@ export function loadDarwinLibrary(allowUserInstall: boolean): BoundNativeLibrary
   }
   try {
     macVerifyLoadedImage(path, native.symbolImagePath!(handle, PROBE_EXPORT));
+    macVerifyMappedImage(path, image, native.mappedLoadCommands!(handle, PROBE_EXPORT, MAC_VERSION_READ_LIMIT), native.loadedImageNames!());
     return BoundNativeLibrary.bind(native, handle, path, version, macStatusDescriptions);
   } catch (error) {
     native.unload(handle);

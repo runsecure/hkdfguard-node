@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
 import { NotInstalledError, UnsupportedPlatformError, UntrustedError } from './errors.js';
 import {
-  MAC_CODE_REQUIREMENT, MAC_REFUSED_DYLD_VARIABLES, MAC_SYSTEM_DIRECTORY, MAC_SYSTEM_PATH, MAC_TEAM_ID, macChoosePath, macParentOf, macRefuseShadowing,
+  MAC_ALLOWED_DYLD_PREFIX, MAC_CODE_REQUIREMENT, MAC_SYSTEM_DIRECTORY, MAC_SYSTEM_PATH, MAC_TEAM_ID, macChoosePath, macParentOf, macRefuseShadowing,
   macRequireSupportedPlatform, macRevocationRefuses, macUserPath, macVerifyLoadedImage, macVerifyLocation, macVerifyNotRevoked, macVerifySignature, PROBE_EXPORT,
 } from './macpolicy.js';
 import { ENOENT, ENOTDIR, FileType, type AclWriteGrant, type FileStatus } from './unixpath.js';
@@ -256,28 +256,33 @@ describe('macOS code signature and dyld', () => {
     }
   });
 
-  it('refuses any dyld search path, fallback ones included, whatever it holds; and reads only the variables it checks', () => {
+  it('refuses any dyld search path, fallback ones included, whatever it holds', () => {
     for (const variable of ['DYLD_LIBRARY_PATH', 'DYLD_FALLBACK_LIBRARY_PATH', 'DYLD_FALLBACK_FRAMEWORK_PATH']) {
-      const only = (value: string | undefined) => (name: string) => (name === variable ? value : undefined);
-      for (const value of [undefined, '']) macRefuseShadowing(only(value));
-      untrusted(() => macRefuseShadowing(only('/opt/lib:/usr/local/lib')), variable);
+      for (const value of [undefined, '']) macRefuseShadowing({ [variable]: value });
+      untrusted(() => macRefuseShadowing({ [variable]: '/opt/lib:/usr/local/lib' }), variable);
     }
-    const asked: string[] = [];
-    macRefuseShadowing((name) => { asked.push(name); return undefined; });
-    assert.deepEqual(asked, [...MAC_REFUSED_DYLD_VARIABLES]);
   });
 
   it("refuses a DYLD_LIBRARY_PATH with no library of its own name in it, as one with a dependency's name would be used too", () => {
     // A directory holding, say, a libtss-like dependency's leaf name and nothing called libhkdfguard.dylib.
-    untrusted(() => macRefuseShadowing((name) => (name === 'DYLD_LIBRARY_PATH' ? '/tmp/only-a-dependency' : undefined)), 'DYLD_LIBRARY_PATH');
+    untrusted(() => macRefuseShadowing({ DYLD_LIBRARY_PATH: '/tmp/only-a-dependency' }), 'DYLD_LIBRARY_PATH');
   });
 
-  it('refuses to load while a dyld variable that injects or substitutes code is set', () => {
-    for (const variable of ['DYLD_INSERT_LIBRARIES', 'DYLD_FRAMEWORK_PATH', 'DYLD_VERSIONED_LIBRARY_PATH', 'DYLD_VERSIONED_FRAMEWORK_PATH', 'DYLD_IMAGE_SUFFIX']) {
-      untrusted(() => macRefuseShadowing((name) => (name === variable ? '/tmp/inject.dylib' : undefined)), variable);
+  it('refuses to load while any dyld variable but the DYLD_PRINT_* diagnostics is set', () => {
+    for (const variable of [
+      'DYLD_INSERT_LIBRARIES', 'DYLD_FRAMEWORK_PATH', 'DYLD_VERSIONED_LIBRARY_PATH', 'DYLD_VERSIONED_FRAMEWORK_PATH', 'DYLD_IMAGE_SUFFIX',
+      'DYLD_ROOT_PATH', 'DYLD_SHARED_REGION', 'DYLD_SHARED_CACHE_DIR', 'DYLD_SOME_LATER_ADDITION', 'DYLD_PRINTX',
+    ]) {
+      untrusted(() => macRefuseShadowing({ PATH: '/usr/bin', [variable]: '/tmp/inject.dylib' }), variable);
       // Set but empty is the same as unset.
-      macRefuseShadowing((name) => (name === variable ? '' : undefined));
+      macRefuseShadowing({ [variable]: '' });
     }
+    assert.equal(MAC_ALLOWED_DYLD_PREFIX, 'DYLD_PRINT_');
+    macRefuseShadowing({ DYLD_PRINT_LIBRARIES: '1', DYLD_PRINT_APIS: '1', PATH: '/usr/bin', LD_LIBRARY_PATH: '/tmp', dyld_library_path: '/tmp' });
+  });
+
+  it('names the first offending dyld variable in sorted order', () => {
+    untrusted(() => macRefuseShadowing({ DYLD_LIBRARY_PATH: '/b', DYLD_INSERT_LIBRARIES: '/a.dylib' }), 'DYLD_INSERT_LIBRARIES');
   });
 
   it('accepts only the verified file as what dyld loaded', () => {

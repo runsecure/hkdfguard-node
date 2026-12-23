@@ -132,6 +132,14 @@ unchanged; the repository's compatibility corpora check it.
 
 ### Fixes
 
+- **macOS: every `DYLD_*` variable is refused, and the native library's dependencies are checked.**
+  The loader refused eight named `DYLD_*` variables, so others such as `DYLD_ROOT_PATH` and
+  `DYLD_SHARED_CACHE_DIR` were allowed. **Any `DYLD_*` variable but the `DYLD_PRINT_*` diagnostics
+  now refuses the load, checked first, before the add-on loads.** Every image the library names
+  must be an absolute path in dyld's shared cache, and after loading each must be loaded under that
+  name. A universal library with more than one arm64 slice is refused (before, the lowest version
+  among them had to meet the minimum), and the version and dependencies are read again from the
+  image dyld mapped, so the slice checked is the slice that runs. Python made the same change.
 - **The Linux native loader works on arm64.** On arm64, glibc's dependency listing starts with an
   entry that has no name (the listed library itself). The loader refused it as a line it couldn't
   read, so it refused the native library on every arm64 Linux host. That entry, exactly
