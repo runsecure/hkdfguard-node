@@ -13,7 +13,10 @@
     creates <first root>\<test account>-tests - and the default root itself, writable by SYSTEM and
     Administrators only, if it does not exist - with an ACL granting SYSTEM, Administrators and the
     test account full control and nobody else anything. Each is created with that security
-    descriptor in place, never left for a moment with inherited permissions. It never changes
+    descriptor in place, never left for a moment with inherited permissions, and the test folder is
+    then checked to hold exactly that ACL, owned by Administrators. A test folder that already
+    exists is deleted, with the test key files in it, and made again; one owned by anyone but
+    SYSTEM, Administrators, TrustedInstaller or the test account is refused instead. It never changes
     KeyRootPaths, the SecurityModel, or an existing root's ACL: it refuses a root it can't trust -
     one owned by anyone but SYSTEM, Administrators or TrustedInstaller, one anybody else may write
     (beyond the create-only access the admin guide gives HkdfGuardDeployers),
@@ -22,8 +25,8 @@
 
     The test account has full control of its folder, so everything in it is that account's to
     change, at any moment - even through a handle it opened earlier. Run elevated, the script never
-    follows a link there: it refuses the folder itself if it is a junction or symbolic link, sets its
-    ACL with icacls /L, and removes it (-Remove) by handle - each folder opened as itself, checked
+    follows a link there: it refuses the folder itself if it is a junction or symbolic link, and
+    removes it (on every run, and with -Remove) by handle - each folder opened as itself, checked
     and listed through that handle, and each entry opened relative to it, a link as the link - so a
     link swapped in mid-delete is deleted as a link, never followed to what it points to.
 
@@ -565,11 +568,32 @@ function Remove-TreeWithoutFollowingLinks([string] $Path) {
     [HkdfGuardTreeDelete]::Remove($Path)
 }
 
-# Runs icacls, failing on a non-zero exit.
-function Invoke-Icacls {
-    $output = & icacls @args 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "icacls $($args -join ' ') failed with exit code ${LASTEXITCODE}:`n$($output -join "`n")"
+# Refuses $Path unless it is as New-ProtectedFolder makes it: owned by Administrators, no inherited
+# permissions, and exactly $Grants (SID = rights), each inherited by everything beneath - so a folder
+# someone else made first, or gave themselves access to, is never used.
+function Assert-ProtectedFolder([string] $Path, [hashtable] $Grants) {
+    $acl = Get-Acl -LiteralPath $Path
+    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($owner -ne 'S-1-5-32-544') {
+        throw "'$Path' is owned by $owner, not Administrators: someone else made it before this script could. Refusing to use it. Check what is in it, remove it, and rerun."
+    }
+    if (-not $acl.AreAccessRulesProtected) {
+        throw "'$Path' inherits permissions from its parent. Refusing to use it; remove it and rerun."
+    }
+    $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $seen = @{}
+    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        $sid = $rule.IdentityReference.Value
+        $expected = $Grants[$sid]
+        if ($rule.IsInherited -or $rule.AccessControlType -ne 'Allow' -or $null -eq $expected -or
+            $rule.FileSystemRights -ne [Security.AccessControl.FileSystemRights]$expected -or $rule.InheritanceFlags -ne $inherit -or
+            $rule.PropagationFlags -ne [Security.AccessControl.PropagationFlags]::None) {
+            throw "'$Path' holds an entry this script didn't make ($sid, $($rule.AccessControlType) $($rule.FileSystemRights)). Refusing to use it. Check what is in it, remove it, and rerun."
+        }
+        $seen[$sid] = $true
+    }
+    foreach ($sid in $Grants.Keys) {
+        if (-not $seen.ContainsKey($sid)) { throw "'$Path' doesn't grant $sid $($Grants[$sid]). Refusing to use it; remove it and rerun." }
     }
 }
 
@@ -642,19 +666,27 @@ if ($null -eq (Get-EntryAttributes $root)) {
 }
 Assert-TrustedKeyRoot $root
 
-# A member of HkdfGuardDeployers - the test account, under the production security model - can
-# create entries in the root, so it could have made its folder a junction to somewhere else before
-# this run. That is refused before anything is done to the folder, and icacls acts on the folder
-# named (/L), never through a link.
+# A member of HkdfGuardDeployers - the test account, or any other deployer - can create entries in
+# the root, so the folder may already exist: made by an older run, by the test account, or by
+# another deployer with an ACL of their own (which merging grants into it would keep) or as a
+# junction to somewhere else. A link is refused before anything is done; a folder owned by anyone
+# but SYSTEM, Administrators, TrustedInstaller or the test account is refused; any other is
+# deleted by handle, never following a link in it, with the test key files in it. The folder is
+# then made afresh with its descriptor in place, and checked: if someone else made it first,
+# between the deletion and the creation, the creation does nothing and the check refuses it.
 Assert-NoReparsePoint $testFolder
 $testGrants = @{ 'S-1-5-18' = 'FullControl'; 'S-1-5-32-544' = 'FullControl'; $testSid.Value = 'FullControl' }
-if ($null -eq (Get-EntryAttributes $testFolder)) {
-    New-ProtectedFolder $testFolder $testGrants
+if ($null -ne (Get-EntryAttributes $testFolder)) {
+    $owner = (Get-Acl -LiteralPath $testFolder).GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if (($TrustedSids + $testSid.Value) -notcontains $owner) {
+        throw "The test key file folder '$testFolder' already exists, owned by $owner - not SYSTEM, Administrators, TrustedInstaller or $TestAccount - so whoever made it may have given themselves access to the test key files. Refusing to use it. Check what is in it, remove it, and rerun."
+    }
+    Write-Host "Replacing $testFolder and the test key files in it..."
+    Remove-TreeWithoutFollowingLinks $testFolder
 }
-# Every run, so a folder from an older run gets the current ACL: SYSTEM, Administrators and the
-# test account, full control, inherited by what the tests create in it; nobody else anything.
-Invoke-Icacls $testFolder /L /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*$($testSid.Value):(OI)(CI)F"
-Invoke-Icacls $testFolder /L /setowner '*S-1-5-32-544'
+New-ProtectedFolder $testFolder $testGrants
+Assert-NoReparsePoint $testFolder
+Assert-ProtectedFolder $testFolder $testGrants
 Write-Host "The tests write key files in $testFolder."
 
 # Who the library trusts to own a key file and the folders above it, besides SYSTEM,

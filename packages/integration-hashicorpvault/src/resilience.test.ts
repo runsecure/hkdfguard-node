@@ -4,6 +4,7 @@ import { Agent as HttpsAgent, createServer } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
+import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
 import { KeyFileTrust } from '@runsecure/hkdfguard-securefile';
 import { capturingLogger, trustedFixtureCopy, windowsCurrentUserSid } from '@runsecure/hkdfguard-test-support';
 import { VaultRedirectError, VaultResponseError } from './client-errors.js';
@@ -119,6 +120,63 @@ describe('VaultClient retries', () => {
     for (const path of ['/v1/sys/wrapping/lookup', '/v1/sys/wrapping/wrap', '/v1/secret/data/sys/wrapping/unwrapped', '/v1/sys/wrapping/unwrap/x']) {
       assert.equal(defaultRetryPolicy(503, undefined, { method: 'PUT', path, mayHaveReachedVault: true }), true, path);
     }
+  });
+
+  // Security review L15: a read that issues a credential leaves a live one nobody holds when replayed.
+  it('retries a read that issues a credential as a write, wherever its engine is mounted', () => {
+    const reset = Object.assign(new Error('reset'), { code: 'ECONNRESET' });
+    for (const path of [
+      '/v1/database/creds/app', '/v1/aws/creds/deploy', '/v1/aws/sts/deploy', '/v1/team-db/creds/r', '/v1/ns1/ns2/db/creds/r',
+      '/v1/database/%63reds/app', '/v1/database//creds/app/', '/v1/azure/creds/r', '/v1/gcp/roleset/set1/key', '/v1/gcp/roleset/set1/token',
+      '/v1/gcp/static-account/sa/key', '/v1/gcp/impersonated-account/ia/token', '/vault/v1/consul/creds/r?x=1',
+    ]) {
+      const get = { method: 'GET', path, mayHaveReachedVault: true };
+      for (const status of [0, 500, 502, 504]) assert.equal(defaultRetryPolicy(status, undefined, get), false, `${path} ${status}`);
+      assert.equal(defaultRetryPolicy(0, reset, get), false, path);
+      // Still retried when Vault provably didn't act on it, as a write is.
+      for (const status of [412, 429, 503]) assert.equal(defaultRetryPolicy(status, undefined, get), true, `${path} ${status}`);
+      assert.equal(defaultRetryPolicy(0, reset, { ...get, mayHaveReachedVault: false }), true, path);
+    }
+    // Reads that issue nothing are retried as before - static credentials included.
+    for (const path of ['/v1/secret/data/app', '/v1/database/static-creds/app', '/v1/secret/data/credentials', '/v1/gcp/roleset/set1', '/v1/sys/health']) {
+      assert.equal(defaultRetryPolicy(502, undefined, { method: 'GET', path, mayHaveReachedVault: true }), true, path);
+    }
+  });
+
+  it('never retries the legacy cubbyhole/response read, which uses a wrapping token once', () => {
+    for (const path of ['/v1/cubbyhole/response', '/v1/ns1/cubbyhole/response/']) {
+      for (const status of [0, 429, 502, 503]) assert.equal(defaultRetryPolicy(status, undefined, { method: 'GET', path, mayHaveReachedVault: true }), false, `${path} ${status}`);
+    }
+  });
+
+  it("doesn't retry what fails before the request is sent, such as a token the protector can't decrypt", async () => {
+    let asked = 0;
+    const client = h.client({
+      token: { getToken: () => 'not a protected token' },
+      retry: { retryMax: 2, retryWaitMinMs: 1000, retryWaitMaxMs: 1000, checkRetry: (status, failure, attempt) => { asked++; return defaultRetryPolicy(status, failure, attempt); } },
+    });
+    const started = performance.now();
+    await assert.rejects(client.read('a'));
+    assert.ok(performance.now() - started < 900, 'waited for a retry');
+    assert.equal(asked, 0);
+    assert.equal(h.vault.requests.length, 0);
+  });
+
+  // Security review L16: a line break in a path was retried as a network failure, and logged raw.
+  it('refuses a path holding a control character or anything else outside printable ASCII, sending and logging nothing', async () => {
+    const { logger, entries } = capturingLogger();
+    const client = new VaultClient(h.protector, { address: h.vault.address, retry: { retryWaitMinMs: 1, retryWaitMaxMs: 1 } }, logger);
+    client.setToken(TOKEN);
+    try {
+      for (const path of ['secret/x\n2026-12-23 FORGED LINE', 'secret/x\r', 'secret/a b', 'secret/\u00e9', 'secret/\u2028', 'secret/\x7f']) {
+        await assert.rejects(client.read(path), (error: unknown) => error instanceof InvalidArgumentError && !error.message.includes('FORGED'), JSON.stringify(path));
+        await assert.rejects(client.write(path, {}), InvalidArgumentError, JSON.stringify(path));
+      }
+    } finally {
+      client.close();
+    }
+    assert.equal(h.vault.requests.length, 0);
+    assert.deepEqual(entries, []);
   });
 
   it('sends a write whose connection drops once, not three times', async () => {

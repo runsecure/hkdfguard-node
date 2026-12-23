@@ -770,6 +770,10 @@ export class VaultClient extends VaultApis {
       } catch (error) {
         deadline.check();
         if (error instanceof DeadlineExceeded || attempt >= shared.retryMax) throw error;
+        // Only the request's own failure - the connection, TLS, or the answer lost - is worth another
+        // attempt. Anything thrown before the request went out (a path or header Node refuses, a
+        // token the protector can't decrypt) would be thrown again the same way.
+        if (!REQUEST_FAILURES.has(error as object)) throw error;
         const tried: RetryAttempt = { method: request.method, path, mayHaveReachedVault: progress.connected };
         if (!shared.checkRetry(0, error, tried)) throw error;
         failure = error;
@@ -847,6 +851,7 @@ export class VaultClient extends VaultApis {
       // Kept for the request's life: an error after the response must find a listener.
       sent.on('error', (error) => {
         release();
+        if (typeof error === 'object' && error !== null) REQUEST_FAILURES.add(error);
         reject(error);
       });
       sent.end(body === undefined ? undefined : Buffer.from(body.buffer, body.byteOffset, body.length));
@@ -945,6 +950,11 @@ function checkCallbacks<T>(callbacks: readonly T[]): T[] {
   return [...callbacks];
 }
 
+// A path or URL for a log line or an error message: without its query, and with any control
+// character escaped, so a path can't start a forged log line.
 function withoutQuery(url: string): string {
-  return url.split('?', 1)[0]!;
+  return url.split('?', 1)[0]!.replace(/[\x00-\x1f\x7f-\x9f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`);
 }
+
+// The errors a request's own 'error' event gave: the only failures the retry policy is asked about.
+const REQUEST_FAILURES = new WeakSet<object>();

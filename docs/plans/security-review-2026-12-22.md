@@ -354,7 +354,7 @@ responses of the configured origin, and drop cached states after repeated 412s.
 ### L5. A superseded ephemeral key can stay decryptable for about twice the retention
 
 - [x] Fixed (2026-12-22, phase 2 of the remediation plan, `d0aba79`): the rotation records when it supersedes a key, and an unref'd timer retires it when its retention runs out (also with rotation disabled). The README sizing rule is now `ceil(retention / interval) + 2`.
-- [ ] Second review: a key superseded by a direct `KeyRing.add`, not a rotation, gets no retirement time. See [L24](#l24-a-key-superseded-by-keyringadd-is-never-retired).
+- [x] Second review: closed with L24 (2026-12-23). A key superseded by a direct `KeyRing.add`, not a rotation, gets no retirement time. See [L24](#l24-a-key-superseded-by-keyringadd-is-never-retired).
 
 **Where:** `packages/dek/src/keyring.ts`: `Rotation.retire` (372–389), called from `#rotateOnce`
 (352), driven by `setInterval` (246).
@@ -460,7 +460,7 @@ exception and in any log. Every other message in scope avoids echoing values.
 ### L9. Windows: any account that can read a trusted file can stall the event loop
 
 - [x] Fixed (2026-12-22, phase 2 of the remediation plan, `d0aba79`; not yet run on Windows): the async API opens on a worker thread (`openFileAsync`, `napi_async_work`); a path whose open timed out is refused at once with `EBUSY` for 30 seconds, in securefile itself, so both caches and every other caller get it. The README says to limit who may read the folder. The wiring is tested with a fake add-on on every platform; the C compiles with mingw-w64 (`-Wall -Wextra -Werror`).
-- [ ] Second review: the quarantine doesn't cover opens already queued, so concurrent lookups of one oplocked file each hold a thread-pool thread. See [LM6](#lm6-windows-one-oplocked-file-can-saturate-libuvs-thread-pool).
+- [x] Second review (closed with LM6): the quarantine doesn't cover opens already queued, so concurrent lookups of one oplocked file each hold a thread-pool thread. See [LM6](#lm6-windows-one-oplocked-file-can-saturate-libuvs-thread-pool).
 
 **Where:** `packages/securefile/native/hkdfguard_securefile.c:346-400` (`OPEN_TIMEOUT_MS 5000`,
 `open_for_reading`, run synchronously on the JS thread); `packages/securefile/src/trustedfile.ts:315-323`;
@@ -485,7 +485,7 @@ be limited to the service and deployers.
 ### L10. Windows: the trusted file is opened, following reparse points, before any trust check
 
 - [x] Fixed (2026-12-22, phase 2 of the remediation plan, `d0aba79`; not yet run on Windows): every folder is checked from the drive root down (attributes before permissions) before the open; the open uses `FILE_FLAG_OPEN_REPARSE_POINT` and `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, and a handle that is a reparse point or not a disk file is refused. The post-open checks stay. `windows.ts`'s claim is corrected. Any reparse point on the file is refused, including deduplicated and cloud-placeholder files, as folders already were.
-- [ ] Second review: callers still `stat` by path first, and short names are expanded before the path's form is checked. See [L21](#l21-windows-links-on-the-path-are-still-followed-before-the-trust-check).
+- [x] Second review (closed with L21): callers still `stat` by path first, and short names are expanded before the path's form is checked. See [L21](#l21-windows-links-on-the-path-are-still-followed-before-the-trust-check).
 
 **Where:** `packages/securefile/src/trustedfile.ts:228-248`. `open(addon, full)` at line 234 runs
 before `verifyFinalPath` (243), `verifyTrustedOnly` (247) and `verifyFolders` (248). The open itself
@@ -623,7 +623,7 @@ Not vulnerabilities on their own. Listed roughly by value.
     minutes".
   - Fix: charge `ceil(length / u) × iterations`, lower the caps (600k per derivation is plenty), or
     derive off-thread.
-- [x] **H2. DER memory amplification before any MAC check.** Fixed (2026-12-22, phase 3 of the remediation plan, `4eacbab`): `children` stops at 4,096 elements per container (`MAX_CHILDREN`), and `sequence()` and `only()` at their maximum; 1 MiB of NULs is refused in well under a second. **Second review:** nested constructed OCTET STRINGs and indefinite-length containers still amplify; see [L19](#l19-the-der-amplification-fix-h2-misses-two-shapes). `der.children`
+- [x] **H2. DER memory amplification before any MAC check.** Fixed (2026-12-22, phase 3 of the remediation plan, `4eacbab`): `children` stops at 4,096 elements per container (`MAX_CHILDREN`), and `sequence()` and `only()` at their maximum; 1 MiB of NULs is refused in well under a second. **Second review:** nested constructed OCTET STRINGs and indefinite-length containers still amplify; see [L19](#l19-the-der-amplification-fix-h2-misses-two-shapes). Closed with L19 (2026-12-23). `der.children`
   (`packages/abstractions/src/internal/der.ts:80-89`). A 4 MiB file of two-byte elements built about
   2.1 million elements: 2.2 s, 564 MiB heap. A 1 MiB file (the Vault limit): 630 ms, 139 MiB. Fix:
   cap the element count per container, or have `sequence()` stop at `maximum + 1`.
@@ -936,7 +936,7 @@ outputs. Correct the comment.
 
 #### LM6. Windows: one oplocked file can saturate libuv's thread pool
 
-- [ ] Fixed
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md); not yet run on Windows): `withWindowsFileAsync` runs one open per path at a time; lookups of a path whose open is in flight wait for it and then see its quarantine, so 100 lookups of an oplocked file make one open and all get `EBUSY`. Async opens across all paths are capped at two (`MAX_ASYNC_OPENS`), so at least two thread-pool threads stay free for other work. README updated. Tested with a fake add-on.
 
 **Where:** `packages/securefile/src/trustedfile.ts:256-260` (`withWindowsFileAsync`), `:268-275`
 (`beforeWindowsOpen`), `:337-352` (the quarantine); `packages/securefile/native/hkdfguard_securefile.c:506-510`;
@@ -967,7 +967,7 @@ worker, or open on a dedicated thread.
 
 #### L15. Every Vault GET is retried as replay-safe
 
-- [ ] Fixed
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)): decision D10. A read with a `creds` or `sts` segment, or a GCP `roleset`/`static-account`/`impersonated-account` `key` or `token`, is retried as a write; `cubbyhole/response` joins unwrap and rewrap as never retried. Documented on `defaultRetryPolicy`, with `checkRetry` for other engines.
 
 **Where:** `packages/integration-hashicorpvault/src/retry.ts:27-28, 63-66`.
 
@@ -994,7 +994,7 @@ and let callers pass a policy.
 
 #### L16. Control characters in a generic Vault path are retried as a network failure, and logged raw
 
-- [ ] Fixed
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)): `v1Path` refuses anything outside `\x21-\x7e`, by position. The retry loop asks the policy only about errors from the request's own `error` event, so a synchronous throw (Node refusing the request, `putProtectedToken`) is thrown at once. Paths in log lines and error messages have control characters escaped.
 
 **Where:** `packages/integration-hashicorpvault/src/sender.ts:113-125` (`v1Path` refuses only `?`,
 `#` and dot segments); `src/client.ts:765-772, 785-787`; `src/retry.ts:64`.
@@ -1019,7 +1019,7 @@ network `code`.
 
 #### L17. An empty single-segment Vault parameter is accepted
 
-- [ ] Fixed
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)): `escapeSingleSegment` refuses `''`; the generated-API test covers it. Vault's 301 itself is still unconfirmed, and doesn't matter now.
 
 **Where:** `packages/integration-hashicorpvault/src/sender.ts:77-84` (`escapeSingleSegment('')`
 returns `''`).
@@ -1042,7 +1042,7 @@ dot segments.
 
 #### L18. PKCS #1 v1.5 decryption with a provider key is refused only if Node throws
 
-- [ ] Fixed
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)): `ProviderKeySource.decrypt` refuses `pkcs1` before calling `privateDecrypt`, with the store source's message (shared as `refusePkcs1Decryption`); `decryptionRefused` stays as a second line. Tested with a provider source over a key Node would decrypt PKCS #1 v1.5 with.
 
 **Where:** `packages/options-certificate/src/loaded.ts:164-170` (`ProviderKeySource.decrypt`),
 `:445-451` (`decryptionRefused`); compare `StoreKeySource.decrypt`, `:42-46`.
@@ -1069,7 +1069,7 @@ for an application that exposes `decrypt(…, { padding: RSA_PKCS1_PADDING })` r
 
 #### L19. The DER amplification fix (H2) misses two shapes
 
-- [ ] Fixed
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)): `octets` measures then copies its segments straight from the source (no `Buffer` per segment), at most 65,536 across all levels; `readAt`'s indefinite-length loop refuses past `MAX_CHILDREN`, and one `read()` or `children()` call walks at most 65,536 elements, shared across nested indefinite lengths. Both of the review's shapes, at 4 MiB and 1 MiB, are refused in well under 200 ms. The total is 65,536 rather than the plan's 4,096 so that 1 KiB segments of a 4 MiB file still read.
 
 **Where:** `packages/abstractions/src/internal/der.ts:182-200` (`octets`, `collect`) and `:53-61`
 (`readAt`, indefinite lengths). Reached from `pkcs12.ts:200`, before `verifyMac`.
@@ -1108,7 +1108,7 @@ both shapes.
 
 #### L20. `Thumbprint` on a trust-only file pins only the first certificate
 
-- [ ] Fixed or documented
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)): decision D11. With `Thumbprint` and no key, the loader drops the rest of the file, so `chain` is empty and `createSecureContext` trusts only the pinned certificate; the README says so. Tested with a TLS handshake. The .NET loader returns a single certificate, so there is no difference to record there.
 
 **Where:** `packages/options-certificate/src/loader.ts:143`; `src/loaded.ts:347-350, 390`;
 `README.md:71-75`.
@@ -1125,7 +1125,7 @@ the rest of the file is trusted too.
 
 #### L21. Windows: links on the path are still followed before the trust check
 
-- [ ] Fixed
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md); not yet run on Windows): `fullPath()` checks the path's form (a UNC path is refused without a drive-type call) before and after expanding short names. The pre-open walk stops at a missing folder with `ENOENT` and nothing is opened. New `verifyTrustedLocationSync(path, trust, kind)` runs the add-on's folder walk (and, for a file, its attribute check) without following links; `JsonSecretsFileReadOnlyCache` (constructor and every `signatureOf`), `FilePerSecretCache` and the Vault CA directory call it before any Node `fs` call on the path. Tested with a fake add-on.
 
 L10's fix promises that a symbolic link or a junction to `\\host\share` on the path is refused with
 no SMB connection. Three places break that:
@@ -1158,7 +1158,7 @@ names.
 
 #### L22. The pipeline's output-folder check can be passed through a symbolic link above the folder
 
-- [ ] Fixed
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)): on Linux and macOS `prepareFolder` walks from `/` with `lstat`, creating a missing folder only after its parent passes; a link above the folder must be owned by root or this account, and its `realpath` is checked from `/` down. The docstring and comment are corrected. Tested on macOS, and as root in a Debian container (`protected_symlinks=1`), where a link `lchown`ed to uid 1 is refused.
 
 **Where:** `packages/pipeline/src/writer.ts:544-572` (`prepareFolder`, `checkFolderStatus`);
 `:204-205` (docstring).
@@ -1207,7 +1207,7 @@ rule". The public docstring at 204-205 still says "Only the folder itself is che
 
 #### L23. FUSE: an attacker-mounted filesystem passes the trusted-file checks
 
-- [ ] Fixed or accepted
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md); not yet run against a real user FUSE mount): decision D12. `verifyLocalFilesystem` refuses, with `EPERM`, the file or any folder above it whose `statfs` type is FUSE unless its mount (found in `/proc/self/mountinfo` by `st_dev` and the longest mount point) has `user_id=0`; a mount that can't be found is refused. Tested with mountinfo fixtures, and against the real mountinfo in a Debian container. The `lstat` hang isn't closed: `resolveTrusted`'s walk runs before the filesystem check, so a user FUSE daemon that never answers can still stall it; the README says to keep trusted files off FUSE you don't control.
 
 **Where:** `packages/securefile/src/unix.ts:284-287` (FUSE isn't in `NETWORK_FILESYSTEMS`);
 `src/trustedfile.ts:457-465`.
@@ -1237,7 +1237,7 @@ point to be the user's own.
 
 #### L24. A key superseded by `KeyRing.add` is never retired
 
-- [ ] Fixed
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)): `KeyRing.add` calls `Rotation.superseded(previous, now)` when it supersedes a version, which stamps an ephemeral one and schedules its retirement; tested with scheduled rotation disabled.
 
 **Where:** `packages/dek/src/keyring.ts:91` (`KeyRing.add`), `:351` and `:394-398`.
 
@@ -1308,7 +1308,7 @@ hold provisioned test keys.
 
 #### L27. Windows test provisioning merges into a pre-existing test folder's ACL
 
-- [ ] Fixed
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md); not yet run on Windows): an existing test folder owned by anyone but SYSTEM, Administrators, TrustedInstaller or the test account is refused. Any other existing folder is deleted by handle, without following links, and made again with `New-ProtectedFolder`. The result is then checked: owned by Administrators, no inherited ACEs, and exactly the three grants. Nothing is merged with `icacls` any more. `Set-Acl` and `icacls /reset /T` weren't used because they act through a path and could follow a link the test account planted. The header now matches. The script parses in PowerShell 7.
 
 **Where:** `packages/native-interop/scripts/provision-windows-test-key.ps1:651-657`.
 

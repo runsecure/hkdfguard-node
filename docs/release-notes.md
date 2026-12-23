@@ -168,6 +168,22 @@ unchanged; the repository's compatibility corpora check it.
   are now refused, by `VaultClient`, the secret cache and the pipeline writer. Skip verification
   with `tls.insecureSkipVerify`, which warns. The agent is checked again before every request, so
   changing its options afterwards fails requests rather than weakening them.
+- **Vault: a read that issues a credential isn't replayed.** A GET of `<engine>/creds/<role>`,
+  `aws/sts/<role>`, or a Google Cloud roleset, static-account or impersonated-account `key` or
+  `token`, issues a new credential and lease each time, so a replay after a lost answer, 500, 502
+  or 504 left live credentials nobody held. These reads are now retried as writes are, only when
+  Vault provably didn't act on them; the segments are matched under any mount path. The legacy
+  `cubbyhole/response` read, which uses a wrapping token once, is never retried, as unwrap isn't.
+  Other dynamic-secret paths need a `checkRetry` of your own.
+- **Vault: a path must be printable ASCII, and only a request's own failure is retried.** A line
+  break in a generic `read`, `write`, `list` or `delete` path was refused by Node only as the
+  request was made, then retried as a network failure and logged raw. Such a path is now refused
+  before anything is sent: percent-encode spaces, control characters and non-ASCII. A failure
+  before the request goes out, such as a token the protector can't decrypt, is no longer retried,
+  and paths in log lines and errors have control characters escaped.
+- **Vault: an empty name is refused.** A generated method's single-segment parameter, such as
+  `transitRotateKey('')`, built `transit/keys//rotate`, which Go's router can redirect to the
+  sibling `transit/keys/rotate`.
 - **Azure Key Vault: a value in a failed response no longer reaches an error.** The cache and the
   writer took the secret out of a 200 response only. Any other answer went to `SecretClient` as it
   was, and its error, which logs and error reporters print, carried the body: a hostile or
@@ -260,6 +276,21 @@ unchanged; the repository's compatibility corpora check it.
   to exactly the bytes given. A certificate file (`File.Path` in PEM format, or
   `Linux.CertificateFile`) is also told apart as DER by its first byte, not by searching it for
   `-----BEGIN`, which read such a DER file as the hidden certificate.
+- **A provider key refuses PKCS #1 v1.5 decryption itself.** With a `tpm2` or `pkcs11` provider key,
+  the refusal was left to Node's implicit-rejection check, which a provider that ignores the
+  parameter, or `--security-revert=CVE-2023-46809`, gets past; the TPM or token then answered bad
+  padding with an error of its own, Bleichenbacher's oracle. It is now refused before the key sees
+  the ciphertext, as a Windows or macOS store key already was. Decrypt with OAEP.
+- **A pinned trust-only certificate is trusted alone.** With `Thumbprint` and no private key, the
+  pin was checked against the file's first certificate, but `createSecureContext` trusted every
+  certificate in the PEM bundle or PKCS#12 file. The rest of the file is now dropped (`chain` is
+  empty), as the README already said.
+- **BER constructed strings and indefinite lengths are bounded in total.** A PKCS#12 file of nested
+  constructed OCTET STRINGs, or of empty elements under indefinite lengths, kept every container
+  under the 4,096-element cap and still cost tens of megabytes or seconds of CPU before the MAC was
+  checked. A constructed string now joins at most 65,536 segments across all its levels, without
+  a buffer per segment; one read walks at most 65,536 elements; and an indefinite length is held to
+  4,096 elements as it is read.
 - **A Vault name can no longer reach a sibling endpoint.** A generated method escaped a `/` in a
   path parameter as `%2F`, which Vault decodes back before routing, so
   `transitCreateKey('victim/rotate', {})` rotated the key `victim`. A parameter that names one item
@@ -274,13 +305,17 @@ unchanged; the repository's compatibility corpora check it.
   a rotation, and the rotation after a key's supersession could miss its retention by milliseconds,
   so with the defaults a key could stay decryptable, and its native session open, for 48 hours
   instead of 24. With scheduled rotation disabled it was never retired. Now a timer retires it on
-  time. The `max_wrapped_sessions` sizing rule, which was one short, is corrected.
+  time, whether a rotation or your own `KeyRing.add` superseded it. The `max_wrapped_sessions`
+  sizing rule, which was one short, is corrected.
 - **On Windows, a held-up trusted-file open no longer stalls the process.** Any account that may
   read a trusted file can take an opportunistic lock on it, and the open then waited up to five
   seconds on the JavaScript thread, on every lookup. `readTrustedFile` and `readTrustedFileWith`
   now open on a worker thread, and a path whose open timed out is refused with `EBUSY` for 30
-  seconds without waiting again. `readTrustedFileSync` still opens on the calling thread. Limit who
-  may read a trusted file's folder to the service and its deployers.
+  seconds without waiting again. Only one open of a path runs at a time: lookups that arrive while
+  it's in flight wait for it and are refused at once if it timed out, and at most two opens across all paths hold a
+  thread-pool thread, so an oplocked file can't stall DNS, file or crypto work.
+  `readTrustedFileSync` still opens on the calling thread. Limit who may read a trusted file's
+  folder to the service and its deployers.
 - **On Windows, nothing on a trusted file's path is followed before it's checked.** The file was
   opened, following any link, before its folders were checked, so a link on the path to
   `\\host\share` made the service authenticate to that server even though the read was then
@@ -288,10 +323,19 @@ unchanged; the repository's compatibility corpora check it.
   link in its last component opened as the link and refused (as is a pipe or a device), and a pipe
   reached anyway can only identify the process. A trusted file that is any reparse point,
   including a deduplicated or cloud-placeholder file, is now refused, as its folders already were.
+  A path's form is checked before short names are expanded, so a UNC path is refused without being
+  contacted; a missing folder on the path ends the read with `ENOENT` before anything is opened; and
+  the JSON secrets file cache, the file-per-secret cache and the Vault CA directory check the path
+  with the new `verifyTrustedLocationSync` before Node's `fs` touches it.
 - **The Linux native loader refuses a bare-name `LD_AUDIT` entry.** An audit module named without
   a path was found by the linker's own search and never checked: unlike a preloaded object, it lives
   in a namespace the post-load check can't see. Such an entry is now refused with `UntrustedError`;
   name the module by its full path, which is checked as before.
+- **Trusted files aren't read from FUSE that an ordinary user mounted.** A FUSE daemon answers
+  every check, so one an account ran over its own folder on the path could report attacker-written
+  files as root's. On Linux, a file or folder on FUSE is now refused with `KeyFileError` `EPERM`
+  unless its mount's `user_id`, in `/proc/self/mountinfo`, is 0. Root's FUSE, such as a rootless
+  container's own filesystems, is still accepted.
 - **Trusted files aren't read from 9P, VirtualBox shared folders or kAFS.** These hold files whose
   write access the host or server decides, not the owner, mode and ACL the checks read. WSL2's
   `/mnt/c` is 9P. They join NFS, SMB and the others already refused.
@@ -364,7 +408,11 @@ unchanged; the repository's compatibility corpora check it.
 - **`decrypt` zeroes its result on every failure**, in the managed and native providers, as
   `CryptoProvider` says; the native provider also refuses a plaintext that overlaps its value
   buffer. `ProtectedCache` zeroes the plaintext when the name isn't a string.
-- **The pipeline writes only into a folder no group can write, under folders that are too.**
+- **The pipeline writes only into a folder no group can write, under folders that are too.** The
+  folders above are walked from the root down without following links: a symbolic link among them
+  must belong to root or the writing account, which another account's, planted under `/tmp` say,
+  could re-point after the check; and the folders a link leads to are checked as well. A missing
+  folder is created only once the one above it has passed.
 - **Google Secret Manager payloads must carry their CRC32C.** A payload without one was taken
   unchecked; it is now refused. A version added by a client that sent no checksum must be added again.
 - **`COM0`, `LPT0` and the superscript `COM¹`-`LPT³` are refused** as `FilePerSecretCache` names.

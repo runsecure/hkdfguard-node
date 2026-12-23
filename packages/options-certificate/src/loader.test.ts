@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { constants, createHash, publicEncrypt, verify, X509Certificate } from 'node:crypto';
+import { constants, createHash, generateKeyPairSync, publicEncrypt, verify, X509Certificate } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -13,6 +13,8 @@ import {
   InvalidCertificateOptionsError, KeyFileError, KeyFileTrust, NativeProviderRequiredError, NoPasswordSourceError, NoPrivateKeyError, PasswordNotFoundError,
   UnsupportedCertificateError, WrongPasswordError, type CertificateOptions,
 } from './index.js';
+import type { Decryption } from './keys.js';
+import { ProviderKeySource } from './loaded.js';
 
 // Where the files the tests write go: a folder readTrustedFile trusts, or none, with the file tests skipped.
 const { directory, skip, cleanUp } = trustedDirectory('hkdfguard-certificate-test-');
@@ -78,6 +80,19 @@ describe('CertificateOptionsLoader from a store', () => {
     const sha1 = publicEncrypt(loaded.publicKey, Buffer.from('secret'));
     assert.equal((await loaded.decrypt(sha1)).toString(), 'secret');
     await loaded.close();
+  });
+
+  // Security review L18: the provider key source left the refusal to Node's implicit-rejection check,
+  // which a provider ignoring the parameter, or --security-revert=CVE-2023-46809, gets past. Here the
+  // source is over a key Node can decrypt PKCS #1 v1.5 with, as such a provider would let it.
+  it('refuses RSA PKCS #1 v1.5 decryption with a provider key itself, before the key sees the ciphertext', async () => {
+    const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const source = new ProviderKeySource('tpm2', privateKey, Buffer.from('-----BEGIN TSS2 PRIVATE KEY-----\n-----END TSS2 PRIVATE KEY-----\n'));
+    const pkcs1 = publicEncrypt({ key: publicKey, padding: constants.RSA_PKCS1_PADDING }, Buffer.from('secret'));
+    await assert.rejects(source.decrypt(pkcs1, { scheme: 'pkcs1', hash: 'sha256', label: Buffer.alloc(0) } satisfies Decryption),
+      (e: unknown) => e instanceof UnsupportedCertificateError && /provider 'tpm2'/.test((e as Error).message) && /Bleichenbacher/.test((e as Error).message));
+    const oaep = publicEncrypt({ key: publicKey, oaepHash: 'sha256' }, Buffer.from('secret'));
+    assert.equal((await source.decrypt(oaep, { scheme: 'oaep', hash: 'sha256', label: Buffer.alloc(0) } satisfies Decryption)).toString(), 'secret');
   });
 
   it('refuses RSA PKCS #1 v1.5 decryption with a store key, before the store sees the ciphertext', async () => {

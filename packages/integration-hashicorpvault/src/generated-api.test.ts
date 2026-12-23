@@ -27,7 +27,7 @@ describe('the generated API', () => {
   // sibling endpoint - 'victim/rotate' rotated the key 'victim'.
   it("refuses a '/' in a name that is one path segment, sending nothing and never quoting it", async () => {
     const client = h.client();
-    for (const name of ['victim/rotate', 'victim/config', 'victim%2Frotate', 'victim%2frotate', '/']) {
+    for (const name of ['victim/rotate', 'victim/config', 'victim%2Frotate', 'victim%2frotate', '/', '']) {
       await assert.rejects(client.secrets.transitCreateKey(name, {}),
         (error: unknown) => error instanceof InvalidArgumentError && error.message.includes('name') && !error.message.includes('victim'), name);
       await assert.rejects(client.secrets.transitRotateKey(name, {}), InvalidArgumentError, name);
@@ -42,6 +42,8 @@ describe('the generated API', () => {
     assert.equal(escapeSingleSegment('my key', 'name'), escapePathSegment('my key'));
     assert.throws(() => escapeSingleSegment('a/b', 'name'), InvalidArgumentError);
     assert.throws(() => escapeSingleSegment('..', 'name'), InvalidArgumentError);
+    // Security review L17: transit/keys//rotate would be redirected to transit/keys/rotate.
+    assert.throws(() => escapeSingleSegment('', 'name'), (error: unknown) => error instanceof InvalidArgumentError && /empty/.test(error.message));
     assert.throws(() => escapeSingleSegment({} as never, 'name'), TypeError);
   });
 

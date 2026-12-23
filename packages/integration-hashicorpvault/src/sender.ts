@@ -72,11 +72,14 @@ export function escapePathSegment(value: string | number | boolean): string {
  * the key name `victim/rotate` would rotate the key `victim`. The value isn't quoted in the error.
  * @param parameter the placeholder's name, for the error
  * @throws TypeError value isn't a string, number or boolean
- * @throws InvalidArgumentError value holds '/' or '%2F', or is a '.' or '..' segment
+ * An empty value is refused too: it would leave an empty segment (`transit/keys//rotate`), which Go's
+ * router redirects to the cleaned path - a sibling endpoint (`transit/keys/rotate`).
+ * @throws InvalidArgumentError value is empty, holds '/' or '%2F', or is a '.' or '..' segment
  */
 export function escapeSingleSegment(value: string | number | boolean, parameter: string): string {
   if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') throw new TypeError('A path parameter must be a string.');
   const text = String(value);
+  if (text === '') throw new InvalidArgumentError(`The path parameter ${parameter} names one item, so it may not be empty.`);
   if (text.includes('/') || /%2f/i.test(text)) {
     throw new InvalidArgumentError(`The path parameter ${parameter} names one item, so it may not hold a '/' (or '%2F'); validate names before passing them to the client.`);
   }
@@ -107,11 +110,19 @@ export function queryString(query: Query | undefined): string {
  * `path` under /v1/, whether or not it starts with "/", "v1/" or "/v1/" already. It is sent as it is,
  * so it may hold no '?' or '#' - query parameters go in VaultRequestOptions.queryParameters, where
  * they are escaped - and, decoded as Vault decodes it, no "." or ".." segment.
+ * Nor anything outside printable ASCII - a space, a control character such as a line break, or a
+ * non-ASCII letter - which Node either refuses only as the request is made or sends as Latin-1, and
+ * which would otherwise reach logs as it is: percent-encode it.
  * @throws TypeError path isn't a string
- * @throws InvalidArgumentError path holds '?', '#', or a dot segment
+ * @throws InvalidArgumentError path holds '?', '#', a dot segment, or a character outside '!'-'~'
  */
 export function v1Path(path: string): string {
   if (typeof path !== 'string') throw new TypeError('path must be a string.');
+  const unprintable = path.search(/[^\x21-\x7e]/);
+  if (unprintable >= 0) {
+    throw new InvalidArgumentError(`The path (${path.length} characters) holds a character that isn't printable ASCII, at position ${unprintable}: `
+      + 'percent-encode it.');
+  }
   if (path.includes('?') || path.includes('#')) {
     throw new InvalidArgumentError(`The path (${path.length} characters) holds a '?' or '#': give query parameters as VaultRequestOptions.queryParameters.`);
   }

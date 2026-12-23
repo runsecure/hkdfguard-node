@@ -73,6 +73,9 @@ hex digits) or SHA-256 (64) thumbprint, case, spaces, `:` and `-` ignored - take
 certificate: from a store it chooses it, and `Subject` may then be left out; from a file or a Linux
 provider, a certificate that isn't the one pinned is refused with `CertificateNotFoundError`. A
 certificate must meet every pin given. A thumbprint pin means a renewal needs a configuration change.
+Loaded without its key, a pinned certificate is trusted alone: the other certificates in its PEM
+bundle or PKCS#12 file are dropped (`chain` is empty), so `createSecureContext` trusts only the one
+the thumbprint names.
 
 ```json
 "Certificate": {

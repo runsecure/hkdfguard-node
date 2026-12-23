@@ -10,7 +10,7 @@ import { KeyFileError } from './errors.js';
 import { KeyFileTrust } from './trust.js';
 import { unixAddon, type MacAclEntry, type UnixAddon } from './native.js';
 import {
-  aclWriters, MAC_WRITE_RIGHTS, macAclWriters, MAX_SYMBOLIC_LINKS, NETWORK_FILESYSTEMS, parentOf, posixAclWriters, resolveTrusted, verifyLocalFilesystem,
+  aclWriters, FUSE, fuseMountOf, fuseMountOwner, MAC_WRITE_RIGHTS, macAclWriters, MAX_SYMBOLIC_LINKS, mountFromProc, NETWORK_FILESYSTEMS, parentOf, parseMountinfo, posixAclWriters, resolveTrusted, verifyLocalFilesystem,
   verifyLocalMount,
   type AclWriter, type UnixFileStatus,
 } from './unix.js';
@@ -318,8 +318,74 @@ describe('verifyLocalFilesystem', () => {
     const seen: string[] = [];
     verifyLocalFilesystem(KEY_FILE, KEY_FILE, (path) => { seen.push(path); return EXT4; });
     assert.deepEqual(seen, [KEY_FILE, '/etc/hkdfguard/keys', '/etc/hkdfguard', '/etc', '/']);
-    // tmpfs, overlayfs and FUSE - a container's own filesystems - aren't refused.
-    for (const type of [0x01021994, 0x794c7630, 0x65735546]) verifyLocalFilesystem(KEY_FILE, KEY_FILE, () => type);
+    // tmpfs, overlayfs and FUSE that root mounted - a container's own filesystems - aren't refused.
+    const rootFuse = { device: '0:46', mountPoint: '/', fstype: 'fuse.fuse-overlayfs', superOptions: 'rw,user_id=0,group_id=0' };
+    for (const type of [0x01021994, 0x794c7630, FUSE]) verifyLocalFilesystem(KEY_FILE, KEY_FILE, () => type, () => rootFuse);
+  });
+
+  it('refuses FUSE that root did not mount', () => {
+    const fuseAt = (types: Record<string, number>) => (path: string) => types[path] ?? EXT4;
+    const mount = (superOptions: string, fstype = 'fuse.sshfs') => () => ({ device: '0:47', mountPoint: '/etc/hkdfguard', fstype, superOptions });
+    const onFuse = fuseAt({ [KEY_FILE]: FUSE, '/etc/hkdfguard/keys': FUSE, '/etc/hkdfguard': FUSE });
+    refused(() => verifyLocalFilesystem(KEY_FILE, KEY_FILE, onFuse, mount('rw,user_id=1000,group_id=1000,allow_other')),
+      'EPERM', `'${KEY_FILE}' is on a FUSE filesystem (fuse.sshfs) that user id 1000 mounted`, 'root mounted');
+    // A folder above the file on user FUSE is refused as well.
+    refused(() => verifyLocalFilesystem(KEY_FILE, KEY_FILE, fuseAt({ '/etc/hkdfguard': FUSE }), mount('rw,user_id=1000')),
+      'EPERM', "'/etc/hkdfguard' is on a FUSE filesystem");
+    refused(() => verifyLocalFilesystem(KEY_FILE, KEY_FILE, onFuse, mount('rw,group_id=0')), 'EPERM', 'an unknown account mounted');
+    refused(() => verifyLocalFilesystem(KEY_FILE, KEY_FILE, onFuse, mount('rw,user_id=0', 'ext4')), 'EPERM', "wasn't found");
+    refused(() => verifyLocalFilesystem(KEY_FILE, KEY_FILE, onFuse, () => undefined), 'EPERM', "wasn't found");
+    refused(() => verifyLocalFilesystem(KEY_FILE, KEY_FILE, onFuse, () => { throw Object.assign(new Error('gone'), { code: 'ENOENT' }); }),
+      'EPERM', "couldn't be read from /proc/self/mountinfo (ENOENT)");
+    // Root's FUSE all the way up passes, and every FUSE folder is checked.
+    const asked: string[] = [];
+    verifyLocalFilesystem(KEY_FILE, KEY_FILE, onFuse, (item) => { asked.push(item); return mount('rw,user_id=0,group_id=0')(); });
+    assert.deepEqual(asked, [KEY_FILE, '/etc/hkdfguard/keys', '/etc/hkdfguard']);
+  });
+
+  const MOUNTINFO = [
+    '22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw,errors=remount-ro',
+    '40 22 0:45 / /run/user/1000/doc rw,nosuid,nodev,relatime shared:20 - fuse.portal portal rw,user_id=1000,group_id=1000',
+    '41 22 0:46 / /srv/root\\040fuse rw,relatime - fuse.sshfs root@host:/ rw,user_id=0,group_id=0,allow_other',
+    '42 22 0:47 / /etc/hkdfguard rw shared:30 master:2 - fuse.sshfs me@host:/ rw,user_id=1000,group_id=1000,allow_other',
+    '43 42 0:48 / /etc/hkdfguard rw - fuseblk /dev/sdb1 rw,user_id=0,group_id=0',
+    'not a mountinfo line',
+    '',
+  ].join('\n');
+
+  it('parses each line, undoing octal escapes and skipping optional fields', () => {
+    const mounts = parseMountinfo(MOUNTINFO);
+    assert.equal(mounts.length, 5);
+    assert.deepEqual(mounts[0], { device: '8:1', mountPoint: '/', fstype: 'ext4', superOptions: 'rw,errors=remount-ro' });
+    assert.equal(mounts[2]!.mountPoint, '/srv/root fuse');
+    assert.deepEqual(mounts[3], { device: '0:47', mountPoint: '/etc/hkdfguard', fstype: 'fuse.sshfs', superOptions: 'rw,user_id=1000,group_id=1000,allow_other' });
+  });
+
+  it('finds the mount holding a path by device and longest mount point, the last mounted winning', () => {
+    const mounts = parseMountinfo(MOUNTINFO);
+    assert.equal(fuseMountOf(mounts, '/etc/passwd', '8:1')?.fstype, 'ext4');
+    assert.equal(fuseMountOf(mounts, '/run/user/1000/doc/x', '0:45')?.fstype, 'fuse.portal');
+    assert.equal(fuseMountOf(mounts, '/srv/root fuse/key', '0:46')?.superOptions, 'rw,user_id=0,group_id=0,allow_other');
+    // Mounted over: each device finds its own mount.
+    assert.equal(fuseMountOf(mounts, '/etc/hkdfguard/keys/k', '0:48')?.fstype, 'fuseblk');
+    assert.equal(fuseMountOf(mounts, '/etc/hkdfguard/keys/k', '0:47')?.fstype, 'fuse.sshfs');
+    // A sibling whose name only starts with the mount point isn't on it.
+    assert.equal(fuseMountOf(mounts, '/etc/hkdfguardx/k', '0:47'), undefined);
+    assert.equal(fuseMountOf(mounts, '/etc/passwd', '9:9'), undefined);
+  });
+
+  it("reads the owner from user_id=", () => {
+    const owner = (superOptions: string) => fuseMountOwner({ device: '0:1', mountPoint: '/', fstype: 'fuse', superOptions });
+    assert.equal(owner('rw,user_id=0,group_id=0'), 0);
+    assert.equal(owner('rw,user_id=1000,group_id=1000'), 1000);
+    assert.equal(owner('rw,group_id=0'), undefined);
+    assert.equal(owner('rw,user_id=,group_id=0'), undefined);
+    assert.equal(owner('rw,user_id=0x0'), undefined);
+  });
+
+  it('finds the real mounts of / and /proc on Linux', { skip: process.platform !== 'linux' }, () => {
+    assert.ok(mountFromProc('/'));
+    assert.equal(mountFromProc('/proc/self')?.fstype, 'proc');
   });
 
   it('refuses a file, or a folder above it, on a network filesystem', () => {

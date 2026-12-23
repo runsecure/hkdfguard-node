@@ -4,7 +4,7 @@ import {
   aeadMaxPlaintextLength, cacheMatchKey, configurationAad, InvalidArgumentError, wipe, type EncryptedFormatProvider, type KeyRing, type KeyTrackingValue, type ProtectedReadOnlyCache,
 } from '@runsecure/hkdfguard-abstractions';
 import { AttributeNames, CacheMetrics, HkdfGuardLog, HkdfGuardTelemetry, Results, SpanNames, type Logger } from '@runsecure/hkdfguard-diagnostics';
-import { KeyFileError, KeyFileTrust, readTrustedFile } from '@runsecure/hkdfguard-securefile';
+import { KeyFileError, KeyFileTrust, readTrustedFile, verifyTrustedLocationSync } from '@runsecure/hkdfguard-securefile';
 
 const MAX_NAME_LENGTH = 255;
 
@@ -112,6 +112,9 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
     if (formatProvider === undefined || formatProvider === null) throw new TypeError('formatProvider must not be undefined.');
 
     this.folderPath = resolve(folderPath);
+    // On Windows the folder and those above it first, so the stat can't follow a link someone planted
+    // to a server (security review L21).
+    verifyTrustedLocationSync(this.folderPath, trust, 'folder');
     if (statSync(this.folderPath, { throwIfNoEntry: false })?.isDirectory() !== true) {
       throw new KeyFileError('ENOENT', this.folderPath, `The secrets folder '${this.folderPath}' doesn't exist.`);
     }

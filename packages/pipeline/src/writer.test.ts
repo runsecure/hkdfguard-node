@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lchown, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -380,6 +380,38 @@ describe('SecretPipelineWriter writing files', () => {
     await chmod(shared, 0o700);
     await writer.writeProtectedSecretFiles(below);
     assert.deepEqual(await readdir(below), ['item']);
+  });
+
+  // Security review L22: the folders above were walked by their spelling and stat'd through links, so
+  // a link's own owner, and the folders its target sits under, were never checked.
+  it("checks the folders a link above the output folder leads to, not only the link's spelling", { skip: process.platform === 'win32' && 'Windows has no modes.' }, async (t) => {
+    const { parent, writer } = await setUp(t);
+    const shared = join(parent, 'shared');
+    await mkdir(join(shared, 'target'), { recursive: true, mode: 0o700 });
+    await chmod(shared, 0o770);
+    const link = join(parent, 'out');
+    if (!await symlinkOrSkip(t, join(shared, 'target'), link, 'dir')) return;
+    // The link is this account's, but where it leads is under a folder its group can write.
+    await assert.rejects(writer.writeProtectedSecretFiles(join(link, 'secrets')),
+      (e: unknown) => e instanceof InvalidArgumentError && /can be written by its group/.test(e.message) && e.message.includes('shared'));
+    assert.deepEqual(await readdir(join(shared, 'target')), []);
+
+    // Once that folder is closed, the link is followed, and the missing folders made beneath it.
+    await chmod(shared, 0o700);
+    await writer.writeProtectedSecretFiles(join(link, 'a', 'b', 'secrets'));
+    assert.deepEqual(await readdir(join(shared, 'target', 'a', 'b', 'secrets')), ['item']);
+  });
+
+  it('refuses a link above the output folder that another account owns', { skip: (process.platform === 'win32' || process.getuid?.() !== 0) && 'Needs root, to give a link to another account.' }, async (t) => {
+    const { parent, writer } = await setUp(t);
+    const target = join(parent, 'target');
+    await mkdir(target, { mode: 0o700 });
+    const link = join(parent, 'out');
+    await symlink(target, link, 'dir');
+    await lchown(link, 1, 1);
+    await assert.rejects(writer.writeProtectedSecretFiles(join(link, 'secrets')),
+      (e: unknown) => e instanceof InvalidArgumentError && /symbolic link another account owns \(user id 1\)/.test(e.message));
+    assert.deepEqual(await readdir(target), []);
   });
 
   it('writes the JSON file into place by rename, replacing a link, leaving no temporary file', async (t) => {

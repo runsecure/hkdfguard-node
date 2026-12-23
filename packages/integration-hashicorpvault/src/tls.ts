@@ -3,7 +3,7 @@ import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createSecureContext, type SecureContext } from 'node:tls';
 import { InvalidArgumentError, wipe, type DataProtector } from '@runsecure/hkdfguard-abstractions';
-import { FILE_TOO_LARGE, KeyFileError, KeyFileTrust, readTrustedFileSync } from '@runsecure/hkdfguard-securefile';
+import { FILE_TOO_LARGE, KeyFileError, KeyFileTrust, readTrustedFileSync, verifyTrustedLocationSync } from '@runsecure/hkdfguard-securefile';
 import { MAX_KEY_STORE_LENGTH, readPkcs12, type Pkcs12Certificate, type Pkcs12Key } from './pkcs12.js';
 
 /**
@@ -256,9 +256,13 @@ function serverCertificates(tls: VaultTlsOptions): string[] | undefined {
     const directory = tls.serverCertificateDirectory;
     let names: string[];
     try {
+      // On Windows the folder and those above it first: only then are its entries listed and stat'd,
+      // which follows links - none of which an untrusted account can have made (security review L21).
+      verifyTrustedLocationSync(directory, trust, 'folder');
       names = readdirSync(directory).sort(byCodeUnits);
     } catch (error) {
-      throw new InvalidArgumentError(`The server CA certificate directory '${directory}' can't be read: ${(error as NodeJS.ErrnoException).code ?? error}.`);
+      const why = error instanceof KeyFileError ? `${error.code} - ${error.message}` : String((error as NodeJS.ErrnoException).code ?? error);
+      throw new InvalidArgumentError(`The server CA certificate directory '${directory}' can't be read: ${why}.`);
     }
     const certificates: string[] = [];
     for (const name of names) {

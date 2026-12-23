@@ -1,4 +1,4 @@
-import { lstatSync, readlinkSync, statfsSync } from 'node:fs';
+import { lstatSync, readFileSync, readlinkSync, statfsSync, statSync } from 'node:fs';
 import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
 import { KeyFileError } from './errors.js';
 import { unixAddon, type MacAclEntry, type MountedFilesystem, type UnixAddon } from './native.js';
@@ -279,7 +279,7 @@ export function readLink(path: string): string | undefined {
  * lstat and the POSIX ACL show, so an account the checks never see could write there. (Windows
  * refuses every drive but a local fixed one for the same reason.) A filesystem that keeps POSIX
  * permissions and ACLs itself - CephFS, Lustre - and FUSE, which a rootless container's own root can
- * be, aren't among them.
+ * be, aren't among them; but FUSE is only accepted when root mounted it (see {@link FUSE}).
  */
 export const NETWORK_FILESYSTEMS: ReadonlyMap<number, string> = new Map([
   [0x6969, 'NFS'], [0xff534d42, 'CIFS (SMB)'], [0xfe534d42, 'SMB2'], [0x517b, 'SMB'], [0x564c, 'NCP'], [0x5346414f, 'AFS'],
@@ -287,16 +287,107 @@ export const NETWORK_FILESYSTEMS: ReadonlyMap<number, string> = new Map([
 ]);
 
 /**
+ * statfs's f_type for FUSE. A FUSE filesystem's daemon answers every lstat, ACL read and open, so it
+ * decides what the checks see: a daemon an ordinary user runs can report its files as root's, mode
+ * 0644. FUSE is accepted only where root mounted it - the mount's user_id, in /proc/self/mountinfo,
+ * is 0 - as a rootless container's own filesystems are.
+ */
+export const FUSE = 0x65735546;
+
+/** One line of /proc/self/mountinfo: the parts {@link fuseMountOf} needs. */
+export interface MountEntry {
+  /** st_dev of the mount's files, as "major:minor". */
+  readonly device: string;
+  /** Where it is mounted, with the kernel's octal escapes undone. */
+  readonly mountPoint: string;
+  /** The filesystem type, such as "fuse.sshfs". */
+  readonly fstype: string;
+  /** The superblock's options, such as "rw,user_id=1000,group_id=1000". */
+  readonly superOptions: string;
+}
+
+/**
+ * Parses /proc/self/mountinfo: "id parent major:minor root mount-point options [optional...] -
+ * fstype source super-options" per line (proc(5)). A line not of that form is skipped.
+ */
+export function parseMountinfo(text: string): MountEntry[] {
+  const mounts: MountEntry[] = [];
+  for (const line of text.split('\n')) {
+    const fields = line.split(' ');
+    const separator = fields.indexOf('-', 6);
+    if (fields.length < 7 || separator < 0 || fields.length < separator + 4) continue;
+    mounts.push({
+      device: fields[2]!,
+      mountPoint: fields[4]!.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8))),
+      fstype: fields[separator + 1]!,
+      superOptions: fields[separator + 3]!,
+    });
+  }
+  return mounts;
+}
+
+/**
+ * The mount `path` (with every link resolved) is on: of the mounts whose files have the device
+ * `device` ("major:minor", from st_dev), the one with the longest mount point holding `path`, and
+ * of those the last mounted, which hides the others. Undefined when none matches.
+ */
+export function fuseMountOf(mounts: readonly MountEntry[], path: string, device: string): MountEntry | undefined {
+  let found: MountEntry | undefined;
+  for (const mount of mounts) {
+    if (mount.device !== device) continue;
+    const point = mount.mountPoint;
+    const holds = point === '/' || path === point || path.startsWith(`${point}/`);
+    if (holds && (found === undefined || point.length >= found.mountPoint.length)) found = mount;
+  }
+  return found;
+}
+
+/** The user id a FUSE mount's user_id= option names, or undefined when it has none or it isn't a number. */
+export function fuseMountOwner(mount: MountEntry): number | undefined {
+  const option = mount.superOptions.split(',').find((each) => each.startsWith('user_id='));
+  const value = option?.slice('user_id='.length);
+  return value !== undefined && /^\d+$/.test(value) ? Number(value) : undefined;
+}
+
+/**
+ * Refuses `item`, which statfs reports as FUSE, unless root mounted it.
+ *
+ * @param path The path as given, for messages.
+ * @param mountOf The mount `item` is on, or undefined when it can't be found.
+ * @throws KeyFileError 'EPERM'
+ */
+export function verifyFuseMount(path: string, item: string, mountOf: (item: string) => MountEntry | undefined): void {
+  let mount: MountEntry | undefined;
+  try {
+    mount = mountOf(item);
+  } catch (error) {
+    throw new KeyFileError('EPERM', path, `'${path}' is not trusted: '${item}' is on FUSE, and its mount couldn't be read from /proc/self/mountinfo (${(error as NodeJS.ErrnoException).code ?? 'EIO'}).`, { cause: error });
+  }
+  if (mount === undefined || !mount.fstype.startsWith('fuse')) {
+    throw new KeyFileError('EPERM', path, `'${path}' is not trusted: '${item}' is on FUSE, and its mount wasn't found in /proc/self/mountinfo.`);
+  }
+  const owner = fuseMountOwner(mount);
+  if (owner !== 0) {
+    throw new KeyFileError('EPERM', path, `'${path}' is not trusted: '${item}' is on a FUSE filesystem (${mount.fstype}) that `
+      + `${owner === undefined ? 'an unknown account' : `user id ${owner}`} mounted, whose daemon decides what every check reads. `
+      + 'Trusted files are only read from FUSE that root mounted.');
+  }
+}
+
+/**
  * Refuses `resolved` - a file's path with every link resolved, as {@link resolveTrusted} returns it -
- * if it or any folder above it, up to /, is on one of the {@link NETWORK_FILESYSTEMS}. A path whose
- * filesystem can't be read is refused too. Linux only: on macOS, where a filesystem's type number
- * isn't fixed, {@link verifyLocalMount} asks the kernel instead.
+ * if it or any folder above it, up to /, is on one of the {@link NETWORK_FILESYSTEMS}, or on
+ * {@link FUSE} that root didn't mount. A path whose filesystem can't be read is refused too. Linux
+ * only: on macOS, where a filesystem's type number isn't fixed, {@link verifyLocalMount} asks the
+ * kernel instead.
  *
  * @param path The path as given, for messages.
  * @param typeOf statfs's f_type for a path; throws when it can't be read.
- * @throws KeyFileError 'EACCES'
+ * @param mountOf The mount a FUSE path is on (by default from /proc/self/mountinfo and st_dev).
+ * @throws KeyFileError 'EACCES', or 'EPERM' for FUSE that root didn't mount
  */
-export function verifyLocalFilesystem(path: string, resolved: string, typeOf: (path: string) => number = filesystemType): void {
+export function verifyLocalFilesystem(path: string, resolved: string, typeOf: (path: string) => number = filesystemType,
+  mountOf: (item: string) => MountEntry | undefined = mountFromProc): void {
   for (let item = resolved; ; item = parentOf(item)) {
     let type: number;
     try {
@@ -310,6 +401,7 @@ export function verifyLocalFilesystem(path: string, resolved: string, typeOf: (p
       throw untrusted(path, `'${item}' is on ${network}, a network filesystem whose own access control the checks can't see; `
         + 'trusted files are only read from a local filesystem');
     }
+    if (type >>> 0 === FUSE) verifyFuseMount(path, item, mountOf);
     if (item === '/') return;
   }
 }
@@ -344,4 +436,13 @@ export function verifyLocalMount(path: string, resolved: string, filesystemOf: (
 
 function filesystemType(path: string): number {
   return statfsSync(path).type;
+}
+
+/** The mount `item` is on, from its st_dev and /proc/self/mountinfo. Linux only. */
+export function mountFromProc(item: string): MountEntry | undefined {
+  const dev = statSync(item, { bigint: true }).dev;
+  // glibc's dev_t encoding (gnu_dev_major and gnu_dev_minor).
+  const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn);
+  const minor = (dev & 0xffn) | ((dev >> 12n) & ~0xffn);
+  return fuseMountOf(parseMountinfo(readFileSync('/proc/self/mountinfo', 'utf8')), item, `${major}:${minor}`);
 }

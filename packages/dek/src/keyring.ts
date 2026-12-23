@@ -90,6 +90,7 @@ export class KeyRing implements KeyRingContract {
    */
   add(version: number, key: DataEncryptionKey): void {
     const telemetry = HkdfGuardTelemetry.dataProtection;
+    let previous: number | undefined;
     const superseded = telemetry.withSpan(SpanNames.dataProtection.keyRingAdd, (span) => {
       if (this.#closed) throw new ClosedError('This key ring has been closed.');
       if (!Number.isInteger(version) || version < INT32_MIN || version > INT32_MAX) {
@@ -97,7 +98,7 @@ export class KeyRing implements KeyRingContract {
       }
       if (this.#keys.has(version)) throw new DuplicateVersionError(`A key for version ${version} is already registered.`);
       this.#keys.set(version, key);
-      const previous = this.#current;
+      previous = this.#current;
       const becameCurrent = previous === undefined || version > previous;
       if (becameCurrent) this.#current = version;
       telemetry.logSensitiveOperation(span, SpanNames.dataProtection.keyRingAdd, {
@@ -105,7 +106,12 @@ export class KeyRing implements KeyRingContract {
       });
       return becameCurrent && previous !== undefined;
     });
-    if (superseded) this.#notifyRotated(version);
+    if (superseded) {
+      // Its retention runs from now, whoever added the new version - a rotation, or a caller - and
+      // with scheduled rotation disabled as well (security review L24).
+      quietly(() => this.rotation?.superseded(previous!, performance.now()));
+      this.#notifyRotated(version);
+    }
   }
 
   /**
@@ -427,6 +433,18 @@ export class Rotation {
         return false;
       }).catch(() => undefined);
     }, delayMs).unref();
+  }
+
+  /**
+   * `version` stopped being current at `now` (performance.now()), superseded by any add - a
+   * rotation's or a caller's KeyRing.add: if it is ephemeral, its retention runs from then, and a
+   * timer retires it when that runs out. A rotation alone would otherwise notice it only at its next
+   * retire - never, with scheduled rotation disabled.
+   */
+  superseded(version: number, now: number): void {
+    if (!this.ephemeral.has(version) || this.supersededAt.has(version)) return;
+    this.supersededAt.set(version, now);
+    this.#scheduleRetirement();
   }
 
   /** Stops the timers and early rotation, cancelling and awaiting any rotation in flight. */

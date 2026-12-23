@@ -136,6 +136,49 @@ describe('the DER reader', () => {
     assert.equal(der.children(der.read(der.encode(der.SEQUENCE, nulls.subarray(0, 2 * der.MAX_CHILDREN)))).length, der.MAX_CHILDREN);
   });
 
+  // Security review L19: MAX_CHILDREN held per container only, and not in the walk of an indefinite length.
+  it('refuses an indefinite length of too many elements as it is read, before walking them all', () => {
+    // 30 80, two million empty OCTET STRINGs (04 00), then end-of-contents: 4 MiB.
+    const count = 2 * 1024 * 1024 - 2;
+    const data = Buffer.alloc(2 + 2 * count + 2);
+    data[0] = der.SEQUENCE;
+    data[1] = 0x80;
+    for (let i = 0; i < count; i++) data[2 + 2 * i] = der.OCTET_STRING;
+    const started = performance.now();
+    assert.throws(() => der.read(data), (error: unknown) => error instanceof DerError && /more than 4096 elements/.test((error as Error).message));
+    assert.ok(performance.now() - started < 200, `${performance.now() - started} ms`);
+  });
+
+  it('bounds the elements one read walks through nested indefinite lengths', () => {
+    // 512 indefinite-length SEQUENCEs of 4,000 empty OCTET STRINGs each, inside one more: every
+    // container is under MAX_CHILDREN, but the read would walk two million elements.
+    const inner = Buffer.concat([Buffer.from([der.SEQUENCE, 0x80]), Buffer.alloc(8000).fill(Buffer.from([der.OCTET_STRING, 0])), Buffer.from([0, 0])]);
+    const data = Buffer.concat([Buffer.from([der.SEQUENCE, 0x80]), ...Array<Buffer>(512).fill(inner), Buffer.from([0, 0])]);
+    const started = performance.now();
+    assert.throws(() => der.read(data), (error: unknown) => error instanceof DerError && /More than 65536 elements/.test((error as Error).message));
+    assert.ok(performance.now() - started < 200, `${performance.now() - started} ms`);
+    // A few levels of real BER still read.
+    const small = Buffer.concat([Buffer.from([der.SEQUENCE, 0x80]), inner.subarray(0, 2 + 200), Buffer.from([0, 0, 0, 0])]);
+    assert.equal(der.children(der.children(der.read(small))[0]!).length, 100);
+  });
+
+  it('bounds the segments of a constructed OCTET STRING across every level of nesting', () => {
+    // A constructed OCTET STRING (24) of 128 constructed ones, each of 4,096 empty segments: about
+    // 1 MiB, every level under MAX_CHILDREN, half a million segments in all.
+    const CONSTRUCTED_OCTETS = der.OCTET_STRING | 0x20;
+    const empties = Buffer.alloc(2 * der.MAX_CHILDREN).fill(Buffer.from([der.OCTET_STRING, 0]));
+    const middle = der.encode(CONSTRUCTED_OCTETS, empties);
+    const outer = der.read(der.encode(CONSTRUCTED_OCTETS, ...Array<Buffer>(128).fill(middle)));
+    const started = performance.now();
+    assert.throws(() => der.octets(outer, 'The contents'), (error: unknown) => error instanceof DerError && /more than 65536 segments/.test((error as Error).message));
+    assert.ok(performance.now() - started < 1000, `${performance.now() - started} ms`);
+    // Nested segments still join, in order.
+    const nested = der.encode(CONSTRUCTED_OCTETS, der.encode(der.OCTET_STRING, Buffer.from('ab')),
+      der.encode(CONSTRUCTED_OCTETS, der.encode(der.OCTET_STRING, Buffer.from('cd')), der.encode(der.OCTET_STRING, Buffer.from('e'))),
+      der.encode(der.OCTET_STRING));
+    assert.equal(der.octets(der.read(nested), 'The contents').toString(), 'abcde');
+  });
+
   it("refuses what isn't DER", () => {
     for (const data of [[0x30], [0x30, 0x05, 0x02, 0x01], [0x04, 0x80, 0x00, 0x00], [0x30, 0x80, 0x02, 0x01, 0x01], [0x30, 0x85, 0xff, 0xff, 0xff, 0xff, 0xff],
       [0x02, 0x01, 0x01, 0x00], [0x1f, 0x81, 0x00, 0x00]]) {

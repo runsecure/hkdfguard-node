@@ -255,8 +255,56 @@ export function withWindowsFile<T>(addon: WindowsAddon, path: string, trust: Key
  */
 export async function withWindowsFileAsync<T>(addon: WindowsAddon, path: string, trust: KeyFileTrust, use: (file: TrustedFile) => T): Promise<T> {
   const { full, trusted } = beforeWindowsOpen(addon, path, trust);
-  const opened = addon.openFileAsync === undefined ? addon.openFile(full) : await addon.openFileAsync(full);
-  return afterWindowsOpen(addon, full, trusted, opened, use);
+  if (addon.openFileAsync === undefined) return afterWindowsOpen(addon, full, trusted, addon.openFile(full), use);
+  const openAsync = addon.openFileAsync.bind(addon);
+  // One open of a path at a time: a lookup waits for the one in flight, then checks again whether
+  // that one timed out - so concurrent lookups of a file held up by an opportunistic lock take one
+  // thread for 5 seconds between them, not one each (security review LM6). Nothing awaits between
+  // the last check and claiming the path.
+  const key = full.toLowerCase();
+  for (let pending = opensInFlight.get(key); pending !== undefined; pending = opensInFlight.get(key)) {
+    await pending;
+    refuseWhileTimedOut(full);
+  }
+  let done!: () => void;
+  const claim = new Promise<void>((resolve) => {
+    done = resolve;
+  });
+  opensInFlight.set(key, claim);
+  try {
+    const opened = await withAsyncOpenSlot(() => openAsync(full));
+    return afterWindowsOpen(addon, full, trusted, opened, use);
+  } finally {
+    if (opensInFlight.get(key) === claim) opensInFlight.delete(key);
+    done();
+  }
+}
+
+/**
+ * The most opens {@link withWindowsFileAsync} has on libuv's thread pool at once, across every path:
+ * each open an opportunistic lock holds up keeps a pool thread for up to 5 seconds, and the pool
+ * (4 threads by default) is what dns.lookup, async fs, crypto and zlib run on too. With many such
+ * files at once, lookups wait their turn rather than taking the whole pool.
+ */
+export const MAX_ASYNC_OPENS = 2;
+let asyncOpens = 0;
+const asyncOpenWaiters: (() => void)[] = [];
+// The lookup holding each path, by full path in lower case: settled once it is done with the file.
+const opensInFlight = new Map<string, Promise<void>>();
+
+async function withAsyncOpenSlot<T>(open: () => Promise<T>): Promise<T> {
+  while (asyncOpens >= MAX_ASYNC_OPENS) {
+    await new Promise<void>((resolve) => {
+      asyncOpenWaiters.push(resolve);
+    });
+  }
+  asyncOpens++;
+  try {
+    return await open();
+  } finally {
+    asyncOpens--;
+    asyncOpenWaiters.shift()?.();
+  }
 }
 
 // Everything checked before the file is opened: the path's form and drive, and every folder from
@@ -268,10 +316,40 @@ export async function withWindowsFileAsync<T>(addon: WindowsAddon, path: string,
 function beforeWindowsOpen(addon: WindowsAddon, path: string, trust: KeyFileTrust): { full: string; trusted: readonly string[] } {
   const trusted = trustedPrincipals(trust, addon.canonicalSid, addon.accountName);
   const full = fullPath(addon, path);
-  verifyPathForm(full, full.startsWith('\\\\') ? DriveType.network : addon.driveType(win32.parse(full).root));
-  verifyFolders(addon, full, trusted, true);
+  // A missing folder is an answer from the trusted folder above it: nothing is opened, so a junction
+  // made at its name after this walk can't lead the open anywhere (security review L21).
+  if (verifyFolders(addon, full, trusted, true) === MISSING) throw notFound(full);
   refuseWhileTimedOut(full);
   return { full, trusted };
+}
+
+const notFound = (full: string) => new KeyFileError('ENOENT', full, `'${full}' was not found.`);
+
+/**
+ * On Windows, the checks {@link readTrustedFile} makes before it opens a file - the path's form, and
+ * every folder above it (with `folder`, the path itself too) from the drive's root down: none a
+ * reparse point, each owned and writable only by the trusted - without opening anything. Run it
+ * before touching a trusted location with Node's own fs (stat, readdir), which follows links and
+ * reparse points: once it passes, no untrusted account can have put a link where fs would follow it
+ * to a server (security review L21). Elsewhere it does nothing: on Linux and macOS a stat can't be
+ * steered into authenticating to a server, and the read itself checks the path before following it.
+ *
+ * @param path The file or folder, absolute or relative to the working directory.
+ * @param trust Who besides administrators is trusted.
+ * @param kind Whether `path` is a 'file' (its folders are checked) or a 'folder' (it is checked too).
+ * @throws KeyFileError 'ENOENT' a folder on the path is missing; 'EACCES' as readTrustedFile.
+ * @throws InvalidArgumentError, UnsupportedPlatformError as {@link readTrustedFile}.
+ */
+export function verifyTrustedLocationSync(path: string, trust: KeyFileTrust, kind: 'file' | 'folder' = 'file'): void {
+  validateArguments(path, trust, 1);
+  if (process.platform === 'win32') verifyWindowsLocation(windowsAddon(), path, trust, kind);
+}
+
+/** {@link verifyTrustedLocationSync}'s Windows checks, through `addon`. Exported from this module for the tests. */
+export function verifyWindowsLocation(addon: WindowsAddon, path: string, trust: KeyFileTrust, kind: 'file' | 'folder'): void {
+  const trusted = trustedPrincipals(trust, addon.canonicalSid, addon.accountName);
+  const full = fullPath(addon, path);
+  if (verifyFolders(addon, full, trusted, true, kind === 'folder') === MISSING) throw notFound(full);
 }
 
 // The checks once the file is open, through its handle, then `use`; the handle is closed whatever happens.
@@ -298,14 +376,17 @@ function afterWindowsOpen<T>(addon: WindowsAddon, full: string, trusted: readonl
   }
 }
 
-// Checks every folder above `full`, from its drive's root down: none a reparse point, each owned and
-// writable only by the trusted. A folder's attributes (read without following a link) are checked
-// before its permissions (read through it), and each folder before the ones beneath it, so nothing
-// is ever read through a link. With `skipMissing` - before the file is opened - the walk stops at the
-// first folder that doesn't exist: nothing beneath it does either.
-function verifyFolders(addon: WindowsAddon, full: string, trusted: readonly string[], skipMissing: boolean): void {
+const MISSING = Symbol('missing');
+
+// Checks every folder above `full` (with `includeSelf`, `full` too), from its drive's root down: none
+// a reparse point, each owned and writable only by the trusted. A folder's attributes (read without
+// following a link) are checked before its permissions (read through it), and each folder before the
+// ones beneath it, so nothing is ever read through a link. With `skipMissing` - before the file is
+// opened - the walk stops at the first folder that doesn't exist, answering MISSING: nothing beneath
+// it exists either, and the folder above it, just checked, is one no untrusted account can write.
+function verifyFolders(addon: WindowsAddon, full: string, trusted: readonly string[], skipMissing: boolean, includeSelf = false): typeof MISSING | undefined {
   const folders: string[] = [];
-  for (let folder = win32.dirname(full); ; folder = win32.dirname(folder)) {
+  for (let folder = includeSelf ? full : win32.dirname(full); ; folder = win32.dirname(folder)) {
     folders.unshift(folder);
     if (win32.dirname(folder) === folder) break;
   }
@@ -315,11 +396,11 @@ function verifyFolders(addon: WindowsAddon, full: string, trusted: readonly stri
       const attributes = addon.fileAttributes(folder);
       // Missing, or its attributes can't be read: the open meets the same, and once open the walk
       // without skipMissing refuses an unreadable folder.
-      if (skipMissing && attributes === INVALID_FILE_ATTRIBUTES) return;
+      if (skipMissing && attributes === INVALID_FILE_ATTRIBUTES) return MISSING;
       verifyNotReparsePoint(attributes, full, folder);
     }
     const found = addon.namedSecurity(folder);
-    if (skipMissing && (found === ERROR_FILE_NOT_FOUND || found === ERROR_PATH_NOT_FOUND || found === ERROR_INVALID_NAME)) return;
+    if (skipMissing && (found === ERROR_FILE_NOT_FOUND || found === ERROR_PATH_NOT_FOUND || found === ERROR_INVALID_NAME)) return MISSING;
     verifyTrustedOnly(security(found, full, folder), full, folder, root ? GUARDED_ROOT_RIGHTS : GUARDED_RIGHTS, trusted, addon.accountName);
   }
 }
@@ -362,9 +443,23 @@ export function forgetTimedOutOpens(): void {
  * its long name. A short name for something that doesn't exist stays short, and the final-path check
  * then refuses it.
  */
+//
+// The path's form - a local fixed drive, not UNC or a device - is checked on GetFullPathNameW's
+// answer, which touches nothing on disk, before any short name is expanded: GetLongPathNameW reads
+// each folder, so a UNC path or one through a link would be contacted before it was refused
+// (security review L21). Checked again once expanded.
 function fullPath(addon: WindowsAddon, path: string): string {
   const full = native(path, () => addon.fullPath(path));
-  return full.includes('~') ? expandShortNames(full, addon.longPath) : full;
+  verifyForm(addon, full);
+  if (!full.includes('~')) return full;
+  const expanded = expandShortNames(full, addon.longPath);
+  verifyForm(addon, expanded);
+  return expanded;
+}
+
+function verifyForm(addon: WindowsAddon, full: string): void {
+  // A UNC root is never asked about: GetDriveTypeW would contact it.
+  verifyPathForm(full, full.startsWith('\\\\') || full.startsWith('//') ? DriveType.network : addon.driveType(win32.parse(full).root));
 }
 
 /**

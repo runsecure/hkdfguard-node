@@ -498,7 +498,10 @@ Every file is read through `readTrustedFile` (package `@runsecure/hkdfguard-secu
 refused, with a `KeyFileError` whose `code` is `'EACCES'`, unless it and every folder above it are
 owned and modifiable only by the operating system's administrators and the principals the
 `KeyFileTrust` adds. Add the account that deploys secrets, never the one the application runs as:
-one that can rewrite its own secrets can be made to roll one back.
+one that can rewrite its own secrets can be made to roll one back. On Linux, a file on a network
+filesystem, or on FUSE that root didn't mount, is refused too (FUSE with `EPERM`): there, what the
+checks read is decided by a server or by the user's own daemon. A FUSE daemon that never answers
+can still stall the read, so keep trusted files off FUSE you don't control.
 
 A name is a file name: 1-255 ASCII letters, digits, `-`, `_` and `.`, not starting with `.`, so it
 can't reach outside the folder. Any other name (for example `ConnectionStrings:Admin`), a missing
@@ -510,7 +513,11 @@ one byte past that; any other read failure rejects with the `KeyFileError` `read
 A file is read as `readTrustedFile` reads it: on the calling thread, except on Windows, where the
 open is made on a worker thread. Any account that may read a file can hold its open up for five
 seconds with an opportunistic lock; after that the path is refused with `EBUSY` for 30 seconds
-without being opened again. Limit who may read the folder to the service and its deployers. A cached
+without being opened again. Lookups of one path open it one at a time, so concurrent lookups of a
+held-up file wait on the one open and then are refused with it, and at most two opens are in flight
+at once across all paths, so held-up files take at most two of libuv's thread-pool threads
+(`dns.lookup`, async `fs`, crypto and zlib share the pool) and other lookups wait their turn. Limit
+who may read the folder to the service and its deployers. A cached
 value isn't refreshed: a changed file is picked up by a new cache instance.
 
 ### All the secrets in one JSON file

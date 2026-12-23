@@ -3,7 +3,9 @@ import { afterEach, describe, it } from 'node:test';
 import { KeyFileError } from './errors.js';
 import type { OpenFileHandle, WindowsAddon } from './native.js';
 import { KeyFileTrust } from './trust.js';
-import { forgetTimedOutOpens, OPEN_TIMEOUT_BACKOFF_MS, readFileContents, withWindowsFile, withWindowsFileAsync } from './trustedfile.js';
+import {
+  forgetTimedOutOpens, MAX_ASYNC_OPENS, OPEN_TIMEOUT_BACKOFF_MS, readFileContents, verifyWindowsLocation, withWindowsFile, withWindowsFileAsync,
+} from './trustedfile.js';
 import { FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES, SYSTEM, type WinSecurity } from './windows.js';
 
 /*
@@ -115,6 +117,49 @@ describe('the Windows wiring, before the file is opened', () => {
     });
     refused(() => read(untrustedAbove.addon), 'EACCES');
   });
+
+  // Security review L21: the walk stopped at a missing folder and the open went ahead, so a junction
+  // made there in between would be followed by it.
+  it('opens nothing once a folder is found missing', async () => {
+    const missing = fake({ fileAttributes: (path: string) => (path === 'C:\\keys\\app' ? INVALID_FILE_ATTRIBUTES : DIRECTORY) });
+    refused(() => read(missing.addon), 'ENOENT', 'was not found');
+    await assert.rejects(withWindowsFileAsync(missing.addon, FILE, KeyFileTrust.administratorsOnly, () => undefined), { code: 'ENOENT' });
+    assert.ok(!missing.calls.some((call) => call.startsWith('open')), missing.calls.join(', '));
+  });
+
+  it("refuses a UNC path before expanding a short name in it, which would contact the server", () => {
+    let expanded = 0;
+    const { addon, calls } = fake({
+      fullPath: () => '\\\\host\\share\\KEYS~1\\secret.txt',
+      longPath: (path: string) => { expanded++; return path; },
+      driveType: () => { throw new Error('asked the drive type of a UNC root'); },
+    });
+    refused(() => read(addon), 'EACCES', 'UNC');
+    assert.equal(expanded, 0);
+    assert.deepEqual(calls, []);
+  });
+});
+
+describe('the Windows wiring, checking a location without opening it', () => {
+  it('checks the folders above a file, or a folder and the folders above it, opening nothing', () => {
+    const file = fake();
+    verifyWindowsLocation(file.addon, FILE, KeyFileTrust.administratorsOnly, 'file');
+    assert.deepEqual(file.calls, ['security C:\\', 'attributes C:\\keys', 'security C:\\keys', 'attributes C:\\keys\\app', 'security C:\\keys\\app']);
+
+    const folder = fake();
+    verifyWindowsLocation(folder.addon, 'C:\\keys\\app', KeyFileTrust.administratorsOnly, 'folder');
+    assert.deepEqual(folder.calls, ['security C:\\', 'attributes C:\\keys', 'security C:\\keys', 'attributes C:\\keys\\app', 'security C:\\keys\\app']);
+  });
+
+  it('refuses an untrusted folder or a link, and answers a missing one as not found', () => {
+    const untrusted = fake({ namedSecurity: (path: string) => (path === 'C:\\keys\\app' ? SOMEONE : TRUSTED) });
+    assert.throws(() => verifyWindowsLocation(untrusted.addon, 'C:\\keys\\app', KeyFileTrust.administratorsOnly, 'folder'), { code: 'EACCES' });
+    const link = fake({ fileAttributes: (path: string) => (path === 'C:\\keys' ? DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT : DIRECTORY) });
+    assert.throws(() => verifyWindowsLocation(link.addon, FILE, KeyFileTrust.administratorsOnly, 'file'), { code: 'EACCES' });
+    const missing = fake({ fileAttributes: (path: string) => (path === 'C:\\keys' ? INVALID_FILE_ATTRIBUTES : DIRECTORY) });
+    assert.throws(() => verifyWindowsLocation(missing.addon, FILE, KeyFileTrust.administratorsOnly, 'file'), { code: 'ENOENT' });
+    for (const { calls } of [untrusted, link, missing]) assert.ok(!calls.some((call) => call.startsWith('open')));
+  });
 });
 
 describe('the Windows wiring, opening the file', () => {
@@ -133,6 +178,52 @@ describe('the Windows wiring, opening the file', () => {
     delete (old.addon as { openFileAsync?: unknown }).openFileAsync;
     await withWindowsFileAsync(old.addon, FILE, KeyFileTrust.administratorsOnly, () => undefined);
     assert.ok(old.calls.includes(`open ${FILE}`));
+  });
+
+  // Security review LM6: every concurrent lookup passed the quarantine check before the first open
+  // timed out, and each held a thread-pool thread for 5 seconds.
+  it('opens a path once for concurrent lookups, refusing them all when that open times out', async () => {
+    const pending: ((result: number) => void)[] = [];
+    const { addon } = fake({ openFileAsync: () => new Promise((resolve) => { pending.push(resolve); }) });
+    const lookups = Promise.allSettled(Array.from({ length: 100 }, () => withWindowsFileAsync(addon, FILE, KeyFileTrust.administratorsOnly, () => 'read')));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(pending.length, 1);
+    pending[0]!(ERROR_OPERATION_ABORTED);
+    const results = await lookups;
+    assert.ok(results.every((result) => result.status === 'rejected' && (result.reason as KeyFileError).code === 'EBUSY'));
+    assert.equal(pending.length, 1);
+  });
+
+  it('still reads a path concurrent lookups share, one open after another', async () => {
+    let open = 0;
+    let most = 0;
+    const { addon } = fake({
+      openFileAsync: async () => {
+        most = Math.max(most, ++open);
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        open--;
+        return {} as OpenFileHandle;
+      },
+    });
+    const read = await Promise.all(Array.from({ length: 5 }, () => withWindowsFileAsync(addon, FILE, KeyFileTrust.administratorsOnly, () => 'read')));
+    assert.deepEqual(read, Array<string>(5).fill('read'));
+    assert.equal(most, 1);
+  });
+
+  it(`keeps at most ${MAX_ASYNC_OPENS} opens in flight across paths`, async () => {
+    const pending: ((result: number) => void)[] = [];
+    const { addon } = fake({ openFileAsync: () => new Promise((resolve) => { pending.push(resolve); }) });
+    const lookups = Promise.allSettled(Array.from({ length: 10 }, (_, i) => withWindowsFileAsync(addon, `C:\\keys\\app\\secret${i}.txt`, KeyFileTrust.administratorsOnly, () => 'read')));
+    let settled = 0;
+    while (settled < 10) {
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.ok(pending.length - settled <= MAX_ASYNC_OPENS, `${pending.length - settled} opens in flight`);
+      assert.ok(pending.length > settled, 'an open is waiting with none in flight');
+      pending[settled++]!(ERROR_OPERATION_ABORTED);
+    }
+    const results = await lookups;
+    assert.ok(results.every((result) => result.status === 'rejected'));
+    assert.equal(pending.length, 10);
   });
 
   it('refuses a path whose open timed out at once, for a while, without opening it again', async () => {

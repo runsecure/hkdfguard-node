@@ -20,7 +20,24 @@ before 0.9.4. Committed as `75c0eb9`.
 Phase 4's LM3 and LM4 are done (2026-12-23). LM3 is as D9, plus a check before each request
 (changing a caller's agent afterwards fails the request), and its `secureProtocol` rule is an
 allow-list of `TLSv1_2_method` and `TLSv1_2_client_method`: Node refuses `minVersion` beside any
-`secureProtocol`, so `TLS_method` can't be narrowed. Phase 5 is next.
+`secureProtocol`, so `TLS_method` can't be narrowed. Committed as `0a69ed5`.
+
+Phase 5 is done here (2026-12-23), with each fix's test failing on the old code, except where noted:
+- W10 (L15, L16, L17), W11 (L18, L19, L20) and W13 (L24, L22): done as planned. L22 was also run
+  as root in a Debian container with `fs.protected_symlinks=1`.
+- W12's LM6 and L21: done, tested with a fake add-on only, so **not yet run on Windows**. L21 adds
+  `verifyTrustedLocationSync` rather than an attribute call per caller. The caches and `tls.ts` call
+  it before any `fs` call. L21's tests import the new function, so they couldn't be run on the old code.
+- W12's L23: done as D12, tested with mountinfo fixtures and against a real `/proc/self/mountinfo`
+  in a container, but **not against a real user FUSE mount**. The `lstat` hang stays possible,
+  because the walk runs before the filesystem check; the README says to keep trusted files off FUSE
+  you don't control.
+- W14's L27: an existing test folder is deleted by handle and made again, then checked to hold
+  exactly the three grants and be owned by Administrators; an untrusted owner is refused. This
+  replaces the planned `Set-Acl` and `icacls /reset /T`, which act through a path and could follow a
+  link the test account planted. It parses in PowerShell 7 but is **not yet run on Windows**.
+
+The Windows and FUSE checks are left for the platform sessions, with phase 6 (H15) next.
 
 ## 1. Summary
 

@@ -144,6 +144,9 @@ export class CertificateOptionsLoader {
         if (actual !== thumbprint) {
           throw new CertificateNotFoundError(`The certificate '${loaded.subject}' (thumbprint ${actual.toUpperCase()}) isn't the one Thumbprint pins (${options.thumbprint}).`);
         }
+        // Without its key the certificate is trusted, with the rest of its file as `ca`: the pin
+        // takes only the one certificate, so the rest is dropped (security review L20).
+        if (!loaded.hasPrivateKey) loaded.keepOnlyCertificate();
       }
       if (requirePrivateKey && !loaded.hasPrivateKey) throw new NoPrivateKeyError(`The certificate '${loaded.subject}' has no private key.`);
       if (!this.#isValidNow(loaded.notBefore, loaded.notAfter)) {

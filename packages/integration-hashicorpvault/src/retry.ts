@@ -24,12 +24,21 @@ export interface RetryAttempt {
  */
 export type RetryPolicy = (statusCode: number, failure: unknown, attempt: RetryAttempt) => boolean;
 
-// Methods whose replay changes nothing Vault holds.
-const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'LIST']);
+// Methods that read. A read's replay changes nothing Vault holds - except a read that issues
+// something (see isIssuingRead), which is retried as a write is.
+const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'LIST']);
+// Path segments of the reads that issue a new credential, and a lease on it, each time: <engine>/creds/<role>
+// (database, AWS, Azure, Consul, Nomad, RabbitMQ, LDAP, AliCloud, MongoDB Atlas, Terraform...),
+// aws/sts/<role>, and Google Cloud's roleset, static-account and impersonated-account key and token
+// reads. Matched anywhere in the path, as an engine can be mounted at any path.
+const ISSUING_SEGMENTS = new Set(['creds', 'sts']);
+const ISSUING_GCP_PARENTS = new Set(['roleset', 'static-account', 'impersonated-account']);
+const ISSUING_GCP_LEAVES = new Set(['key', 'token']);
 // A wrapping token can be unwrapped, or rewrapped, once: a replay after a lost answer fails as if it
 // had been stolen. Vault serves both under any namespace path too (/v1/ns1/sys/wrapping/unwrap), and
 // under the address's own path prefix.
-const SINGLE_USE_ENDINGS = ['/sys/wrapping/unwrap', '/sys/wrapping/rewrap'];
+// The legacy cubbyhole/response read takes a wrapping token too, and works once just as unwrap does.
+const SINGLE_USE_ENDINGS = ['/sys/wrapping/unwrap', '/sys/wrapping/rewrap', '/cubbyhole/response'];
 
 /**
  * How long to wait before a retry, in milliseconds: called with
@@ -47,12 +56,18 @@ const CERTIFICATE_FAILURE = /^(ERR_TLS_CERT_ALTNAME_INVALID|DEPTH_ZERO_SELF_SIGN
  *  - A read (GET, HEAD, LIST) is retried when no answer came - unless the server's certificate was
  *    refused, which another attempt would meet again - and on 412 (which Vault answers when an
  *    X-Vault-Index state isn't there yet), 429, and any 5xx but 501.
+ *  - Except a read that issues a credential each time - a path with a `creds` or `sts` segment, or
+ *    a Google Cloud `roleset`, `static-account` or `impersonated-account` `key` or `token` - which
+ *    is retried as a write: a replay after a lost answer would leave a live credential nobody holds
+ *    until its lease runs out. Mount paths are free, so the segments are matched anywhere, and a KV
+ *    secret whose path has a `creds` segment is retried as a write too. A dynamic-secret engine with
+ *    other paths isn't recognised: pass a {@link RetryPolicy} of your own that treats them as writes.
  *  - Any other request (a write: PUT, POST, DELETE...) only when Vault provably didn't act on it:
  *    the attempt failed before a connection was made, or Vault answered 412, 429 or 503 (sealed, or
  *    a standby). A write whose answer was lost, or answered 500, 502 or 504, may have been made: a
  *    replay could create a second token or secret ID, or rotate a key twice.
- *  - `sys/wrapping/unwrap` and `sys/wrapping/rewrap` are never retried, under any namespace path:
- *    a wrapping token can be used once.
+ *  - `sys/wrapping/unwrap`, `sys/wrapping/rewrap` and the legacy `cubbyhole/response` are never
+ *    retried, under any namespace path: a wrapping token can be used once.
  *
  * Without `attempt` (a policy of its own that doesn't pass it along), every request is treated as
  * a write.
@@ -60,7 +75,7 @@ const CERTIFICATE_FAILURE = /^(ERR_TLS_CERT_ALTNAME_INVALID|DEPTH_ZERO_SELF_SIGN
 export function defaultRetryPolicy(statusCode: number, failure: unknown, attempt?: RetryAttempt): boolean {
   if (failure !== undefined && isCertificateFailure(failure)) return false;
   if (attempt !== undefined && isUnwrap(attempt.path)) return false;
-  const read = attempt !== undefined && typeof attempt.method === 'string' && IDEMPOTENT_METHODS.has(attempt.method.toUpperCase());
+  const read = attempt !== undefined && typeof attempt.method === 'string' && READ_METHODS.has(attempt.method.toUpperCase()) && !isIssuingRead(attempt.path);
   if (failure !== undefined) return read || attempt?.mayHaveReachedVault === false;
   if (statusCode === 412 || statusCode === 429 || statusCode === 503) return true;
   return read && (statusCode === 0 || (statusCode >= 500 && statusCode !== 501));
@@ -172,18 +187,31 @@ export class VaultRateLimiter {
   }
 }
 
-// The path - percent-decoded, its repeated and trailing slashes dropped, as Vault routes it - is
-// sys/wrapping/unwrap's or rewrap's, under any prefix.
-function isUnwrap(path: unknown): boolean {
-  if (typeof path !== 'string') return false;
+// The path as Vault routes it: percent-decoded, its repeated and trailing slashes dropped.
+function routed(path: string): string {
   let decoded = path.split('?', 1)[0]!;
   try {
     decoded = decodeURIComponent(decoded);
   } catch {
     // Not percent-encoding Vault would read: compared as it is.
   }
-  const normalized = decoded.replace(/\/{2,}/g, '/').replace(/\/+$/, '');
+  return decoded.replace(/\/{2,}/g, '/').replace(/\/+$/, '');
+}
+
+// The path is sys/wrapping/unwrap's or rewrap's, or cubbyhole/response's, under any prefix.
+function isUnwrap(path: unknown): boolean {
+  if (typeof path !== 'string') return false;
+  const normalized = routed(path);
   return SINGLE_USE_ENDINGS.some((ending) => normalized.endsWith(ending));
+}
+
+// The path is a read that issues a new credential each time it is made (see ISSUING_SEGMENTS).
+// Anything that isn't a string is taken to be one: retried as a write, the safe side.
+function isIssuingRead(path: unknown): boolean {
+  if (typeof path !== 'string') return true;
+  const segments = routed(path).split('/');
+  return segments.some((segment, index) => ISSUING_SEGMENTS.has(segment)
+    || (ISSUING_GCP_LEAVES.has(segment) && index >= 2 && ISSUING_GCP_PARENTS.has(segments[index - 2]!)));
 }
 
 function isCertificateFailure(failure: unknown): boolean {

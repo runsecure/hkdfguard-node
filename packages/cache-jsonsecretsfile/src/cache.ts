@@ -8,7 +8,7 @@ import {
 import { JsonReader, JsonToken, MalformedJsonError, untilAborted } from '@runsecure/hkdfguard-abstractions/internal';
 import { FilePerSecretCache, InvalidSecretDataError } from '@runsecure/hkdfguard-cache';
 import { AttributeNames, CacheMetrics, HkdfGuardLog, HkdfGuardTelemetry, Results, SpanNames, type Logger } from '@runsecure/hkdfguard-diagnostics';
-import { KeyFileError, KeyFileTrust, readTrustedFile } from '@runsecure/hkdfguard-securefile';
+import { KeyFileError, KeyFileTrust, readTrustedFile, verifyTrustedLocationSync } from '@runsecure/hkdfguard-securefile';
 
 const DEFAULT_MAX_FILE_LENGTH = 1024 * 1024;
 
@@ -127,6 +127,9 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
     }
 
     this.filePath = resolve(filePath);
+    // On Windows the folders above it first, so the stat can't follow a link someone planted to a
+    // server (security review L21).
+    verifyTrustedLocationSync(this.filePath, trust);
     if (statSync(this.filePath, { throwIfNoEntry: false })?.isFile() !== true) {
       throw new KeyFileError('ENOENT', this.filePath, `The secrets file '${this.filePath}' doesn't exist.`);
     }
@@ -197,7 +200,7 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
   // while it read is never mistaken for the file it refused.
   async #loadUnlessRefused(): Promise<Map<string, KeyTrackingValue> | undefined> {
     const failure = this.#failure;
-    const signature = await signatureOf(this.filePath);
+    const signature = await signatureOf(this.filePath, this.#trust);
     if (failure !== undefined) {
       if (Date.now() < failure.until && signature !== undefined && signature === failure.signature) throw failure.error;
       this.#failure = undefined;
@@ -313,10 +316,13 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
 export const FAILURE_RETRY_MS = 30_000;
 
 // What tells one version of the file from another: its device and inode, size, and modification
-// and change times to the nanosecond. undefined if it can't be examined (missing, say). Not a trust
-// check - the file is read only through readTrustedFile - only a way to know it has changed.
-async function signatureOf(path: string): Promise<string | undefined> {
+// and change times to the nanosecond. undefined if it can't be examined (missing, say, or its folders
+// not trusted). Not a trust check - the file is read only through readTrustedFile, which then reports
+// why - only a way to know it has changed. On Windows the folders above it are checked first, so the
+// stat can't follow a link to a server (security review L21).
+async function signatureOf(path: string, trust: KeyFileTrust): Promise<string | undefined> {
   try {
+    verifyTrustedLocationSync(path, trust);
     const status = await stat(path, { bigint: true });
     return `${status.dev}:${status.ino}:${status.size}:${status.mtimeNs}:${status.ctimeNs}`;
   } catch {

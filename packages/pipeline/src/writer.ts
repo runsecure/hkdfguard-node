@@ -1,9 +1,9 @@
 import { isUtf8 } from 'node:buffer';
 import { randomBytes } from 'node:crypto';
 import { constants, type Stats } from 'node:fs';
-import { copyFile, link, lstat, mkdir, open, readdir, rename, stat, unlink, type FileHandle } from 'node:fs/promises';
+import { copyFile, link, lstat, mkdir, open, readdir, realpath, rename, unlink, type FileHandle } from 'node:fs/promises';
 import { EOL } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, parse, resolve, sep } from 'node:path';
 import type { Writable } from 'node:stream';
 import {
   ClosedError, HkdfGuardError, InvalidArgumentError, wipe,
@@ -201,8 +201,10 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
    * created mode 0644 and the folder 0755, as the tar archive's entries are, and never wider
    * whatever the umask (Windows ignores the modes: the files inherit the folder's access list). A
    * folder that is itself a symbolic link is refused, and on Linux and macOS so is one another
-   * account owns (root aside) or every account can write (unless it is sticky, as /tmp is). Only the folder itself is checked: keep
-   * the folders above it from accounts that shouldn't choose where the files go.
+   * account owns (root aside), or its group or every account can write (unless it is sticky, as
+   * /tmp is). The folders above it are held to the same rule, walked from the root down: a symbolic
+   * link among them must belong to root or this account, and the folders it leads to are checked too.
+   * A missing folder is created only once the one above it has passed.
    *
    * Only encrypted values are written, but FilePerSecretCache refuses a folder or file anyone but
    * administrators and the principals it trusts can modify: write them where the deployment can set
@@ -539,18 +541,74 @@ function asciiLower(s: string): string {
 // On Linux and macOS it also refuses a folder another account owns (root aside), or that another
 // account's group or every account can write (unless sticky) - one made in advance under a shared
 // temporary folder, say - since whoever holds it could remove or replace each file as it lands. The
-// folders above it are held to the same rule (followed through links, as the path is): whoever could
-// write one of them could rename the folder away and put another in its place.
+// folders above it are held to the same rule: whoever could write one of them could rename the
+// folder away and put another in its place. They are walked from the root down without following
+// links (security review L22): a symbolic link on the path must belong to root or this account -
+// another account's could be re-pointed once checked, even in a sticky folder such as /tmp, where it
+// can always change its own entries - and the folders it leads to are checked in turn. A missing
+// folder is created only once the one above it has passed.
 async function prepareFolder(folder: string): Promise<void> {
-  await mkdir(folder, { recursive: true, mode: SECRET_FOLDER_MODE });
-  const status = await lstat(folder);
-  if (status.isSymbolicLink()) throw new InvalidArgumentError(`'${folder}' is a symbolic link: secrets are written only to a folder itself.`);
-  if (!status.isDirectory()) throw new InvalidArgumentError(`'${folder}' isn't a folder.`);
   const account = process.platform === 'win32' ? undefined : process.geteuid?.();
-  if (account === undefined) return;
-  checkFolderStatus(folder, status, account);
-  for (let child = resolve(folder), parent = dirname(child); parent !== child; child = parent, parent = dirname(parent)) {
-    checkFolderStatus(parent, await stat(parent), account);
+  if (account === undefined) {
+    await mkdir(folder, { recursive: true, mode: SECRET_FOLDER_MODE });
+    const status = await lstat(folder);
+    if (status.isSymbolicLink()) throw new InvalidArgumentError(`'${folder}' is a symbolic link: secrets are written only to a folder itself.`);
+    if (!status.isDirectory()) throw new InvalidArgumentError(`'${folder}' isn't a folder.`);
+    return;
+  }
+  const full = resolve(folder);
+  const { root } = parse(full);
+  const names = full.slice(root.length).split(sep).filter((name) => name !== '');
+  checkFolderStatus(root, await lstat(root), account);
+  // `real` is where the walk is, with every link so far resolved; `given` the same place as the path
+  // spells it, for messages.
+  let real = root;
+  let given = root;
+  for (const [index, name] of names.entries()) {
+    const path = join(real, name);
+    given = join(given, name);
+    let status = await lstatIfAny(path);
+    if (status === undefined) {
+      await mkdir(path, { mode: SECRET_FOLDER_MODE }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'EEXIST') throw error;
+      });
+      status = await lstat(path);
+    }
+    if (status.isSymbolicLink()) {
+      if (index === names.length - 1) throw new InvalidArgumentError(`'${folder}' is a symbolic link: secrets are written only to a folder itself.`);
+      if (status.uid !== account && status.uid !== 0) {
+        throw new InvalidArgumentError(`'${given}' is a symbolic link another account owns (user id ${status.uid}), which could point it elsewhere once `
+          + 'checked: secrets are written only through links this account or root owns.');
+      }
+      real = await realpath(path);
+      await checkRealFolders(real, account);
+      continue;
+    }
+    if (!status.isDirectory()) throw new InvalidArgumentError(`'${index === names.length - 1 ? folder : given}' isn't a folder.`);
+    checkFolderStatus(given, status, account);
+    real = path;
+  }
+}
+
+// Checks every folder of `real` - a path with its links resolved - from the root down, none a link.
+async function checkRealFolders(real: string, account: number): Promise<void> {
+  const { root } = parse(real);
+  let path = root;
+  checkFolderStatus(path, await lstat(path), account);
+  for (const name of real.slice(root.length).split(sep).filter((part) => part !== '')) {
+    path = join(path, name);
+    const status = await lstat(path);
+    if (status.isSymbolicLink() || !status.isDirectory()) throw new InvalidArgumentError(`'${path}' changed while it was checked.`);
+    checkFolderStatus(path, status, account);
+  }
+}
+
+async function lstatIfAny(path: string): Promise<Stats | undefined> {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
   }
 }
 

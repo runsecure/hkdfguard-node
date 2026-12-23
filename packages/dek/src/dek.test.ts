@@ -588,6 +588,33 @@ describe('ephemeral key rotation', () => {
     }
   });
 
+  // Security review L24: a key superseded by KeyRing.add, not a rotation, was never stamped, so with
+  // scheduled rotation disabled nothing ever retired it.
+  it('retires an ephemeral key superseded by KeyRing.add, with scheduled rotation disabled', async () => {
+    const ring = new KeyRing();
+    const first = newKey();
+    ring.add(1, first.key);
+    const rotation = new Rotation(ring, undefined, 50, [1], async () => newKey().key, undefined);
+    ring.rotation = rotation;
+    try {
+      const before = performance.now();
+      ring.add(2, newKey().key);
+      const since = rotation.supersededAt.get(1);
+      assert.ok(since !== undefined && since >= before, 'stamped when superseded');
+      const giveUp = performance.now() + 5000;
+      while (ring.tryGet(1) !== undefined && performance.now() < giveUp) await new Promise((resolve) => setTimeout(resolve, 5));
+      assert.equal(ring.tryGet(1), undefined);
+      assert.equal(first.provider.closes, 1);
+      assert.ok(performance.now() - since >= 50);
+      assert.equal(ring.currentVersion, 2);
+      // A key-file version (not ephemeral) superseded by an add is left alone, as before.
+      ring.add(3, newKey().key);
+      assert.ok(!rotation.supersededAt.has(2));
+    } finally {
+      await ring.close();
+    }
+  });
+
   it('never retires key-file versions or the current key, and logs a failed close', async () => {
     const { ring, rotation } = await rotating({ serviceName: 'test.service', keyFiles: { 0: 'zero.key' }, ephemeralKeyRetentionMinutes: 1 });
     await rotation.rotate();
