@@ -397,5 +397,6 @@ The deferred decision (D6, the revocation switch) is recorded in the review docu
 - Each user-visible change gets a 0.9.4 release-note entry under Fixes (or Breaking, for D1).
 - A fix whose verification host isn't available is committed with "not yet run on Windows" (or
   similar) in its review-document entry, as the port plan did.
-- Findings that apply to the other ports (LM1, LM2, L1, M1's documentation) are recorded in
-  `hkdfguard-dotnet/docs/security-review-findings.md` once confirmed there.
+- Dropped (2026-12-23): recording findings that apply to the other ports in
+  `hkdfguard-dotnet/docs/security-review-findings.md`, which was removed on purpose (`2d1176d` in
+  hkdfguard-dotnet).

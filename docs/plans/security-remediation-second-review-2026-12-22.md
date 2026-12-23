@@ -50,7 +50,18 @@ the old code:
 - D15 is recorded in `macpolicy.ts`.
 
 The native change compiles with mingw-w64 and gcc but is **not yet run on Windows**. H15's "to
-check on the platforms" items stay open for the Windows and macOS sessions.
+check on the platforms" items stay open for the Windows and macOS sessions. Phase 5 was
+committed as `a548e52` and phase 6 as `099b99e`.
+
+D15's open question is answered: on stock macOS 27.3, `/Library`, `/Library/Application Support`
+and `/Users` are `drwxr-xr-x`, with no ACL entries, so none is group-writable.
+
+Both macOS items in H15's "to check on the platforms" list were checked here with scratch
+keychains, and the search list was restored afterwards:
+- An identity's key is confined to the searched keychain.
+- A search of a locked keychain needs no interaction.
+`copy_items` now turns interaction off as well. What's left needs other hosts: H15's three Windows
+checks, the Windows runs of LM6, L21, L27 and the ACE fix, and L23 against a real user FUSE mount.
 
 ## 1. Summary
 
@@ -367,11 +378,9 @@ As in the first plan:
   entry.
 - Also tick the six first-review "Second review" cross-reference boxes (LM1, L5, L9, L10, H2, H9)
   when the matching new finding is fixed.
-- Findings likely to apply to the other ports are recorded in
-  `hkdfguard-dotnet/docs/security-review-findings.md` once confirmed there:
-  - M3 and LM5, if they share the release design.
-  - LM3, L15, L16 and L17 (the Vault clients).
-  - LM4, L19 and L20.
+- Dropped (2026-12-23): recording findings that may apply to the other ports in
+  `hkdfguard-dotnet/docs/security-review-findings.md`. That document was removed on purpose
+  (`2d1176d` in hkdfguard-dotnet), and nothing replaces it.
 
 Still open from the first review, and not part of this plan: the outside-the-repo checks (the
 `release` environment's branch rule and admin bypass, the `NPM_TOKEN` secret and its token,

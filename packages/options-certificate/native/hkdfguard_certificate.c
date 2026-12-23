@@ -912,7 +912,11 @@ static OSStatus copy_items(SecKeychainRef keychain, int identities, CFArrayRef* 
   CFRelease(search_list);
   if (query == NULL) return errSecAllocate;
   CFTypeRef result = NULL;
+  /* Listing references needs no unlock (checked on macOS 27.3: a locked keychain answers at once,
+     with interaction off), but a search must never be the call that puts up a dialog. */
+  Boolean interaction = interaction_off();
   OSStatus status = SecItemCopyMatching(query, &result);
+  interaction_restore(interaction);
   CFRelease(query);
   if (status == errSecItemNotFound) return errSecSuccess;
   if (status != errSecSuccess) return status;

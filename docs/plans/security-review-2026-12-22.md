@@ -936,7 +936,7 @@ outputs. Correct the comment.
 
 #### LM6. Windows: one oplocked file can saturate libuv's thread pool
 
-- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md); not yet run on Windows): `withWindowsFileAsync` runs one open per path at a time; lookups of a path whose open is in flight wait for it and then see its quarantine, so 100 lookups of an oplocked file make one open and all get `EBUSY`. Async opens across all paths are capped at two (`MAX_ASYNC_OPENS`), so at least two thread-pool threads stay free for other work. README updated. Tested with a fake add-on.
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md), `a548e52`; not yet run on Windows): `withWindowsFileAsync` runs one open per path at a time; lookups of a path whose open is in flight wait for it and then see its quarantine, so 100 lookups of an oplocked file make one open and all get `EBUSY`. Async opens across all paths are capped at two (`MAX_ASYNC_OPENS`), so at least two thread-pool threads stay free for other work. README updated. Tested with a fake add-on.
 
 **Where:** `packages/securefile/src/trustedfile.ts:256-260` (`withWindowsFileAsync`), `:268-275`
 (`beforeWindowsOpen`), `:337-352` (the quarantine); `packages/securefile/native/hkdfguard_securefile.c:506-510`;
@@ -967,7 +967,7 @@ worker, or open on a dedicated thread.
 
 #### L15. Every Vault GET is retried as replay-safe
 
-- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)): decision D10. A read with a `creds` or `sts` segment, or a GCP `roleset`/`static-account`/`impersonated-account` `key` or `token`, is retried as a write; `cubbyhole/response` joins unwrap and rewrap as never retried. Documented on `defaultRetryPolicy`, with `checkRetry` for other engines.
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md), `a548e52`): decision D10. A read with a `creds` or `sts` segment, or a GCP `roleset`/`static-account`/`impersonated-account` `key` or `token`, is retried as a write; `cubbyhole/response` joins unwrap and rewrap as never retried. Documented on `defaultRetryPolicy`, with `checkRetry` for other engines.
 
 **Where:** `packages/integration-hashicorpvault/src/retry.ts:27-28, 63-66`.
 
@@ -994,7 +994,7 @@ and let callers pass a policy.
 
 #### L16. Control characters in a generic Vault path are retried as a network failure, and logged raw
 
-- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)): `v1Path` refuses anything outside `\x21-\x7e`, by position. The retry loop asks the policy only about errors from the request's own `error` event, so a synchronous throw (Node refusing the request, `putProtectedToken`) is thrown at once. Paths in log lines and error messages have control characters escaped.
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md), `a548e52`): `v1Path` refuses anything outside `\x21-\x7e`, by position. The retry loop asks the policy only about errors from the request's own `error` event, so a synchronous throw (Node refusing the request, `putProtectedToken`) is thrown at once. Paths in log lines and error messages have control characters escaped.
 
 **Where:** `packages/integration-hashicorpvault/src/sender.ts:113-125` (`v1Path` refuses only `?`,
 `#` and dot segments); `src/client.ts:765-772, 785-787`; `src/retry.ts:64`.
@@ -1019,7 +1019,7 @@ network `code`.
 
 #### L17. An empty single-segment Vault parameter is accepted
 
-- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)): `escapeSingleSegment` refuses `''`; the generated-API test covers it. Vault's 301 itself is still unconfirmed, and doesn't matter now.
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md), `a548e52`): `escapeSingleSegment` refuses `''`; the generated-API test covers it. Vault's 301 itself is still unconfirmed, and doesn't matter now.
 
 **Where:** `packages/integration-hashicorpvault/src/sender.ts:77-84` (`escapeSingleSegment('')`
 returns `''`).
@@ -1042,7 +1042,7 @@ dot segments.
 
 #### L18. PKCS #1 v1.5 decryption with a provider key is refused only if Node throws
 
-- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)): `ProviderKeySource.decrypt` refuses `pkcs1` before calling `privateDecrypt`, with the store source's message (shared as `refusePkcs1Decryption`); `decryptionRefused` stays as a second line. Tested with a provider source over a key Node would decrypt PKCS #1 v1.5 with.
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md), `a548e52`): `ProviderKeySource.decrypt` refuses `pkcs1` before calling `privateDecrypt`, with the store source's message (shared as `refusePkcs1Decryption`); `decryptionRefused` stays as a second line. Tested with a provider source over a key Node would decrypt PKCS #1 v1.5 with.
 
 **Where:** `packages/options-certificate/src/loaded.ts:164-170` (`ProviderKeySource.decrypt`),
 `:445-451` (`decryptionRefused`); compare `StoreKeySource.decrypt`, `:42-46`.
@@ -1069,7 +1069,7 @@ for an application that exposes `decrypt(…, { padding: RSA_PKCS1_PADDING })` r
 
 #### L19. The DER amplification fix (H2) misses two shapes
 
-- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)): `octets` measures then copies its segments straight from the source (no `Buffer` per segment), at most 65,536 across all levels; `readAt`'s indefinite-length loop refuses past `MAX_CHILDREN`, and one `read()` or `children()` call walks at most 65,536 elements, shared across nested indefinite lengths. Both of the review's shapes, at 4 MiB and 1 MiB, are refused in well under 200 ms. The total is 65,536 rather than the plan's 4,096 so that 1 KiB segments of a 4 MiB file still read.
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md), `a548e52`): `octets` measures then copies its segments straight from the source (no `Buffer` per segment), at most 65,536 across all levels; `readAt`'s indefinite-length loop refuses past `MAX_CHILDREN`, and one `read()` or `children()` call walks at most 65,536 elements, shared across nested indefinite lengths. Both of the review's shapes, at 4 MiB and 1 MiB, are refused in well under 200 ms. The total is 65,536 rather than the plan's 4,096 so that 1 KiB segments of a 4 MiB file still read.
 
 **Where:** `packages/abstractions/src/internal/der.ts:182-200` (`octets`, `collect`) and `:53-61`
 (`readAt`, indefinite lengths). Reached from `pkcs12.ts:200`, before `verifyMac`.
@@ -1108,7 +1108,7 @@ both shapes.
 
 #### L20. `Thumbprint` on a trust-only file pins only the first certificate
 
-- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)): decision D11. With `Thumbprint` and no key, the loader drops the rest of the file, so `chain` is empty and `createSecureContext` trusts only the pinned certificate; the README says so. Tested with a TLS handshake. The .NET loader returns a single certificate, so there is no difference to record there.
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md), `a548e52`): decision D11. With `Thumbprint` and no key, the loader drops the rest of the file, so `chain` is empty and `createSecureContext` trusts only the pinned certificate; the README says so. Tested with a TLS handshake. The .NET loader returns a single certificate, so there is no difference to record there.
 
 **Where:** `packages/options-certificate/src/loader.ts:143`; `src/loaded.ts:347-350, 390`;
 `README.md:71-75`.
@@ -1125,7 +1125,7 @@ the rest of the file is trusted too.
 
 #### L21. Windows: links on the path are still followed before the trust check
 
-- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md); not yet run on Windows): `fullPath()` checks the path's form (a UNC path is refused without a drive-type call) before and after expanding short names. The pre-open walk stops at a missing folder with `ENOENT` and nothing is opened. New `verifyTrustedLocationSync(path, trust, kind)` runs the add-on's folder walk (and, for a file, its attribute check) without following links; `JsonSecretsFileReadOnlyCache` (constructor and every `signatureOf`), `FilePerSecretCache` and the Vault CA directory call it before any Node `fs` call on the path. Tested with a fake add-on.
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md), `a548e52`; not yet run on Windows): `fullPath()` checks the path's form (a UNC path is refused without a drive-type call) before and after expanding short names. The pre-open walk stops at a missing folder with `ENOENT` and nothing is opened. New `verifyTrustedLocationSync(path, trust, kind)` runs the add-on's folder walk (and, for a file, its attribute check) without following links; `JsonSecretsFileReadOnlyCache` (constructor and every `signatureOf`), `FilePerSecretCache` and the Vault CA directory call it before any Node `fs` call on the path. Tested with a fake add-on.
 
 L10's fix promises that a symbolic link or a junction to `\\host\share` on the path is refused with
 no SMB connection. Three places break that:
@@ -1158,7 +1158,7 @@ names.
 
 #### L22. The pipeline's output-folder check can be passed through a symbolic link above the folder
 
-- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)): on Linux and macOS `prepareFolder` walks from `/` with `lstat`, creating a missing folder only after its parent passes; a link above the folder must be owned by root or this account, and its `realpath` is checked from `/` down. The docstring and comment are corrected. Tested on macOS, and as root in a Debian container (`protected_symlinks=1`), where a link `lchown`ed to uid 1 is refused.
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md), `a548e52`): on Linux and macOS `prepareFolder` walks from `/` with `lstat`, creating a missing folder only after its parent passes; a link above the folder must be owned by root or this account, and its `realpath` is checked from `/` down. The docstring and comment are corrected. Tested on macOS, and as root in a Debian container (`protected_symlinks=1`), where a link `lchown`ed to uid 1 is refused.
 
 **Where:** `packages/pipeline/src/writer.ts:544-572` (`prepareFolder`, `checkFolderStatus`);
 `:204-205` (docstring).
@@ -1207,7 +1207,7 @@ rule". The public docstring at 204-205 still says "Only the folder itself is che
 
 #### L23. FUSE: an attacker-mounted filesystem passes the trusted-file checks
 
-- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md); not yet run against a real user FUSE mount): decision D12. `verifyLocalFilesystem` refuses, with `EPERM`, the file or any folder above it whose `statfs` type is FUSE unless its mount (found in `/proc/self/mountinfo` by `st_dev` and the longest mount point) has `user_id=0`; a mount that can't be found is refused. Tested with mountinfo fixtures, and against the real mountinfo in a Debian container. The `lstat` hang isn't closed: `resolveTrusted`'s walk runs before the filesystem check, so a user FUSE daemon that never answers can still stall it; the README says to keep trusted files off FUSE you don't control.
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md), `a548e52`; not yet run against a real user FUSE mount): decision D12. `verifyLocalFilesystem` refuses, with `EPERM`, the file or any folder above it whose `statfs` type is FUSE unless its mount (found in `/proc/self/mountinfo` by `st_dev` and the longest mount point) has `user_id=0`; a mount that can't be found is refused. Tested with mountinfo fixtures, and against the real mountinfo in a Debian container. The `lstat` hang isn't closed: `resolveTrusted`'s walk runs before the filesystem check, so a user FUSE daemon that never answers can still stall it; the README says to keep trusted files off FUSE you don't control.
 
 **Where:** `packages/securefile/src/unix.ts:284-287` (FUSE isn't in `NETWORK_FILESYSTEMS`);
 `src/trustedfile.ts:457-465`.
@@ -1237,7 +1237,7 @@ point to be the user's own.
 
 #### L24. A key superseded by `KeyRing.add` is never retired
 
-- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)): `KeyRing.add` calls `Rotation.superseded(previous, now)` when it supersedes a version, which stamps an ephemeral one and schedules its retirement; tested with scheduled rotation disabled.
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md), `a548e52`): `KeyRing.add` calls `Rotation.superseded(previous, now)` when it supersedes a version, which stamps an ephemeral one and schedules its retirement; tested with scheduled rotation disabled.
 
 **Where:** `packages/dek/src/keyring.ts:91` (`KeyRing.add`), `:351` and `:394-398`.
 
@@ -1308,7 +1308,7 @@ hold provisioned test keys.
 
 #### L27. Windows test provisioning merges into a pre-existing test folder's ACL
 
-- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md); not yet run on Windows): an existing test folder owned by anyone but SYSTEM, Administrators, TrustedInstaller or the test account is refused. Any other existing folder is deleted by handle, without following links, and made again with `New-ProtectedFolder`. The result is then checked: owned by Administrators, no inherited ACEs, and exactly the three grants. Nothing is merged with `icacls` any more. `Set-Acl` and `icacls /reset /T` weren't used because they act through a path and could follow a link the test account planted. The header now matches. The script parses in PowerShell 7.
+- [x] Fixed (2026-12-23, phase 5 of the [second remediation plan](security-remediation-second-review-2026-12-22.md), `a548e52`; not yet run on Windows): an existing test folder owned by anyone but SYSTEM, Administrators, TrustedInstaller or the test account is refused. Any other existing folder is deleted by handle, without following links, and made again with `New-ProtectedFolder`. The result is then checked: owned by Administrators, no inherited ACEs, and exactly the three grants. Nothing is merged with `icacls` any more. `Set-Acl` and `icacls /reset /T` weren't used because they act through a path and could follow a link the test account planted. The header now matches. The script parses in PowerShell 7.
 
 **Where:** `packages/native-interop/scripts/provision-windows-test-key.ps1:651-657`.
 
@@ -1348,38 +1348,38 @@ protected `Set-Acl`) instead of merging into it.
     and again when the tracer calls `traced`. A late second `decrypt` writes plaintext into a
     `result` buffer the caller may already have wiped or reused. This breaks the OpenTelemetry
     contract, so it is speculative. Fix: a `started` flag that makes `traced` a no-op after the
-    fallback. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)):** once the fallback has run the operation untraced, a late `traced` only ends its span; tested with a tracer that calls back after `startActiveSpan` returns.
+    fallback. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md), `099b99e`):** once the fallback has run the operation untraced, a late `traced` only ends its span; tested with a tracer that calls back after `startActiveSpan` returns.
   - The PKCS#12 budget comment (`packages/abstractions/src/internal/pkcs12.ts:36-41`) says "a few
     seconds at worst". By H1's timings (3.3–5.7 µs a hash), 2,400,000 blocks is about 8–14 s of
     blocked event loop. A no-password trust-only file costs two candidates × 600,000 SHA-512
-    iterations, about 7 s, before any MAC check. Correct the comment, or lower the caps. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)):** the comment gives these figures and advises reading such files off the hot path; the caps are unchanged.
+    iterations, about 7 s, before any MAC check. Correct the comment, or lower the caps. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md), `099b99e`):** the comment gives these figures and advises reading such files off the hot path; the caps are unchanged.
   - A latent over-read of up to 4 bytes in `security_descriptor`
     (`packages/native-interop/native/hkdfguard_native.c:1355-1360`): `Mask` is read before the ACE
     type is examined, so a header-only ACE last in the DACL is read past. Reaching it needs
     `WRITE_DAC` on the install folders (an administrator), and the value goes only to
     `winVerifyTrustedOnly`, which refuses unknown ACE types. Fix: check
-    `header->AceSize >= sizeof(ACE_HEADER) + sizeof(ACCESS_MASK)` first. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md); not yet run on Windows):** an ACE too short for its mask, or for the SID its type carries (`IsValidSid` and the length its sub-authority count gives), refuses the descriptor. Compiles with mingw-w64 `-Wall -Wextra -Werror` (with `-Wno-missing-field-initializers` for older code this mingw flags) and with gcc for Linux.
+    `header->AceSize >= sizeof(ACE_HEADER) + sizeof(ACCESS_MASK)` first. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md), `099b99e`; not yet run on Windows):** an ACE too short for its mask, or for the SID its type carries (`IsValidSid` and the length its sub-authority count gives), refuses the descriptor. Compiles with mingw-w64 `-Wall -Wextra -Werror` (with `-Wno-missing-field-initializers` for older code this mingw flags) and with gcc for Linux.
   - Vault request headers are built on a plain `{}` (`packages/integration-hashicorpvault/src/client.ts:801-805`).
     `HEADER_NAME` admits `constructor`, `toString` and `__proto__`, so an inherited value is sent or
-    the prototype replaced. Not security-relevant on its own. Fix: `Object.create(null)`. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)):** in `#sendOnce` and `vaultHeaders`; tested with custom headers named `constructor` and `toString`.
+    the prototype replaced. Not security-relevant on its own. Fix: `Object.create(null)`. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md), `099b99e`):** in `#sendOnce` and `vaultHeaders`; tested with custom headers named `constructor` and `toString`.
   - The Azure pipeline writer reads any 404 as missing (`packages/pipeline-azurekeyvault/src/writer.ts:122`);
     the cache requires `error.code === 'SecretNotFound'`. A proxy's 404 becomes
-    `SecretsNotFoundError` instead of the transport fault. It fails closed. Fix: match the cache. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)):** only `SecretNotFound` is missing; tested with a 404 of another code.
+    `SecretsNotFoundError` instead of the transport fault. It fails closed. Fix: match the cache. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md), `099b99e`):** only `SecretNotFound` is missing; tested with a 404 of another code.
   - The AWS cache skips its name check when a retry ends in not-found
     (`packages/cache-awssecretsmanager/src/cache.ts:106-113`). If a first attempt's 2xx body was
     captured, something outside the capture then failed retryably, and the second attempt answered
     `ResourceNotFoundException`, the captured value is cached without the `answered !== name` check.
-    Only the store could arrange this. Fix: return "missing" only when nothing was captured. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)):** not-found after a capture rejects with `InvalidSecretDataError`; tested with a client that captures a 200 and then fails not-found.
+    Only the store could arrange this. Fix: return "missing" only when nothing was captured. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md), `099b99e`):** not-found after a capture rejects with `InvalidSecretDataError`; tested with a client that captures a 200 and then fails not-found.
   - `NEVER_TRUSTED` (`packages/securefile/src/windows.ts:69-106`) still lacks S-1-18-2 (service
     asserted identity, held by every service logon) and S-1-3-1 (Creator Group). `28109ce` added
     S-1-18-1 and S-1-5-10, which this review also found. As with H14, this matters only if an
-    administrator lists one. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)):** both added, with tests.
+    administrator lists one. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md), `099b99e`):** both added, with tests.
   - macOS: `/Library` and `/Library/Application Support` are accepted when root-owned and writable by
     `admin` or `wheel`, with no sticky bit (`packages/native-interop/src/macpolicy.ts:22-23, 87`). An
     `admin` member could rename `HkdfGuard` aside between verification and `dlopen`;
     `macVerifyLoadedImage` compares only the path, and `macVerifyMappedImage` only the version and
     dependency names. Documented (check 2 in the header). Whether stock macOS makes those folders
-    group-writable is *unconfirmed*. Fix, if wanted: require the sticky bit or no group write. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md)):** decision D15, documented in `macpolicy.ts`'s check 2; no code change.
+    group-writable is *unconfirmed*. Fix, if wanted: require the sticky bit or no group write. **Checked (2026-12-23) on macOS 27.3 (26C62):** stock `/Library` (root:wheel), `/Library/Application Support` and `/Users` (root:admin) are `drwxr-xr-x` with no ACL entries, so none is group-writable; D15 stands. **Fixed (2026-12-23, phase 6 of the [second remediation plan](security-remediation-second-review-2026-12-22.md), `099b99e`):** decision D15, documented in `macpolicy.ts`'s check 2; no code change.
   - To check on the platforms (no trigger established):
     - Windows: `windows_group_matches` (`hkdfguard_certificate.c:304-323`) fails every operation if
       a third-party KSP doesn't implement `NCRYPT_ALGORITHM_GROUP_PROPERTY`: fail-closed, but an
@@ -1390,8 +1390,15 @@ protected `Set-Acl`) instead of merging into it.
       as "no value". Not attacker-controlled.
     - macOS: `SecItemCopyMatching` in `copy_items` (`hkdfguard_certificate.c:895-925`) runs without
       `interaction_off()`. Confirm that an identity search on a locked keychain can't prompt.
+      **Checked (2026-12-23, macOS 27.3):** with interaction off, the add-on's query on a locked
+      file keychain returned its identity and certificate at once (status 0, about 2 ms), so listing
+      references needs no unlock. `copy_items` now turns interaction off anyway, like every other
+      keychain call there. The add-on's tests, which read the login keychain, pass.
     - macOS: the `kSecMatchSearchList` confinement was confirmed for certificates only; confirm it
-      for an identity's key too.
+      for an identity's key too. **Confirmed (2026-12-23, macOS 27.3):** keychain A held only a
+      certificate, and B held that certificate and its private key. The add-on's identity query on A
+      found no identity, with B off the search list and with B on it. The same query on B found the
+      identity, and its key was in B.
 
 ### Fixes from the first review checked and found correct
 
