@@ -5,7 +5,7 @@ import { VaultJsonError } from './client-errors.js';
 import { formatGoDuration, parseGoDuration } from './duration.js';
 import { decrypt, makeProtector } from './fake-vault.test-support.js';
 import { AliCloudLoginRequest, KvV2ReadResponse } from './generated/schema.js';
-import { JsonKind, JsonValue, JsonWriter } from './json.js';
+import { JsonKind, JsonValue, JsonWriter, MAX_JSON_VALUES } from './json.js';
 import { readResponse } from './response.js';
 
 function written(write: (writer: JsonWriter) => void): string {
@@ -35,6 +35,20 @@ describe('Go durations', () => {
 });
 
 describe('JsonValue', () => {
+  it(`reads at most ${MAX_JSON_VALUES} values from one document, however they are nested or wrapped`, () => {
+    assert.equal(MAX_JSON_VALUES, 1_000_000);
+    const array = (count: number) => `[${'0,'.repeat(count - 1)}0]`;
+    // The array is a value too.
+    assert.equal(JsonValue.parse(array(MAX_JSON_VALUES - 1)).kind, JsonKind.array);
+    assert.throws(() => JsonValue.parse(array(MAX_JSON_VALUES)), (e: unknown) => e instanceof VaultJsonError && /more than 1000000 values/.test(e.message));
+    assert.throws(() => JsonValue.parse(`{"a":${array(MAX_JSON_VALUES / 2)},"b":${array(MAX_JSON_VALUES / 2)}}`), VaultJsonError);
+    // A response's envelope reads its members from one reader: the budget is the whole body's.
+    const protector = makeProtector();
+    const envelope = new TextEncoder().encode(`{"data":{"a":${array(MAX_JSON_VALUES / 2)}},"warnings":${array(MAX_JSON_VALUES / 2)}}`);
+    assert.throws(() => readResponse(envelope, protector, (json) => json), VaultJsonError);
+    assert.equal(readResponse(new TextEncoder().encode(`{"data":{"a":${array(1000)}}}`), protector, (json) => json)?.data?.member('a').kind, JsonKind.array);
+  });
+
   it('reads a string property from whatever JSON stands in its place, as text', () => {
     const json = JsonValue.parse('{"s":"x","n":1.50,"b":true,"o":{"a":[1]},"z":null}');
     assert.deepEqual(['s', 'n', 'b', 'o', 'z'].map((m) => json.member(m).readString()), ['x', '1.50', 'true', '{"a":[1]}', undefined]);

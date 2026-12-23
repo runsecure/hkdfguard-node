@@ -8,7 +8,7 @@ export { VaultClient } from './client.js';
 export { formatGoDuration, parseGoDuration } from './duration.js';
 export { AuthApi, SecretsApi, SystemApi, VaultApis } from './generated/index.js';
 export * from './generated/schema.js';
-export { JsonKind, JsonValue, JsonWriter, type VaultModel } from './json.js';
+export { JsonKind, JsonValue, JsonWriter, MAX_JSON_VALUES, type VaultModel } from './json.js';
 export { compareReplicationStates, ReplicationForwardingMode, VaultReplication, VaultReplicationState } from './replication.js';
 export {
   VaultMfaRequirement, VaultRawResponse, type VaultMfaConstraint, type VaultMfaMethod, type VaultResponse, type VaultResponseAuth,

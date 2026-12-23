@@ -10,7 +10,7 @@ import { HkdfGuardError, wipe, type DataProtector } from '@runsecure/hkdfguard-a
 import { delay, untilAborted } from '@runsecure/hkdfguard-abstractions/internal';
 import { checkTlsOptions, connectTo, NAMESPACE_HEADER, REQUEST_HEADER, retryDelay, TOKEN_HEADER, type VaultApiBase } from './connection.js';
 import { VaultRequestError } from './errors.js';
-import { createSecureContextOptions, type VaultTlsOptions } from './tls.js';
+import { createSecureContextOptions, MIN_TLS_VERSION, type VaultTlsOptions } from './tls.js';
 import { isValidToken, MAX_TOKEN_LENGTH, type VaultTokenProvider, type VaultTokenSource } from './token.js';
 
 // Failures another attempt may not meet: no answer at all (connection refused or reset, DNS), a
@@ -271,7 +271,10 @@ export function httpsAgentFor(agent: HttpAgent | undefined, tls: VaultTlsOptions
   if (agent !== undefined) return { agent, own: false };
   // rejectUnauthorized is said, not left to Node's default, which NODE_TLS_REJECT_UNAUTHORIZED=0 turns off
   // for the whole process: Vault's certificate goes unverified only through VaultTlsOptions.insecureSkipVerify.
-  return { agent: tls !== undefined ? createVaultAgent(tls) : new HttpsAgent({ keepAlive: true, rejectUnauthorized: true }), own: true };
+  return {
+    agent: tls !== undefined ? createVaultAgent(tls) : new HttpsAgent({ keepAlive: true, rejectUnauthorized: true, minVersion: MIN_TLS_VERSION }),
+    own: true,
+  };
 }
 
 /**

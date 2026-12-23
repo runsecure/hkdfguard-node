@@ -26,8 +26,10 @@ export type RetryPolicy = (statusCode: number, failure: unknown, attempt: RetryA
 
 // Methods whose replay changes nothing Vault holds.
 const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'LIST']);
-// A wrapping token can be unwrapped once: a replay after a lost answer fails as if it had been stolen.
-const UNWRAP_PATH = '/v1/sys/wrapping/unwrap';
+// A wrapping token can be unwrapped, or rewrapped, once: a replay after a lost answer fails as if it
+// had been stolen. Vault serves both under any namespace path too (/v1/ns1/sys/wrapping/unwrap), and
+// under the address's own path prefix.
+const SINGLE_USE_ENDINGS = ['/sys/wrapping/unwrap', '/sys/wrapping/rewrap'];
 
 /**
  * How long to wait before a retry, in milliseconds: called with
@@ -49,7 +51,8 @@ const CERTIFICATE_FAILURE = /^(ERR_TLS_CERT_ALTNAME_INVALID|DEPTH_ZERO_SELF_SIGN
  *    the attempt failed before a connection was made, or Vault answered 412, 429 or 503 (sealed, or
  *    a standby). A write whose answer was lost, or answered 500, 502 or 504, may have been made: a
  *    replay could create a second token or secret ID, or rotate a key twice.
- *  - `sys/wrapping/unwrap` is never retried: a wrapping token can be used once.
+ *  - `sys/wrapping/unwrap` and `sys/wrapping/rewrap` are never retried, under any namespace path:
+ *    a wrapping token can be used once.
  *
  * Without `attempt` (a policy of its own that doesn't pass it along), every request is treated as
  * a write.
@@ -170,7 +173,7 @@ export class VaultRateLimiter {
 }
 
 // The path - percent-decoded, its repeated and trailing slashes dropped, as Vault routes it - is
-// sys/wrapping/unwrap's.
+// sys/wrapping/unwrap's or rewrap's, under any prefix.
 function isUnwrap(path: unknown): boolean {
   if (typeof path !== 'string') return false;
   let decoded = path.split('?', 1)[0]!;
@@ -179,7 +182,8 @@ function isUnwrap(path: unknown): boolean {
   } catch {
     // Not percent-encoding Vault would read: compared as it is.
   }
-  return decoded.replace(/\/{2,}/g, '/').replace(/\/+$/, '') === UNWRAP_PATH;
+  const normalized = decoded.replace(/\/{2,}/g, '/').replace(/\/+$/, '');
+  return SINGLE_USE_ENDINGS.some((ending) => normalized.endsWith(ending));
 }
 
 function isCertificateFailure(failure: unknown): boolean {

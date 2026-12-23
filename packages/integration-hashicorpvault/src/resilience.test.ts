@@ -104,14 +104,21 @@ describe('VaultClient retries', () => {
     assert.equal(defaultRetryPolicy(503, undefined), true);
   });
 
-  it('never retries an unwrap, however its path is spelled', () => {
+  it('never retries an unwrap or rewrap, however its path is spelled, in any namespace', () => {
     const refused = Object.assign(new Error('refused'), { code: 'ECONNREFUSED' });
-    for (const path of ['/v1/sys/wrapping/unwrap', '/v1/sys//wrapping/unwrap/', '/v1/sys/wrapping/%75nwrap']) {
+    for (const path of [
+      '/v1/sys/wrapping/unwrap', '/v1/sys//wrapping/unwrap/', '/v1/sys/wrapping/%75nwrap', '/v1/ns1/sys/wrapping/unwrap',
+      '/v1/ns1/ns2/sys/wrapping/unwrap/', '/vault/v1/sys/wrapping/unwrap', '/v1/ns1%2Fsys/wrapping/unwrap', '/v1/sys/wrapping/rewrap',
+      '/v1/team/sys/wrapping/rewrap?x=1', '/v1/sys/wrapping/%72ewrap',
+    ]) {
       const unwrap = { method: 'PUT', path, mayHaveReachedVault: false };
       for (const status of [412, 429, 503]) assert.equal(defaultRetryPolicy(status, undefined, unwrap), false, `${path} ${status}`);
       assert.equal(defaultRetryPolicy(0, refused, unwrap), false, path);
     }
-    assert.equal(defaultRetryPolicy(503, undefined, { method: 'PUT', path: '/v1/sys/wrapping/rewrap', mayHaveReachedVault: true }), true);
+    // Wrapping's other paths, and a path that only contains the words, are writes like any other.
+    for (const path of ['/v1/sys/wrapping/lookup', '/v1/sys/wrapping/wrap', '/v1/secret/data/sys/wrapping/unwrapped', '/v1/sys/wrapping/unwrap/x']) {
+      assert.equal(defaultRetryPolicy(503, undefined, { method: 'PUT', path, mayHaveReachedVault: true }), true, path);
+    }
   });
 
   it('sends a write whose connection drops once, not three times', async () => {
@@ -216,6 +223,28 @@ describe('VaultClient redirects', () => {
     assert.ok(h.vault.requests.every((r) => r.target === '/v1/a'), 'the other host was never asked');
     assert.throws(() => h.client({ followRedirects: true, redirectHosts: ['a b'] }), /redirectHosts must be/);
     assert.throws(() => h.client({ followRedirects: true, redirectHosts: 'localhost' as never }), /redirectHosts must be/);
+  });
+
+  it("follows a redirect to the address's own host only on its own port, unless redirectHosts lists the host", async () => {
+    const reason = "the redirect is to another port of the address's host; list the host in redirectHosts to follow it there";
+    const address = new URL(h.vault.address);
+    const otherPort = h.vault.port === 65535 ? 65534 : h.vault.port + 1;
+    for (const location of [`http://${address.hostname}:${otherPort}/v1/b`, `http://${address.hostname}/v1/b`, `https://${address.hostname}:${otherPort}/v1/b`]) {
+      h.vault.answer(307, '', { Location: location });
+      await assert.rejects(h.client({ followRedirects: true }).read('a'), (error: unknown) =>
+        error instanceof VaultRedirectError && error.reason === reason, location);
+    }
+    assert.ok(h.vault.requests.every((r) => r.target === '/v1/a'), 'the other port was never asked');
+
+    // The same port, named the way the address names it: followed.
+    h.vault.answer(307, '', { Location: `http://${address.hostname}:${h.vault.port}/v1/b` });
+    await h.client({ followRedirects: true }).read('a');
+    assert.equal(h.vault.requests.at(-1)!.target, '/v1/b');
+
+    // Listed, the host is followed to another port: here, one nothing listens on.
+    h.vault.answer(307, '', { Location: `http://${address.hostname}:${otherPort}/v1/b` });
+    await assert.rejects(h.client({ followRedirects: true, redirectHosts: [address.hostname] }).read('a'),
+      (error: unknown) => !(error instanceof VaultRedirectError));
   });
 
   it("reads the options once: changing the caller's object later changes nothing", async () => {

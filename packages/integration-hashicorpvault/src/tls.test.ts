@@ -5,7 +5,7 @@ import { Agent as HttpsAgent, createServer, get, type Server } from 'node:https'
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { TLSSocket } from 'node:tls';
+import { createSecureContext, type SecureVersion, type TLSSocket } from 'node:tls';
 import { once } from 'node:events';
 import { afterEach, describe, it } from 'node:test';
 import { InvalidArgumentError, type DataProtector } from '@runsecure/hkdfguard-abstractions';
@@ -68,10 +68,10 @@ interface Answer {
 
 // An https server for vault.test, signed by the test CA, asking for - and, if `requireClient`,
 // requiring - a client certificate chaining to that CA. Answers with whom it saw.
-async function startServer(requireClient = false): Promise<number> {
+async function startServer(requireClient = false, versions: { minVersion?: SecureVersion; maxVersion?: SecureVersion; ciphers?: string } = {}): Promise<number> {
   const server: Server = createServer({
     key: readFileSync(fixture('server.key')), cert: readFileSync(fixture('server.pem')), ca: readFileSync(fixture('ca.pem')),
-    requestCert: true, rejectUnauthorized: requireClient,
+    requestCert: true, rejectUnauthorized: requireClient, ...versions,
   }, (request, response) => {
     const socket = request.socket as TLSSocket;
     const peer = socket.getPeerCertificate();
@@ -94,6 +94,10 @@ function call(agent: HttpsAgent, port: number): Promise<Answer> {
     }).on('error', reject);
   });
 }
+
+// node:tls itself, whose DEFAULT_MIN_VERSION --tls-min-v1.0 sets: assigned here as that flag would.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const nodeTls = require('node:tls') as { DEFAULT_MIN_VERSION: string; DEFAULT_CIPHERS: string };
 
 const refused = (pattern: RegExp) => (error: unknown) => error instanceof InvalidArgumentError && pattern.test(error.message);
 
@@ -239,6 +243,58 @@ describe('VaultTlsOptions: trusting Vault', () => {
     for (const fileTrust of [{ windowsPrincipals: [] }, 'S-1-5-18', 1001]) {
       assert.throws(() => createVaultAgentAsGiven({ serverCertificateFile: fixture('ca.pem'), fileTrust: fileTrust as unknown as KeyFileTrust }),
         refused(/fileTrust must be a KeyFileTrust/));
+    }
+  });
+
+  it('connects only over TLS 1.2 or later, even when the process default allows older', async (t) => {
+    // OpenSSL 3 offers TLS 1.0 and 1.1 only at security level 0, so both ends ask for it.
+    const old = { minVersion: 'TLSv1' as const, maxVersion: 'TLSv1.1' as const, ciphers: 'DEFAULT@SECLEVEL=0' };
+    const port = await startServer(false, old);
+    try {
+      await call(new HttpsAgent({ rejectUnauthorized: false, ...old }), port);
+    } catch {
+      t.skip("this Node's OpenSSL can't speak TLS 1.1 at all, so there is nothing to refuse");
+      return;
+    }
+    const defaultMinimum = nodeTls.DEFAULT_MIN_VERSION;
+    const defaultCiphers = nodeTls.DEFAULT_CIPHERS;
+    nodeTls.DEFAULT_MIN_VERSION = 'TLSv1'; // as --tls-min-v1.0 sets it
+    // As an OpenSSL configured at security level 0 would: a secure context built
+    // for a CA or client certificate then refuses TLS 1.1 only by its own minimum.
+    nodeTls.DEFAULT_CIPHERS = old.ciphers;
+    try {
+      const options = { ciphers: old.ciphers };
+      await assert.rejects(call(createVaultAgent({ insecureSkipVerify: true }, options), port), /protocol|version/i);
+      await assert.rejects(call(createVaultAgent({ insecureSkipVerify: false, serverCertificateFile: fixture('ca.pem') }, options), port), /protocol|version/i);
+      const connector = new VaultConnector(apiBase(`https://127.0.0.1:${port}`, 'a token'));
+      cleanups.push(() => connector.close());
+      assert.equal((connector.agent as HttpsAgent & { options: { minVersion?: string } }).options.minVersion, 'TLSv1.2');
+    } finally {
+      nodeTls.DEFAULT_MIN_VERSION = defaultMinimum;
+      nodeTls.DEFAULT_CIPHERS = defaultCiphers;
+    }
+  });
+
+  it("refuses a caller's agent that allows TLS older than 1.2", () => {
+    for (const options of [{ minVersion: 'TLSv1' }, { minVersion: 'TLSv1.1' }, { secureProtocol: 'TLSv1_method' }, { secureProtocol: 'TLSv1_1_method' }] as const) {
+      const agent = new HttpsAgent(options);
+      cleanups.push(() => agent.destroy());
+      assert.throws(() => checkTlsOptions(agent, undefined), refused(/older than 1\.2/), JSON.stringify(options));
+    }
+    for (const options of [{ minVersion: 'TLSv1.2' }, { minVersion: 'TLSv1.3' }, {}, { secureContext: createSecureContext({}) }] as const) {
+      const agent = new HttpsAgent(options);
+      cleanups.push(() => agent.destroy());
+      checkTlsOptions(agent, undefined);
+    }
+    // An agent that says nothing takes the process default: refused when that is lowered.
+    const defaultMinimum = nodeTls.DEFAULT_MIN_VERSION;
+    nodeTls.DEFAULT_MIN_VERSION = 'TLSv1.1';
+    try {
+      const agent = new HttpsAgent({});
+      cleanups.push(() => agent.destroy());
+      assert.throws(() => checkTlsOptions(agent, undefined), refused(/older than 1\.2/));
+    } finally {
+      nodeTls.DEFAULT_MIN_VERSION = defaultMinimum;
     }
   });
 

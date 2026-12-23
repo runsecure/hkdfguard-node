@@ -117,7 +117,7 @@ interface Shared {
   readonly options: VaultClientOptions;
   readonly tokenProtector: DataProtector;
   readonly logger: Logger | undefined;
-  readonly redirectHosts: ReadonlySet<string>; // lower case, without brackets: the address's host and redirectHosts
+  readonly redirectHosts: ReadonlySet<string>; // lower case, without brackets: redirectHosts, followed to any port
   readonly requestTimeoutMs: number;
   readonly maxResponseBytes: number;
   readonly retryWaitMinMs: number;
@@ -281,7 +281,7 @@ export class VaultClient extends VaultApis {
       throw new InvalidArgumentError('redirectHosts must be an array of host names or IP addresses.');
     }
     const hostKey = (host: string) => (host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host).toLowerCase();
-    const redirectHostSet = new Set([hostKey(base.hostname), ...redirectHosts.map(hostKey)]);
+    const redirectHostSet = new Set(redirectHosts.map(hostKey));
     // The TLS settings read once, here: a certificate that can't be read fails the constructor.
     const https = httpsAgentFor(options.agent, options.tls);
 
@@ -734,8 +734,17 @@ export class VaultClient extends VaultApis {
     if (scheme !== 'https:' && !(scheme === 'http:' && (isLoopback(location.hostname) || this.#shared.options.allowUnencryptedHttp === true))) {
       throw new VaultRedirectError(status, 'the redirect would send the token over unencrypted http', text, request.method, request.url);
     }
+    // The address's own host only on its own port: another port may be another service. A host
+    // redirectHosts lists, on any port.
     if (!this.#shared.redirectHosts.has(hostname.toLowerCase())) {
-      throw new VaultRedirectError(status, 'the redirect is to a host neither the address nor redirectHosts names', text, request.method, request.url);
+      if (hostname.toLowerCase() !== this.#shared.hostname.toLowerCase()) {
+        throw new VaultRedirectError(status, 'the redirect is to a host neither the address nor redirectHosts names', text, request.method, request.url);
+      }
+      const port = location.port === '' ? (scheme === 'https:' ? 443 : 80) : Number(location.port);
+      const addressPort = this.#shared.port ?? (this.#shared.https ? 443 : 80);
+      if (port !== addressPort) {
+        throw new VaultRedirectError(status, "the redirect is to another port of the address's host; list the host in redirectHosts to follow it there", text, request.method, request.url);
+      }
     }
     return { https: scheme === 'https:', hostname, port: location.port === '' ? undefined : Number(location.port), path: location.pathname + location.search };
   }

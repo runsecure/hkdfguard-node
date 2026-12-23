@@ -150,7 +150,15 @@ export interface VaultTlsAgentOptions {
   secureContext?: SecureContext;
   rejectUnauthorized?: boolean;
   servername?: string;
+  minVersion: typeof MIN_TLS_VERSION;
 }
+
+/**
+ * The oldest TLS version any connection to Vault uses: TLS 1.2, said explicitly on every agent and
+ * secure context this package builds, so neither Node's --tls-min-v1.0 / --tls-min-v1.1 nor a
+ * changed tls.DEFAULT_MIN_VERSION can lower it.
+ */
+export const MIN_TLS_VERSION = 'TLSv1.2';
 
 /**
  * The agent options `tls` comes to: one secure context holding its CA certificates and client
@@ -160,7 +168,7 @@ export interface VaultTlsAgentOptions {
  */
 export function createSecureContextOptions(tls: VaultTlsOptions): VaultTlsAgentOptions {
   check(tls);
-  const result: VaultTlsAgentOptions = {};
+  const result: VaultTlsAgentOptions = { minVersion: MIN_TLS_VERSION };
   if (tls.serverName !== undefined) result.servername = tls.serverName;
   // Said either way, not left to Node's default: NODE_TLS_REJECT_UNAUTHORIZED=0 would turn verification
   // off for the whole process, with none of the warning below.
@@ -175,7 +183,8 @@ export function createSecureContextOptions(tls: VaultTlsOptions): VaultTlsAgentO
   const identity = clientIdentity(tls);
   if (ca === undefined && identity === undefined) return result;
   try {
-    const details: { ca?: string[]; cert?: string; key?: Buffer } = {};
+    // The context's own minimum too: a connection given a secure context takes its versions from it.
+    const details: { ca?: string[]; cert?: string; key?: Buffer; minVersion: typeof MIN_TLS_VERSION } = { minVersion: MIN_TLS_VERSION };
     if (ca !== undefined) details.ca = ca;
     if (identity !== undefined) {
       details.cert = identity.chain;

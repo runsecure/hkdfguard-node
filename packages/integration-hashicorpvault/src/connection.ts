@@ -2,6 +2,7 @@
 // writer - checks about Vault's address, the paths under it and how it is reached.
 import { Agent as HttpAgent } from 'node:http';
 import { isIPv4 } from 'node:net';
+import * as tlsDefaults from 'node:tls';
 import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
 import type { VaultTlsOptions } from './tls.js';
 
@@ -222,14 +223,34 @@ export function checkConnectionOptions(options: VaultConnectionOptions, defaultM
 }
 
 /**
- * Refuses `agent` and `tls` both set - each says how to connect - and checks their types.
- * @throws InvalidArgumentError agent isn't an http(s).Agent, tls isn't an object, or both are set
+ * Refuses `agent` and `tls` both set - each says how to connect - and checks their types, and that
+ * a caller's agent doesn't allow TLS older than 1.2.
+ * @throws InvalidArgumentError agent isn't an http(s).Agent, tls isn't an object, both are set, or
+ *   the agent's minimum TLS version is below 1.2
  */
 export function checkTlsOptions(agent: unknown, tls: unknown): void {
   if (agent !== undefined && !(agent instanceof HttpAgent)) throw new InvalidArgumentError('agent must be an https.Agent.');
+  if (agent !== undefined) checkAgentTlsVersion(agent);
   if (tls !== undefined && (typeof tls !== 'object' || tls === null)) throw new InvalidArgumentError('tls must be a VaultTlsOptions object.');
   if (agent !== undefined && tls !== undefined) {
     throw new InvalidArgumentError('Set agent or tls, not both: an agent already says how to connect, and would ignore tls.');
+  }
+}
+
+const OLD_TLS_VERSIONS = new Set(['TLSv1', 'TLSv1.1']);
+
+/**
+ * Refuses a caller's agent whose minimum TLS version is below 1.2: one it sets (minVersion, or a
+ * secureProtocol pinning an older version), or - when it sets neither, nor a secure context of its
+ * own - Node's default, which --tls-min-v1.0 and --tls-min-v1.1 lower. A secure context the agent
+ * brings carries its own versions, which can't be read back, and is left to its maker.
+ */
+function checkAgentTlsVersion(agent: HttpAgent): void {
+  const options = (agent as HttpAgent & { options?: { minVersion?: unknown; secureProtocol?: unknown; secureContext?: unknown } }).options ?? {};
+  const secureProtocol = typeof options.secureProtocol === 'string' ? options.secureProtocol : undefined;
+  const minimum = options.minVersion ?? (options.secureContext === undefined && secureProtocol === undefined ? tlsDefaults.DEFAULT_MIN_VERSION : undefined);
+  if ((typeof minimum === 'string' && OLD_TLS_VERSIONS.has(minimum)) || (secureProtocol !== undefined && /^(SSLv|TLSv1_method|TLSv1_1_)/.test(secureProtocol))) {
+    throw new InvalidArgumentError(`The agent allows TLS older than 1.2 (${String(minimum ?? secureProtocol)}); Vault's tokens and secrets travel only over TLS 1.2 or later. Set minVersion: 'TLSv1.2' on it.`);
   }
 }
 

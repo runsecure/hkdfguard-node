@@ -31,7 +31,7 @@ export {
   checkProtectedToken, chunksOf, copyTokenWithin, createVaultAgent, decryptToken, getTokenWithin, httpsAgentFor, invalidTokenError, isTransient,
   markTransient, putProtectedToken, putToken, runWithin, sendAttempt, vaultHeaders, VaultConnector, withRetries,
 } from './http.js';
-export { UNVERIFIED_WARNING_CODE, VaultTlsOptions, type VaultTlsAgentOptions } from './tls.js';
+export { MIN_TLS_VERSION, UNVERIFIED_WARNING_CODE, VaultTlsOptions, type VaultTlsAgentOptions } from './tls.js';
 /** Who besides administrators may have written the TLS files ({@link VaultTlsOptions.fileTrust}), and the error a refused file is read with. */
 export { KeyFileError, KeyFileTrust, type KeyFileTrustOptions } from '@runsecure/hkdfguard-securefile';
 export {

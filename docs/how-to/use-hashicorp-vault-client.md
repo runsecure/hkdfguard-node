@@ -64,6 +64,10 @@ Close the client when you're done: `vault.close()` releases its connections.
 PKCS#12 stores whose passwords are protected by the key ring - see the package README. Or pass an
 `https.Agent` of your own as `agent`; the two can't be combined.
 
+The client speaks TLS 1.2 or later, whatever `--tls-min-v1.0` or `tls.DEFAULT_MIN_VERSION` says. An
+`agent` of your own that would allow TLS 1.0 or 1.1 (its `minVersion` or `secureProtocol`, or the
+process default when it sets neither) is refused; set `minVersion: 'TLSv1.2'` on it.
+
 ## 3. Log in, and use the token
 
 A login's token is protected as the response is read; hand it to `setToken`:
@@ -146,13 +150,14 @@ const unwrapped = await vault.unwrap(wrapped!.wrapInfo!.token!, KvV2ReadResponse
   causes.
 - `VaultRedirectError`: a redirect the client wouldn't follow. Redirects are off unless
   `followRedirects` is set, since they'd carry the token wherever they point; even then a redirect
-  is followed only to the address's own host or one `redirectHosts` names (a cluster's other nodes,
-  as their `api_addr` names them). A 3xx other than 301,
+  is followed only to the address's own host and port, or to a host `redirectHosts` names on any
+  port (a cluster's other nodes, as their `api_addr` names them). A 3xx other than 301,
   302 or 307 is never followed, and never read as Vault's answer. `redirectLocation` and
   `requestUrl` have no query, fragment or user info.
 - `VaultClientOptions.fromEnvironment` refuses a variable it can't read with a `RangeError` that
   names the variable and what it expected, never its value: `VAULT_ADDR`, say, can hold a credential.
-- `VaultJsonError`: the answer isn't the JSON expected.
+- `VaultJsonError`: the answer isn't the JSON expected, or holds more than a million values
+  (`MAX_JSON_VALUES`), which a body under `maxResponseBytes` can still do.
 - Node's network error when Vault can't be reached, a DOMException named `TimeoutError` past
   `requestTimeoutMs` (60 seconds by default, its token, retries and redirect included; at most
   2,147,483,647 ms, the longest a Node timer holds, as are the retry waits), and the
@@ -168,8 +173,9 @@ on the method:
   was never made, or Vault answered 412, 429 or 503. A write whose answer was lost, or answered
   500, 502 or 504, may have been made, and a replay could create a second token or secret ID, write
   a second KV version, or rotate a key twice. This differs from vault-client-go, which replays it.
-- `sys/wrapping/unwrap` is never retried: a wrapping token can be used once, and a replay after a
-  lost answer fails as if the token had been stolen.
+- `sys/wrapping/unwrap` and `sys/wrapping/rewrap` are never retried, under a namespace or a path
+  prefix too: a wrapping token can be used once, and a replay after a lost answer fails as if the
+  token had been stolen.
 
 Change that with `retry` (`retryMax`, `retryWaitMinMs`, `retryWaitMaxMs`, `checkRetry`, `backoff`).
 `checkRetry` is given the status, the failure, and the attempt's `method`, `path` and

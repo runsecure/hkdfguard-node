@@ -132,6 +132,21 @@ unchanged; the repository's compatibility corpora check it.
 
 ### Fixes
 
+- **Vault: a redirect to another port of the address's host isn't followed.** With
+  `followRedirects`, the address's own host was trusted on any port, so a node (or anything able to
+  answer as it) could send the token to whatever else listened on that machine. The address's host
+  is now followed only on its own port; a host `redirectHosts` names is still followed on any port.
+- **Vault: unwrap is never retried under a namespace, and neither is rewrap.** The retry policy
+  recognised `sys/wrapping/unwrap` only at the root, so `ns1/sys/wrapping/unwrap`, or the same path
+  under an address with a path prefix, was replayed after a lost answer. Both, and
+  `sys/wrapping/rewrap` (whose token can also be used once), are now never retried.
+- **Vault: a response is refused past a million JSON values** (`MAX_JSON_VALUES`), with a
+  `VaultJsonError`. A body within `maxResponseBytes` could hold millions of tiny values, each of
+  which the reader allocated. Python has the same limit.
+- **Vault: TLS 1.2 is the minimum.** The client's agents, and the secure context built for
+  `tls`, set `minVersion: 'TLSv1.2'`, so `--tls-min-v1.0` or a lowered `tls.DEFAULT_MIN_VERSION`
+  no longer lets them speak TLS 1.0 or 1.1. An `agent` of your own that would is refused. Go made
+  the same change.
 - **Azure Key Vault: a value in a failed response no longer reaches an error.** The cache and the
   writer took the secret out of a 200 response only. Any other answer went to `SecretClient` as it
   was, and its error, which logs and error reporters print, carried the body: a hostile or
@@ -308,7 +323,7 @@ unchanged; the repository's compatibility corpora check it.
 - **`VAULT_SKIP_VERIFY` from the environment needs an opt-in.** `fromEnvironment` refuses
   `VAULT_SKIP_VERIFY=true` unless its new third argument is `{ allowInsecureFromEnvironment: true }`.
 - **Vault redirects go only to known hosts.** With `followRedirects`, a redirect is followed only to
-  the address's own host or one the new `redirectHosts` option names.
+  the address's own host and port, or a host the new `redirectHosts` option names.
 - **The Vault retry count is bounded.** `retryMax` (and `VAULT_MAX_RETRIES`) must be a whole number
   up to 100: a `NaN` or huge value with no request timeout retried forever.
 - **Vault argument errors don't quote the path**, which may hold a credential, and
@@ -380,6 +395,7 @@ unchanged; the repository's compatibility corpora check it.
    when Vault provably didn't act on it.
 8. If you rely on `VAULT_SKIP_VERIFY` from the environment, pass
    `{ allowInsecureFromEnvironment: true }` to `fromEnvironment`; if you follow Vault redirects to
-   other nodes, list them in `redirectHosts`.
+   other nodes, or to another port of the address's host, list them in `redirectHosts`. Set
+   `minVersion: 'TLSv1.2'` on any `https.Agent` you pass a Vault client as `agent`.
 9. Re-export any PKCS#12 file made with fewer than 1,000 iterations, and re-add any Google Secret
    Manager version that comes back without a CRC32C.

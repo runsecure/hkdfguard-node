@@ -122,10 +122,12 @@ export interface VaultClientOptions {
    */
   readonly followRedirects?: boolean;
   /**
-   * The hosts {@link followRedirects} may follow a redirect to, besides the address's own - a
-   * cluster's other nodes, say, as their api_addr names them. Host names or IP addresses, compared
-   * ignoring case; unset for the address's host only. A redirect elsewhere fails with
-   * {@link VaultRedirectError}: it would carry the token, the namespace and the body there.
+   * The hosts {@link followRedirects} may follow a redirect to, on any port, besides the address's
+   * own host on the address's own port - a cluster's other nodes, say, as their api_addr names them.
+   * Host names or IP addresses, compared ignoring case; unset for the address's host and port only.
+   * List the address's own host to follow a redirect to another of its ports, which may be another
+   * service. A redirect elsewhere fails with {@link VaultRedirectError}: it would carry the token,
+   * the namespace and the body there.
    */
   readonly redirectHosts?: readonly string[];
   /** The token every request is made with unless the request sets its own; undefined for none until {@link VaultClient.setToken}. */
