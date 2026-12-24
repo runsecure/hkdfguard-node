@@ -4,6 +4,7 @@ import { Agent as HttpAgent } from 'node:http';
 import { isIPv4 } from 'node:net';
 import * as tlsDefaults from 'node:tls';
 import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
+import { ownOptions } from '@runsecure/hkdfguard-abstractions/internal';
 import type { VaultTlsOptions } from './tls.js';
 
 const PATH_SEGMENT = /^[A-Za-z0-9._-]+$/;
@@ -199,14 +200,22 @@ export interface VaultConnectionOptions {
   readonly tls?: VaultTlsOptions;
 }
 
+const CONNECTION_FIELDS: (keyof VaultConnectionOptions)[] = ['mountPath', 'namespace', 'timeoutMs', 'retryCount', 'retryDelayMs', 'agent', 'tls'];
+
 /**
- * `options`' connection settings, every default applied (the mount path `defaultMountPath`) and
+ * `given`'s connection settings, every default applied (the mount path `defaultMountPath`) and
  * checked: the agent and tls ({@link checkTlsOptions}), the types, then the values
  * ({@link checkConnectionSettings}). Only an undefined member takes its default: null is a value of
- * the wrong type.
- * @throws InvalidArgumentError a member is of the wrong type, or isn't a valid value
+ * the wrong type. `given` may extend VaultConnectionOptions with the members `ownFields` names; any
+ * other member is refused, and only its own members are read.
+ * @param where names the options in messages, e.g. "HashiCorpVaultSecretCacheOptions"
+ * @throws InvalidArgumentError a member is unknown, of the wrong type, or isn't a valid value
  */
-export function checkConnectionOptions(options: VaultConnectionOptions, defaultMountPath: string): VaultConnectionSettings {
+export function checkConnectionOptions<T extends VaultConnectionOptions>(
+  given: T, defaultMountPath: string, where = 'VaultConnectionOptions', ownFields: readonly Exclude<keyof T & string, keyof VaultConnectionOptions>[] = [],
+): VaultConnectionSettings {
+  // Only the options' own members, and none they don't know (security review L34, H16).
+  const options = ownOptions(given, [...CONNECTION_FIELDS, ...ownFields] as (keyof T & string)[], where);
   const or = <T>(value: T | undefined, fallback: T): T => (value === undefined ? fallback : value);
   const settings: VaultConnectionSettings = {
     mountPath: or(options.mountPath, defaultMountPath),

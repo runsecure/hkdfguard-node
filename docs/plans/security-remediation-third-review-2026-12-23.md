@@ -47,7 +47,7 @@ go out.
 
 #### LM7. The local-filesystem check skips folders traversed before a symbolic link
 
-- [x] Fixed (2026-12-23, phase 8): D16. `resolveTrusted` reports every path it accepts, and `verifyLocalFilesystem` and `verifyLocalMount` check those as well as the resolved file's folders. Tested with fakes on Linux and macOS. **Confirmed against a real daemon** in a Docker container with `user_allow_other`. A non-root `bindfs` mount over the user's own folder on the path showed that folder and a link in it as root's, with the link pointing to a root-owned file. The old code read the file through it; the new code refuses with `EPERM` at the mount.
+- [x] Fixed (2026-12-23, phase 8, `8b0b2fb`): D16. `resolveTrusted` reports every path it accepts, and `verifyLocalFilesystem` and `verifyLocalMount` check those as well as the resolved file's folders. Tested with fakes on Linux and macOS. **Confirmed against a real daemon** in a Docker container with `user_allow_other`. A non-root `bindfs` mount over the user's own folder on the path showed that folder and a link in it as root's, with the link pointing to a root-owned file. The old code read the file through it; the new code refuses with `EPERM` at the mount.
 
 **Where:** `packages/securefile/src/trustedfile.ts:552-554` (`withUnixFile`);
 `packages/securefile/src/unix.ts:120-175` (`resolveTrusted`), `:389-407` (`verifyLocalFilesystem`),
@@ -92,7 +92,7 @@ NFS; a root-mounted FUSE folder still passes. On a FUSE host, repeat with a real
 
 #### L28. macOS: a user-mounted FUSE volume still passes
 
-- [x] Fixed (2026-12-23, phase 8): D17 as amended. The add-on's `filesystem()` returns `owner` (`f_owner`), and `verifyLocalMount` refuses any volume whose owner isn't 0 with `EPERM`, whatever its type. Tested with fakes, and with an opt-in real test (`HKDFGUARD_TEST_MACOS_MOUNT=1`). That test attaches an APFS image with `-owners on` and checks that a file on it, and a link on it to a trusted file elsewhere, are both refused. The old code read the file. macFUSE itself wasn't tried.
+- [x] Fixed (2026-12-23, phase 8, `8b0b2fb`): D17 as amended. The add-on's `filesystem()` returns `owner` (`f_owner`), and `verifyLocalMount` refuses any volume whose owner isn't 0 with `EPERM`, whatever its type. Tested with fakes, and with an opt-in real test (`HKDFGUARD_TEST_MACOS_MOUNT=1`). That test attaches an APFS image with `-owners on` and checks that a file on it, and a link on it to a trusted file elsewhere, are both refused. The old code read the file. macFUSE itself wasn't tried.
 
 **Where:** `packages/securefile/src/unix.ts:419-435` (`verifyLocalMount`);
 `packages/securefile/native/hkdfguard_securefile.c:1023-1042` (`filesystem()`).
@@ -186,7 +186,7 @@ concurrent open waits.
 
 #### L31. securefile's copy of the ACE reader was not given H15's bounds check
 
-- [x] Fixed (2026-12-23, phase 8); not yet run on Windows: the three-part check from `hkdfguard_native.c`, and a short ACE refuses the descriptor. `ace->Mask` and the SID are no longer guarded by `AceSize >= 8` and `> 8`. Compiles with mingw-w64 and gcc (`-Wall -Wextra -Werror`). No C unit test: a hand-built ACL needs Windows to run.
+- [x] Fixed (2026-12-23, phase 8, `8b0b2fb`); not yet run on Windows: the three-part check from `hkdfguard_native.c`, and a short ACE refuses the descriptor. `ace->Mask` and the SID are no longer guarded by `AceSize >= 8` and `> 8`. Compiles with mingw-w64 and gcc (`-Wall -Wextra -Werror`). No C unit test: a hand-built ACL needs Windows to run.
 
 **Where:** `packages/securefile/native/hkdfguard_securefile.c:236-250` and `sid_value` (`:198-204`).
 
@@ -213,7 +213,7 @@ its count describes fits and `IsValidSid`), and refuse the descriptor rather tha
 
 #### L32. The `rpm` version query isn't isolated from the service account
 
-- [x] Fixed (2026-12-23, phase 8): `linuxQueryPackages` passes `HOME=/nonexistent` and `cwd: '/'`; `linuxListDependencies` gets `cwd: '/'`. No `--dbpath`. **Mechanism confirmed** in a Fedora container with rpm 6.1.0. With `HOME` unset, rpm doesn't use the passwd home: it reads `./~/.rpmmacros` from the **working directory**, and a planted `%_dbpath` there took effect. `HOME=/nonexistent` with `cwd` `/` ignores both. Tested as root on Linux with a stand-in program that reports the `HOME` and directory it was given.
+- [x] Fixed (2026-12-23, phase 8, `8b0b2fb`): `linuxQueryPackages` passes `HOME=/nonexistent` and `cwd: '/'`; `linuxListDependencies` gets `cwd: '/'`. No `--dbpath`. **Mechanism confirmed** in a Fedora container with rpm 6.1.0. With `HOME` unset, rpm doesn't use the passwd home: it reads `./~/.rpmmacros` from the **working directory**, and a planted `%_dbpath` there took effect. `HOME=/nonexistent` with `cwd` `/` ignores both. Tested as root on Linux with a stand-in program that reports the `HOME` and directory it was given.
 
 **Where:** `packages/native-interop/src/linux.ts:52-60`.
 
@@ -245,7 +245,7 @@ its signature checks.
 
 #### L33. Case-variant duplicate members are first-wins in the options JSON readers
 
-- [ ] Fixed
+- [x] Fixed (2026-12-24, phase 9): `asciiLower`, `configurationMember` and `configurationMembers` in `abstractions/internal` (`options.ts`) fold A-Z only and refuse two members that fold equal. `keyRingOptionsFromJson` uses them for the section path, the section and each key file; the certificate reader for the section path, and its `SectionReader` and enum names fold ASCII only. Both inputs above are refused in both packages, as is a section named twice in two cases; `"keyfiles"` alone still matches. Messages escape non-ASCII, so the Kelvin sign shows as `\u212A`. Every new test fails on the old code (sources stashed, tests kept). Pure JavaScript, run on macOS only; not yet run on Linux or Windows.
 
 **Where:** `packages/dek/src/options.ts:148-154, 193, 233-237`;
 `packages/options-certificate/src/options.ts:230-236, 336-340`.
@@ -284,7 +284,7 @@ switch, and the ports disagree. The chosen key file still has to pass the truste
 
 #### L34. Unknown option names are dropped silently, including ones that carry a protection
 
-- [ ] Fixed
+- [x] Fixed (2026-12-24, phase 9): D19. Configuration: `configurationMembers` refuses an unknown name with the nearest known one. Code: `ownOptions` (same file) refuses an unknown own member, telling a configuration spelling (`Thumbprint`) to use the code one, and takes only a plain object. Applied to `KeyRingOptions` (and its key files), `KeyRingConfig` (and its key-file and ephemeral entries), `CertificateOptions` at every level (validator, and the loader whatever validator it's given), `VaultClientOptions` and its `retry`, `VaultTlsOptions`, `checkConnectionOptions` (the Vault cache and writer name their extra members), `KeyFileTrustOptions` and `ProtectedCacheValueProviderOptions`. `.NET`'s `HkdfGuardOptions` has exactly the eight fields Node reads, so a shared section still binds. Each typo above is refused with a message naming it. Release-noted as breaking. Every new test fails on the old code (sources stashed, tests kept). Pure JavaScript, run on macOS only; not yet run on Linux or Windows.
 
 **Where:**
 - `packages/dek/src/options.ts:131` ("unknown fields are ignored") and `:192` (reads only `FIELDS`).
@@ -309,7 +309,7 @@ a message pointing at the camelCase name.
 
 #### L35. Boolean switches are judged by truthiness
 
-- [ ] Fixed
+- [x] Fixed (2026-12-24, phase 9): `optionalSwitch` (same file) for `disableEphemeralKeyRotation` in `buildKeyRing` and `allowStringValues`; `validateKeyRingOptions` reports a non-boolean `DisableEphemeralKeyRotation`; the telemetry setter throws `TypeError` (diagnostics doesn't depend on abstractions). Each given `'false'`, `0` and `1` is refused. Every new test fails on the old code (sources stashed, tests kept). Pure JavaScript, run on macOS only; not yet run on Linux or Windows.
 
 **Where:**
 - `packages/diagnostics/src/telemetry.ts:60-62` (`set enableSensitiveLogging(value)`), read with
@@ -402,7 +402,7 @@ paths are covered.
 
 #### L39. The DEK delivery samples start the receiving program by bare name
 
-- [x] Fixed (2026-12-23, phase 7): the sample `runWithDek` refuses a program that isn't an absolute path, and both calls use `HKDFGUARD` and `SSH` constants (`/usr/bin/...`, with the Windows runner paths named in a comment). The page's security note explains why. Documentation only: libuv's lookup order on Windows is still *unconfirmed*.
+- [x] Fixed (2026-12-23, phase 7, `47a80ad`): the sample `runWithDek` refuses a program that isn't an absolute path, and both calls use `HKDFGUARD` and `SSH` constants (`/usr/bin/...`, with the Windows runner paths named in a comment). The page's security note explains why. Documentation only: libuv's lookup order on Windows is still *unconfirmed*.
 
 **Where:** `docs/how-to/deliver-a-dek.md:155-162` (`runWithDek`, `spawn(command, args, …)`),
 called at `:201` (`'hkdfguard'`) and `:236` (`'ssh'`).
@@ -421,7 +421,7 @@ or `ssh.exe`, which is then started and handed the DEK's base64 on standard inpu
 
 #### L40. The README states the release gate as fact
 
-- [x] Fixed (2026-12-23, phase 7): settings confirmed by the maintainer on 2026-12-23. Deployment is `main` only, and an administrator can bypass the required reviewer by turning the rules off, publishing, and turning them back on. The README says that, and adds that the one reviewer is the maintainer, who also starts releases, so self-review isn't prevented.
+- [x] Fixed (2026-12-23, phase 7, `47a80ad`): settings confirmed by the maintainer on 2026-12-23. Deployment is `main` only, and an administrator can bypass the required reviewer by turning the rules off, publishing, and turning them back on. The README says that, and adds that the one reviewer is the maintainer, who also starts releases, so self-review isn't prevented.
 
 **Where:** `README.md:913-917`.
 
@@ -438,7 +438,7 @@ admin bypass in the settings first, and say so only once confirmed.
 
 #### L41. The DEK delivery how-to omits `keyBase64`, which returns the protector's own buffer
 
-- [x] Fixed (2026-12-23, phase 7): D20 as amended. `keyBase64` is removed from `PipelineDataProtector` and its interface. Tests read the DEK through a `dekOf` helper (test-support) that uses `writeDek`, and a test checks the method is gone. `getting-started.md`'s security note now speaks of what `writeDek` writes.
+- [x] Fixed (2026-12-23, phase 7, `47a80ad`): D20 as amended. `keyBase64` is removed from `PipelineDataProtector` and its interface. Tests read the DEK through a `dekOf` helper (test-support) that uses `writeDek`, and a test checks the method is gone. `getting-started.md`'s security note now speaks of what `writeDek` writes.
 
 **Where:** claim in `docs/how-to/deliver-a-dek.md:143`; code in
 `packages/cryptoprovider-managed/src/pipeline.ts:122-130` (and its class doc at `:46-50`).
@@ -511,7 +511,7 @@ the file's size. Memory is fine. The cost is below the PKCS#12 derivation budget
 
 #### R3. virtiofs is refused with a misleading message
 
-- [x] Fixed (2026-12-23, phase 8): D21. `virtiofs` is refused with its own message ("a host-shared virtiofs folder, whose owners and modes the host decides"). Tested with a mountinfo fake.
+- [x] Fixed (2026-12-23, phase 8, `8b0b2fb`): D21. `virtiofs` is refused with its own message ("a host-shared virtiofs folder, whose owners and modes the host decides"). Tested with a mountinfo fake.
 
 **Where:** `packages/securefile/src/unix.ts:295` (`FUSE = 0x65735546`), `:366-367`.
 
@@ -550,6 +550,12 @@ allow it only when root mounted it, as FUSE.
     the risk is only a partial write. Check, or terminate `out[capacity - 1]` after the call.
   - **To confirm on Windows:** `GetFinalPathNameByHandleW`'s answer for a file with several hard
     links (the final-path check assumes it names the path opened).
+  - Progress (2026-12-24, phase 9): **pollution** and **`integer()`** done. The option types under
+    L34 are copied by `ownOptions` to an object without a prototype, so every read listed above
+    sees own members only; each has a test with `Object.prototype` polluted (fails on the old code).
+    `integer()` takes `/^-?\d+$/` strings, and numbers whose JSON text is digits only (read through
+    `JSON.parse`'s reviver `context.source`, Node 21+); `1e3`, `1.0` and `" 60"` are refused. The
+    other items are phase 10 and 11.
 
 ## 3. Decisions
 

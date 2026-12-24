@@ -64,8 +64,8 @@ const ring = await buildKeyRing({
   unusable key file fails the build, not the first encrypt. It also refuses the same key file (by
   full path) at two versions.
 - **Removed:** `keyWrapper`, `keyRefreshInterval`, `refreshFailurePolicy` and `keyFileMaxAgeDays`
-  (and `KeyRefreshInterval`, `KeyFileMaxAgeDays` in the JSON options, which are now ignored like any
-  unknown field). The native policy owns refresh and key age.
+  (and `KeyRefreshInterval`, `KeyFileMaxAgeDays` in the JSON options, which are now refused like
+  any unknown field). The native policy owns refresh and key age.
 - `CryptoProvider` and `DataEncryptionKey` work in value form (below), and `CryptoProviderFactory`
   is `openKeyFile`, `createNativeEphemeral` and `createEphemeral`. A custom provider or factory
   must be rewritten.
@@ -364,6 +364,35 @@ unchanged; the repository's compatibility corpora check it.
 - **Trusted files aren't read from 9P, VirtualBox shared folders or kAFS.** These hold files whose
   write access the host or server decides, not the owner, mode and ACL the checks read. WSL2's
   `/mnt/c` is 9P. They join NFS, SMB and the others already refused.
+- **Options with an unknown name are refused, not dropped.** A typo left a safe default in place
+  of what was meant, with no error. `"EphemeralKeysStorage": "Native"` kept DEKs in process memory.
+  A certificate's `Thumbprint` or `Issuer`, spelt as configuration spells them but given in code,
+  loaded with no pin. A misspelt `serverCertificateFile` trusted Node's whole store. Unknown names
+  are now refused, with the name meant, in `keyRingOptionsFromJson` (the section and each key
+  file), `KeyRingOptions`, `KeyRingConfig`, `CertificateOptions` given in code, `VaultClientOptions`
+  and its `retry`, `VaultTlsOptions`, the Vault cache's and pipeline writer's options,
+  `KeyFileTrustOptions` and `ProtectedCacheValueProviderOptions`. **This breaks a caller passing
+  extra members**, and an `appsettings.json` `HkdfGuard` section holding fields this port doesn't
+  read (the .NET port reads the same fields).
+- **Configuration names fold ASCII case only.** `keyRingOptionsFromJson` and the certificate
+  options reader folded names with full Unicode lower-casing, so `"\u212AeyFiles"` (a Kelvin sign,
+  which renders as "KeyFiles") stood for `KeyFiles`, and the first of two case variants won. .NET
+  reads neither that way. Only A-Z now fold, and two members of one object whose names differ only
+  in case are refused, in the sections themselves too.
+- **Switches take only `true` or `false`.** A `'false'` or `0` from an environment variable is
+  truthy, so `enableSensitiveLogging = 'false'` turned sensitive logging on, and
+  `disableEphemeralKeyRotation: 'false'` turned rotation off. The telemetry setter throws
+  `TypeError`; `KeyRingConfig.disableEphemeralKeyRotation`,
+  `KeyRingOptions.DisableEphemeralKeyRotation` and `allowStringValues` refuse anything but a
+  boolean. The JSON readers still take `"true"` and `"false"`.
+- **Options are read from their own members only.** An option the caller never set was read from
+  `Object.prototype` when another bug in the application had polluted it: `followRedirects`,
+  `allowUnencryptedHttp`, `tls.insecureSkipVerify`, `KeyFileTrust`'s lists,
+  `allowUnprotectedPrivateKey` and the switches above. The option types listed above now copy the
+  caller's own members to an object without a prototype, and take only a plain object, since a
+  class instance's getters are on its prototype. `VaultClient.options` has no prototype.
+- **A JSON integer is digits only.** `keyRingOptionsFromJson` took `1e3`, `1.0` and `" 60"` as
+  integers, where .NET refuses them.
 - **A PKCS#12 key bag with malformed attributes leaves no key behind.** A key bag's attributes were
   read after its key was decrypted (or copied, for a plain bag), so one that failed to parse left
   the plaintext key unwiped. They're now read first.

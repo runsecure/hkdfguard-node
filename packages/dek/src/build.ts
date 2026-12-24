@@ -4,6 +4,7 @@ import {
   type CryptoProvider, type CryptoProviderFactory, type EncryptedFormatProvider,
   type EphemeralKeyStorage,
 } from '@runsecure/hkdfguard-abstractions';
+import { optionalSwitch, ownOptions } from '@runsecure/hkdfguard-abstractions/internal';
 import type { Logger } from '@runsecure/hkdfguard-diagnostics';
 import { DataEncryptionKey } from './key.js';
 import { KeyRing, MAX_TIMER_DELAY_MS, Rotation } from './keyring.js';
@@ -106,6 +107,11 @@ function invalid(message: string): InvalidArgumentError {
   return new InvalidArgumentError(message, 'ERR_HKDFGUARD_INVALID_CONFIG');
 }
 
+const CONFIG_FIELDS: (keyof KeyRingConfig)[] = [
+  'cryptoProviderFactory', 'algorithm', 'keyFiles', 'ephemeralKeys', 'ephemeralKeyStorage', 'formatProvider', 'serviceName',
+  'ephemeralKeyRotationHours', 'disableEphemeralKeyRotation', 'ephemeralKeyRetentionMinutes', 'logger', 'signal',
+];
+
 function checkAlgorithm(algorithm: unknown, what: string): void {
   if (algorithm !== undefined && !isAeadAlgorithm(algorithm)) {
     throw new InvalidArgumentError(`${what} has algorithm ${String(algorithm)}, which is not an AeadAlgorithm.`, 'ERR_HKDFGUARD_INVALID_ALGORITHM');
@@ -133,9 +139,11 @@ function resolveKeyFiles(config: KeyRingConfig, algorithm: AeadAlgorithm): Resol
   const sorted = [...list].sort(([a], [b]) => a - b);
   const versionsByPath = new Map<string, number>();
   return sorted.map(([version, entry]) => {
-    const path = typeof entry === 'string' ? entry : entry?.path;
+    const keyFile = typeof entry === 'string' || entry === undefined || entry === null ? entry
+      : ownOptions(entry, ['path', 'algorithm'], `keyFiles[${version}]`, 'ERR_HKDFGUARD_INVALID_CONFIG');
+    const path = typeof keyFile === 'string' ? keyFile : keyFile?.path;
     if (typeof path !== 'string' || path.trim() === '') throw invalid(`Key file version ${version} is missing a path.`);
-    const own = typeof entry === 'string' ? undefined : entry.algorithm;
+    const own = typeof keyFile === 'string' ? undefined : keyFile!.algorithm;
     checkAlgorithm(own, `Key file version ${version}`);
     // path.resolve works on the string alone; nothing else is done with the path. One DEK under two
     // versions would be one key counted twice, so the same file at two versions is refused - by the
@@ -153,15 +161,17 @@ function resolveKeyFiles(config: KeyRingConfig, algorithm: AeadAlgorithm): Resol
 }
 
 function ephemeralEntries(config: KeyRingConfig, algorithm: AeadAlgorithm): EphemeralKeyConfig[] {
-  return (config.ephemeralKeys ?? []).map((entry) => {
+  return (config.ephemeralKeys ?? []).map((given, i) => {
+    const entry = typeof given === 'number' || given === undefined || given === null ? given
+      : ownOptions(given, ['version', 'algorithm'], `ephemeralKeys[${i}]`, 'ERR_HKDFGUARD_INVALID_CONFIG');
     const version = typeof entry === 'number' ? entry : entry?.version;
-    const own = typeof entry === 'number' ? undefined : entry.algorithm;
+    const own = typeof entry === 'number' ? undefined : entry?.algorithm;
     checkAlgorithm(own, `Ephemeral version ${version}`);
     return { version, algorithm: own ?? algorithm };
   });
 }
 
-function validate(config: KeyRingConfig): { keyFiles: ResolvedKeyFile[]; ephemeral: EphemeralKeyConfig[]; algorithm: AeadAlgorithm; native: boolean } {
+function validate(config: KeyRingConfig): { keyFiles: ResolvedKeyFile[]; ephemeral: EphemeralKeyConfig[]; algorithm: AeadAlgorithm; native: boolean; rotationDisabled: boolean } {
   if (!config.cryptoProviderFactory) throw invalid('A cryptoProviderFactory is required.');
   checkAlgorithm(config.algorithm, 'The ring');
   const algorithm = config.algorithm ?? AeadAlgorithm.Aes256Gcm;
@@ -179,16 +189,17 @@ function validate(config: KeyRingConfig): { keyFiles: ResolvedKeyFile[]; ephemer
   if (hours !== undefined && !(Number.isInteger(hours) && hours >= MIN_EPHEMERAL_KEY_ROTATION_HOURS && hours <= MAX_EPHEMERAL_KEY_ROTATION_HOURS)) {
     throw invalid(`ephemeralKeyRotationHours must be between ${MIN_EPHEMERAL_KEY_ROTATION_HOURS} and ${MAX_EPHEMERAL_KEY_ROTATION_HOURS}.`);
   }
-  if (hours !== undefined && config.disableEphemeralKeyRotation) {
+  const rotationDisabled = optionalSwitch(config.disableEphemeralKeyRotation, 'disableEphemeralKeyRotation', 'ERR_HKDFGUARD_INVALID_CONFIG');
+  if (hours !== undefined && rotationDisabled) {
     throw invalid("disableEphemeralKeyRotation and ephemeralKeyRotationHours can't both be set: one turns rotation off, the other schedules it.");
   }
   const minutes = config.ephemeralKeyRetentionMinutes;
   if (minutes !== undefined && !(Number.isFinite(minutes) && minutes >= MIN_EPHEMERAL_KEY_RETENTION_MINUTES)) {
     throw invalid(`ephemeralKeyRetentionMinutes must be at least ${MIN_EPHEMERAL_KEY_RETENTION_MINUTES}.`);
   }
-  const superseded = keyFileSupersededProblem(keyFiles.map((k) => k.version), ephemeral.map((e) => e.version), config.disableEphemeralKeyRotation, 'disableEphemeralKeyRotation');
+  const superseded = keyFileSupersededProblem(keyFiles.map((k) => k.version), ephemeral.map((e) => e.version), rotationDisabled, 'disableEphemeralKeyRotation');
   if (superseded !== undefined) throw invalid(superseded);
-  return { keyFiles, ephemeral, algorithm, native };
+  return { keyFiles, ephemeral, algorithm, native, rotationDisabled };
 }
 
 /**
@@ -233,8 +244,10 @@ export function buildKeyRingForTests(config: KeyRingConfig, internals: BuildInte
   return build(config, internals);
 }
 
-async function build(config: KeyRingConfig, internals: BuildInternals): Promise<KeyRing> {
-  const { keyFiles, ephemeral, native } = validate(config);
+async function build(given: KeyRingConfig, internals: BuildInternals): Promise<KeyRing> {
+  // Only the config's own members, and none it doesn't know (security review L34, H16).
+  const config = ownOptions(given, CONFIG_FIELDS, 'KeyRingConfig', 'ERR_HKDFGUARD_INVALID_CONFIG');
+  const { keyFiles, ephemeral, native, rotationDisabled } = validate(config);
   const { cryptoProviderFactory: factory, signal, serviceName } = config;
   // A build cancelled before it starts creates nothing - even a ring of managed ephemeral keys alone.
   signal?.throwIfAborted();
@@ -256,7 +269,7 @@ async function build(config: KeyRingConfig, internals: BuildInternals): Promise<
     if (ephemeral.length === 0) return ring;
 
     ring.rotation = new Rotation(ring,
-      config.disableEphemeralKeyRotation ? undefined : (config.ephemeralKeyRotationHours ?? DEFAULT_EPHEMERAL_KEY_ROTATION_HOURS) * HOUR_MS,
+      rotationDisabled ? undefined : (config.ephemeralKeyRotationHours ?? DEFAULT_EPHEMERAL_KEY_ROTATION_HOURS) * HOUR_MS,
       (config.ephemeralKeyRetentionMinutes ?? DEFAULT_EPHEMERAL_KEY_RETENTION_HOURS * 60) * 60 * 1000,
       ephemeral.map((e) => e.version),
       (algorithm, rotationSignal) => createEphemeralKey(algorithm, rotationSignal),

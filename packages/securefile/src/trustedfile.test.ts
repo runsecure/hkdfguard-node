@@ -299,3 +299,19 @@ function readThroughVolume(directory: string, mountPoint: string): void {
   assert.throws(() => readTrustedFileSync(link, trustCurrentUser(), LIMIT), fileError('EPERM', `'${mountPoint}' is on a volume (apfs)`));
 }
 
+
+describe('KeyFileTrust options (security review L34, H16)', () => {
+  it('refuses a member it does not know, naming the one meant', () => {
+    assert.throws(() => new KeyFileTrust({ unixUserId: [1001] } as never),
+      (e: unknown) => e instanceof InvalidArgumentError && /'KeyFileTrustOptions' has an unknown option 'unixUserId'\. Did you mean 'unixUserIds'\?/.test(e.message));
+  });
+
+  it('reads only its own lists, never a polluted prototype\'s', () => {
+    Object.defineProperty(Object.prototype, 'unixUserIds', { value: [1001], configurable: true, writable: true });
+    try {
+      assert.deepEqual(new KeyFileTrust({}).unixUserIds, []);
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).unixUserIds;
+    }
+  });
+});

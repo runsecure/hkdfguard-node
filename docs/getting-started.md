@@ -427,7 +427,8 @@ decrypt; deploy a new key file at a higher version.
 The same settings can come from a file shared with the .NET port: `keyRingOptionsFromJson` reads the
 `HkdfGuard` section of an `appsettings.json`, with the same field names (`ServiceName`, `Algorithm`,
 `KeyFiles` as `{ Version, Path, Algorithm }`, `EphemeralKeys`, `EphemeralKeyStorage`, ...), and
-`keyRingConfigFromOptions` validates it and turns it into the configuration above.
+`keyRingConfigFromOptions` validates it and turns it into the configuration above. A field name it
+doesn't know is refused, with the name it was most likely meant to be.
 
 ## If something goes wrong
 

@@ -236,7 +236,9 @@ can't open key files.
 
 The same settings can come from the `HkdfGuard` section of an `appsettings.json` shared with the
 .NET port - the `KeyFiles` entry a pipeline emits is `{ "Version", "Path", "Algorithm" }` - and
-pipeline-encrypted secrets from that file can be read back:
+pipeline-encrypted secrets from that file can be read back. Names match ignoring ASCII case, as
+.NET's do; unlike .NET's binder, a name the section doesn't have is an error, not ignored, since a
+typo would otherwise leave a default in place of what was meant:
 
 ```ts
 import { readFileSync } from 'node:fs';

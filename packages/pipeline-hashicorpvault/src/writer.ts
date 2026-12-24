@@ -92,7 +92,7 @@ export class HashiCorpVaultSecretPipelineWriter extends SecretPipelineWriter {
     const text = address instanceof URL ? address.href : address;
     if (typeof text !== 'string') throw new TypeError('address must be a string or a URL.');
     const api = apiBase(text, 'a token');
-    const settings = checkConnectionOptions(options, 'secret');
+    const settings = checkConnectionOptions(options, 'secret', 'HashiCorpVaultPipelineOptions', ['kvVersion', 'defaultKey']);
     const kvVersion = options.kvVersion === undefined ? VaultKvVersion.v2 : options.kvVersion;
     if (kvVersion !== VaultKvVersion.v1 && kvVersion !== VaultKvVersion.v2) {
       throw new InvalidArgumentError(`The KV version must be 1 or 2; it is ${String(kvVersion)}.`);

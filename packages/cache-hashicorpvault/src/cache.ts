@@ -221,7 +221,7 @@ function checked(options: HashiCorpVaultSecretCacheOptions): Settings {
   // Only an undefined member takes its default: null is a value of the wrong type.
   const or = <T>(value: T | undefined, fallback: T): T => (value === undefined ? fallback : value);
   const settings: Settings = {
-    ...checkConnectionOptions(options, 'secret'),
+    ...checkConnectionOptions(options, 'secret', 'HashiCorpVaultSecretCacheOptions', ['kvVersion', 'defaultKey', 'logger']),
     kvVersion: or(options.kvVersion, VaultKvVersion.v2),
     defaultKey: or(options.defaultKey, 'value'),
   };

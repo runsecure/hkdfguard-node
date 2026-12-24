@@ -1,4 +1,5 @@
 import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
+import { ownOptions } from '@runsecure/hkdfguard-abstractions/internal';
 
 /** The largest uid or gid: both are unsigned 32-bit integers. */
 const MAX_ID = 0xffff_ffff;
@@ -58,13 +59,16 @@ export class KeyFileTrust {
   readonly unixGroupIds: readonly number[];
 
   /**
-   * @throws InvalidArgumentError a list is not iterable (or is a single string), a SID is not a
-   *   string, or an id is not an integer from 0 to 4294967295.
+   * @throws InvalidArgumentError the options have a member other than these lists, a list is not
+   *   iterable (or is a single string), a SID is not a string, or an id is not an integer from 0 to
+   *   4294967295.
    */
-  constructor(options: KeyFileTrustOptions = {}) {
-    if (typeof options !== 'object' || options === null) {
+  constructor(given: KeyFileTrustOptions = {}) {
+    if (typeof given !== 'object' || given === null) {
       throw new InvalidArgumentError('KeyFileTrust options must be an object.');
     }
+    // Only the options' own lists, and no member it doesn't know (security review L34, H16).
+    const options = ownOptions(given, ['windowsPrincipals', 'unixUserIds', 'unixGroupIds'], 'KeyFileTrustOptions');
     this.windowsPrincipals = Object.freeze(requireSids(options.windowsPrincipals ?? []));
     this.unixUserIds = Object.freeze(requireIds(options.unixUserIds ?? [], 'unixUserIds'));
     this.unixGroupIds = Object.freeze(requireIds(options.unixGroupIds ?? [], 'unixGroupIds'));

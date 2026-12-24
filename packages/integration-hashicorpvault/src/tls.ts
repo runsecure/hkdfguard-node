@@ -3,6 +3,7 @@ import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createSecureContext, type SecureContext } from 'node:tls';
 import { InvalidArgumentError, wipe, type DataProtector } from '@runsecure/hkdfguard-abstractions';
+import { ownOptions } from '@runsecure/hkdfguard-abstractions/internal';
 import { FILE_TOO_LARGE, KeyFileError, KeyFileTrust, readTrustedFileSync, verifyTrustedLocationSync } from '@runsecure/hkdfguard-securefile';
 import { MAX_KEY_STORE_LENGTH, readPkcs12, type Pkcs12Certificate, type Pkcs12Key } from './pkcs12.js';
 
@@ -166,7 +167,11 @@ export const MIN_TLS_VERSION = 'TLSv1.2';
  * @throws InvalidArgumentError tls isn't consistent, a file can't be read, a key store can't be
  *   opened or holds no usable key or certificate, or OpenSSL refuses the certificates or key
  */
-export function createSecureContextOptions(tls: VaultTlsOptions): VaultTlsAgentOptions {
+export function createSecureContextOptions(given: VaultTlsOptions): VaultTlsAgentOptions {
+  // Only tls's own members, and none it doesn't know: a misspelt serverCertificateFile would
+  // otherwise trust Node's whole store, and a polluted Object.prototype could skip verification
+  // (security review L34, H16).
+  const tls = ownOptions(given, TLS_FIELDS, 'tls');
   check(tls);
   const result: VaultTlsAgentOptions = { minVersion: MIN_TLS_VERSION };
   if (tls.serverName !== undefined) result.servername = tls.serverName;
@@ -201,6 +206,12 @@ export function createSecureContextOptions(tls: VaultTlsOptions): VaultTlsAgentO
   }
   return result;
 }
+
+const TLS_FIELDS: (keyof VaultTlsOptions)[] = [
+  'serverCertificateFile', 'serverCertificatePem', 'serverCertificateDirectory', 'clientCertificateFile', 'clientCertificatePem',
+  'clientCertificateKeyFile', 'clientCertificateKeyPem', 'serverName', 'insecureSkipVerify', 'fileTrust', 'trustStoreFile',
+  'trustStorePassword', 'clientKeyStoreFile', 'clientKeyStorePassword', 'clientKeyStoreAlias', 'passwordProtector',
+];
 
 function check(tls: VaultTlsOptions): void {
   const set = (name: keyof VaultTlsOptions) => tls[name] !== undefined && tls[name] !== null;

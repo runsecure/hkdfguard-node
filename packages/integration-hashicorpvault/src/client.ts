@@ -9,7 +9,7 @@ import { TLSSocket } from 'node:tls';
 import { arch, release, type } from 'node:os';
 import { join } from 'node:path';
 import { ClosedError, InvalidArgumentError, type DataProtector } from '@runsecure/hkdfguard-abstractions';
-import { delay, untilAborted } from '@runsecure/hkdfguard-abstractions/internal';
+import { delay, ownOptions, untilAborted } from '@runsecure/hkdfguard-abstractions/internal';
 import { LogKeys, type Logger } from '@runsecure/hkdfguard-diagnostics';
 import { readBody, SecureBuffer } from './body.js';
 import { VaultRedirectError } from './client-errors.js';
@@ -919,22 +919,23 @@ function discard(sent: Sent): void {
 }
 
 // The options as the constructor reads them, copied once - each member read once - and frozen, as
-// is the retry configuration. The TLS settings are read into the agent at construction.
+// is the retry configuration. The TLS settings are read into the agent at construction. Only the
+// options' own members are read, and one the client doesn't know is refused (security review L34,
+// H16): a polluted Object.prototype can't turn followRedirects on, and "followRedirect" isn't dropped.
 function snapshot(options: VaultClientOptions): Readonly<VaultClientOptions> {
-  const copy: { -readonly [K in keyof VaultClientOptions]: VaultClientOptions[K] } = {};
-  for (const key of OPTION_KEYS) {
-    const value = options[key];
-    if (value !== undefined) (copy as Record<string, unknown>)[key] = value;
+  const copy: { -readonly [K in keyof VaultClientOptions]: VaultClientOptions[K] } = ownOptions(options, OPTION_KEYS, 'VaultClientOptions');
+  if (copy.retry !== undefined && copy.retry !== null && typeof copy.retry === 'object') {
+    copy.retry = Object.freeze(ownOptions(copy.retry, RETRY_KEYS, 'VaultClientOptions.retry'));
   }
-  if (copy.retry !== undefined && copy.retry !== null && typeof copy.retry === 'object') copy.retry = Object.freeze({ ...copy.retry });
   if (Array.isArray(copy.redirectHosts)) copy.redirectHosts = Object.freeze([...copy.redirectHosts]);
   return Object.freeze(copy);
 }
 
-const OPTION_KEYS: readonly (keyof VaultClientOptions)[] = [
+const OPTION_KEYS: (keyof VaultClientOptions)[] = [
   'address', 'allowUnencryptedHttp', 'agent', 'tls', 'requestTimeoutMs', 'maxResponseBytes', 'retry', 'rateLimiter',
   'enforceReadYourWritesConsistency', 'followRedirects', 'redirectHosts', 'token', 'namespace',
 ];
+const RETRY_KEYS: (keyof VaultRetryOptions)[] = ['retryWaitMinMs', 'retryWaitMaxMs', 'retryMax', 'checkRetry', 'backoff'];
 
 function checkTtl(ttlMs: unknown): void {
   if (typeof ttlMs !== 'number' || !(ttlMs >= 0) || !Number.isFinite(ttlMs)) throw new RangeError(`The wrapping TTL must not be negative; it is ${String(ttlMs)}.`);

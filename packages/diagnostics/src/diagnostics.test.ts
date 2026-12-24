@@ -209,3 +209,13 @@ describe('HkdfGuardLog', () => {
     assert.ok(logger.warn);
   });
 });
+
+describe('enableSensitiveLogging (security review L35)', () => {
+  it('takes only a boolean: "false" or 0 from configuration would read as on', () => {
+    const component = HkdfGuardTelemetry.root;
+    for (const value of ['false', 0, 1, 'true', undefined, null]) {
+      assert.throws(() => { component.enableSensitiveLogging = value as never; }, TypeError, String(value));
+      assert.equal(component.enableSensitiveLogging, false, String(value));
+    }
+  });
+});

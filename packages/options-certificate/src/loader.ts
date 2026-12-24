@@ -16,7 +16,7 @@ import {
 import { decodePkcs12 } from './pkcs12.js';
 import { checkProviderKeyFile, openProviderKey, pkcs11UriPem } from './provider.js';
 import type { StoreCertificate, StoreReader } from './store.js';
-import { CertificateOptionsValidator } from './validator.js';
+import { CertificateOptionsValidator, ownCertificateOptions } from './validator.js';
 import { readWindowsStore } from './windows.js';
 import { describe, leafFirst, normalizeThumbprint, parseCertificate, spki, thumbprintOf, universal, type ParsedCertificate } from './x509.js';
 
@@ -109,7 +109,11 @@ export class CertificateOptionsLoader {
    *   trusted (another account could have written or replaced it; see
    *   {@link CertificateOptionsLoaderConfig.fileTrust})
    */
-  async load(options: CertificateOptions, name?: string, signal?: AbortSignal): Promise<LoadedCertificate> {
+  async load(given: CertificateOptions, name?: string, signal?: AbortSignal): Promise<LoadedCertificate> {
+    // Opened from a copy of the options' own members: a validator given in the config may not make one.
+    const own = given === null || typeof given !== 'object' ? undefined : ownCertificateOptions(given);
+    if (own !== undefined && !('options' in own)) throw new InvalidCertificateOptionsError([own.failure], name);
+    const options = own?.options ?? given;
     const failures = this.#validator.validate(options);
     if (failures.length > 0) throw new InvalidCertificateOptionsError(failures, name);
     const passwordName = passwordNameOf(options);

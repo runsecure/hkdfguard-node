@@ -57,7 +57,9 @@ export class ComponentTelemetry {
     return this.#flag.value;
   }
 
+  /** @throws TypeError `value` isn't a boolean: 'false' or 0 from an environment variable would read as on (security review L35). */
   set enableSensitiveLogging(value: boolean) {
+    if (typeof value !== 'boolean') throw new TypeError(`enableSensitiveLogging must be true or false, not a ${value === null ? 'null' : typeof value}.`);
     this.#flag.value = value;
   }
 

@@ -118,8 +118,7 @@ describe('keyRingOptionsFromJson', () => {
       security: {
         hkdfguard: {
           serviceName: 'com.example.orders', ALGORITHM: 'chacha20poly1305', ephemeralKeyStorage: 'managed',
-          KeyFiles: [{ version: 1, path: 'keys/key.v1', algorithm: '1' }], EphemeralKeys: { 0: '2' }, SomeSettingThisPortDoesNotKnow: true,
-          KeyRefreshInterval: 60, // removed in 0.9.4: ignored like any unknown field
+          KeyFiles: [{ version: 1, path: 'keys/key.v1', algorithm: '1' }], EphemeralKeys: { 0: '2' },
         },
       },
     });
@@ -157,8 +156,8 @@ describe('keyRingOptionsFromJson', () => {
         (e: unknown) => e instanceof HkdfGuardError && e.code === 'ERR_HKDFGUARD_INVALID_OPTIONS_JSON' && e.message.includes(`names '${name}' more than once`)
           && !e.message.includes('hunter2'), document);
     }
-    // Members differing in case are still matched ignoring case, as before.
-    assert.deepEqual(keyRingOptionsFromJson('{"HkdfGuard":{"ServiceName":"a","x":{"k":1},"y":{"k":2}}}'), { ServiceName: 'a' });
+    // One name in two objects isn't named twice.
+    assert.deepEqual(keyRingOptionsFromJson('{"HkdfGuard":{"ServiceName":"a"},"x":{"k":1},"y":{"k":2}}'), { ServiceName: 'a' });
   });
 
   it('never repeats a value or the document in its errors', () => {
@@ -171,8 +170,8 @@ describe('keyRingOptionsFromJson', () => {
     ]) {
       assert.throws(() => keyRingOptionsFromJson(document), (e: unknown) => e instanceof HkdfGuardError && !e.message.includes('hunter2'), document);
     }
-    assert.throws(() => keyRingOptionsFromJson('{"HkdfGuard":{"EphemeralKeyRotationHours":"six"}}'), /'HkdfGuard:EphemeralKeyRotationHours' must be an integer, got a string\./);
-    assert.throws(() => keyRingOptionsFromJson('{"HkdfGuard":{"EphemeralKeyRotationHours":1.5}}'), /got a number with a fraction\./);
+    assert.throws(() => keyRingOptionsFromJson('{"HkdfGuard":{"EphemeralKeyRotationHours":"six"}}'), /'HkdfGuard:EphemeralKeyRotationHours' must be an integer, written in digits only, got a string\./);
+    assert.throws(() => keyRingOptionsFromJson('{"HkdfGuard":{"EphemeralKeyRotationHours":1.5}}'), /got a number with an exponent or a decimal point\./);
     assert.throws(() => keyRingOptionsFromJson('{"HkdfGuard":{"Algorithm":"aes128"}}'), /'HkdfGuard:Algorithm' must be Aes256Gcm or ChaCha20Poly1305, got a string\./);
   });
 
@@ -187,5 +186,91 @@ describe('keyRingOptionsFromJson', () => {
     for (const [document, section] of cases) {
       assert.throws(() => keyRingOptionsFromJson(document, section), (e: unknown) => e instanceof HkdfGuardError && e.code === 'ERR_HKDFGUARD_INVALID_OPTIONS_JSON', document);
     }
+  });
+});
+
+// Sets a member on Object.prototype - as a prototype-pollution bug elsewhere in an application
+// would - for the length of `run`.
+async function withPolluted<T>(name: string, value: unknown, run: () => T | Promise<T>): Promise<T> {
+  Object.defineProperty(Object.prototype, name, { value, configurable: true, writable: true });
+  try {
+    return await run();
+  } finally {
+    delete (Object.prototype as Record<string, unknown>)[name];
+  }
+}
+
+describe('strict option names and values (security review L33, L34, L35, H16)', () => {
+  const invalidJson = (pattern: RegExp) => (e: unknown) => e instanceof HkdfGuardError && e.code === 'ERR_HKDFGUARD_INVALID_OPTIONS_JSON' && pattern.test(e.message);
+
+  it('refuses two members whose names differ only in case, in the section or a key file', () => {
+    assert.throws(() => keyRingOptionsFromJson('{"HkdfGuard":{"ServiceName":"s","EphemeralKeys":[1],"DisableEphemeralKeyRotation":false,"disableephemeralkeyrotation":true}}'),
+      invalidJson(/'HkdfGuard' gives 'DisableEphemeralKeyRotation' more than once/));
+    assert.throws(() => keyRingOptionsFromJson('{"HkdfGuard":{"KeyFiles":[{"Version":1,"Path":"/k1","path":"/k2"}]}}'),
+      invalidJson(/'HkdfGuard:KeyFiles:0' gives 'Path' more than once/));
+    assert.throws(() => keyRingOptionsFromJson('{"HkdfGuard":{"ServiceName":"a"},"hkdfguard":{"ServiceName":"b"}}'),
+      invalidJson(/gives 'HkdfGuard' more than once/));
+  });
+
+  it('folds ASCII case only, so a look-alike letter is an unknown name', () => {
+    // U+212A KELVIN SIGN lowers to "k" in full Unicode folding, and renders as "K".
+    const document = '{"HkdfGuard":{"ServiceName":"s","\\u212AeyFiles":[{"Version":1,"Path":"/tmp/evil.key"}],"KeyFiles":[{"Version":1,"Path":"/k"}]}}';
+    assert.throws(() => keyRingOptionsFromJson(document), invalidJson(/unknown option '\\u212AeyFiles'\. Did you mean 'KeyFiles'\?/));
+    assert.throws(() => keyRingOptionsFromJson('{"\\u212Akdfguard":{"ServiceName":"s"}}', 'Hkdfguard'), invalidJson(/has no 'Hkdfguard' section/));
+    // Plain ASCII case still matches.
+    assert.deepEqual(keyRingOptionsFromJson('{"hkdfguard":{"servicename":"s","keyfiles":[{"version":1,"PATH":"/k"}]}}'),
+      { ServiceName: 's', KeyFiles: [{ Version: 1, Path: '/k' }] });
+  });
+
+  it('refuses an unknown field, naming it and the one meant', () => {
+    assert.throws(() => keyRingOptionsFromJson('{"HkdfGuard":{"ServiceName":"s","EphemeralKeys":[1],"EphemeralKeysStorage":"Native"}}'),
+      invalidJson(/'HkdfGuard' has an unknown option 'EphemeralKeysStorage'\. Did you mean 'EphemeralKeyStorage'\?/));
+    assert.throws(() => keyRingOptionsFromJson('{"HkdfGuard":{"KeyFiles":[{"Version":1,"Path":"/k","Algorithim":"Aes256Gcm"}]}}'),
+      invalidJson(/'HkdfGuard:KeyFiles:0' has an unknown option 'Algorithim'\. Did you mean 'Algorithm'\?/));
+    assert.throws(() => keyRingOptionsFromJson('{"HkdfGuard":{"KeyRefreshInterval":60}}'), invalidJson(/unknown option 'KeyRefreshInterval'/));
+  });
+
+  it('takes an integer written in digits only, as .NET does', () => {
+    for (const value of ['1e3', '1.0', '" 60"', '"60 "', '"1e3"', '"\\u00a060"']) {
+      assert.throws(() => keyRingOptionsFromJson(`{"HkdfGuard":{"EphemeralKeyRotationHours":${value}}}`), invalidJson(/must be an integer, written in digits only/), value);
+    }
+    assert.deepEqual(keyRingOptionsFromJson('{"HkdfGuard":{"EphemeralKeyRotationHours":"60","EphemeralKeys":[2,"-3"]}}'), { EphemeralKeyRotationHours: 60, EphemeralKeys: [2, -3] });
+  });
+
+  it('refuses a KeyRingOptions member it does not know, or one in a key file', () => {
+    assert.match(validateKeyRingOptions({ ...valid(), EphemeralKeysStorage: 'Native' } as KeyRingOptions)[0]!, /'KeyRingOptions' has an unknown option 'EphemeralKeysStorage'\. Did you mean 'EphemeralKeyStorage'\?/);
+    assert.match(validateKeyRingOptions({ ServiceName: 's', KeyFiles: [{ Version: 1, Path: '/k', algorithm: 'ChaCha20Poly1305' } as never] })[0]!,
+      /'KeyRingOptions\.KeyFiles\[0\]' has an unknown option 'algorithm'\. Options built in code spell it 'Algorithm'\./);
+    assert.throws(() => keyRingConfigFromOptions({ ...valid(), Ephemeralkeys: [2] } as KeyRingOptions, new RecordingFactory()), InvalidOptionsError);
+  });
+
+  it('takes DisableEphemeralKeyRotation only as a boolean', () => {
+    for (const value of ['false', 0, 1, 'true']) {
+      assert.ok(includesAll(failures({ DisableEphemeralKeyRotation: value as never }), 'DisableEphemeralKeyRotation must be true or false'), String(value));
+    }
+    assert.deepEqual(failures({ DisableEphemeralKeyRotation: false }), []);
+  });
+
+  it('reads only the options\' own members, never a polluted prototype\'s', async () => {
+    await withPolluted('DisableEphemeralKeyRotation', true, () => {
+      const config = keyRingConfigFromOptions(valid(), new RecordingFactory());
+      assert.equal(Object.hasOwn(config, 'disableEphemeralKeyRotation'), false);
+    });
+  });
+
+  it('buildKeyRing refuses an unknown or non-boolean setting, and ignores a polluted prototype', async () => {
+    const config = { cryptoProviderFactory: new RecordingFactory(), ephemeralKeys: [1] };
+    await assert.rejects(buildKeyRing({ ...config, disableEphemeralKeyRotations: true } as never),
+      (e: unknown) => e instanceof HkdfGuardError && e.code === 'ERR_HKDFGUARD_INVALID_CONFIG'
+        && /'KeyRingConfig' has an unknown option 'disableEphemeralKeyRotations'\. Did you mean 'disableEphemeralKeyRotation'\?/.test(e.message));
+    await assert.rejects(buildKeyRing({ ...config, ephemeralKeys: [{ version: 1, algoritm: 1 }] } as never), /'ephemeralKeys\[0\]' has an unknown option 'algoritm'/);
+    await assert.rejects(buildKeyRing({ ...config, keyFiles: { 2: { path: '/k', Algorithm: 1 } }, serviceName: 's' } as never), /'keyFiles\[2\]' has an unknown option 'Algorithm'/);
+    for (const value of ['false', 0, 1]) {
+      await assert.rejects(buildKeyRing({ ...config, disableEphemeralKeyRotation: value } as never), /disableEphemeralKeyRotation must be true or false/, String(value));
+    }
+    await assert.rejects(buildKeyRing(Object.assign(Object.create({ disableEphemeralKeyRotation: true }) as object, config) as never), /must be a plain object/);
+    // A polluted prototype would turn rotation off - and clash with the hours set here.
+    const ring = await withPolluted('disableEphemeralKeyRotation', true, () => buildKeyRing({ ...config, ephemeralKeyRotationHours: 5 }));
+    await ring.close();
   });
 });

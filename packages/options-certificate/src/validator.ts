@@ -1,5 +1,6 @@
 import { isAbsolute as isPosixAbsolute } from 'node:path/posix';
 import { isAbsolute as isWindowsAbsolute } from 'node:path/win32';
+import { ownOptions } from '@runsecure/hkdfguard-abstractions/internal';
 import { DistinguishedName } from './dn.js';
 import { InvalidCertificateOptionsError } from './errors.js';
 import { normalizeThumbprint } from './x509.js';
@@ -40,8 +41,11 @@ export class CertificateOptionsValidator {
   constructor(readonly platform: CertificatePlatform = currentPlatform()) {}
 
   /** Every failure, or an empty array if `options` is valid. */
-  validate(options: CertificateOptions): string[] {
-    if (options === null || typeof options !== 'object') throw new TypeError('options must be CertificateOptions.');
+  validate(given: CertificateOptions): string[] {
+    if (given === null || typeof given !== 'object') throw new TypeError('options must be CertificateOptions.');
+    const own = ownCertificateOptions(given);
+    if (!('options' in own)) return [own.failure];
+    const options = own.options;
     const failures: string[] = [];
     const sources: [string, unknown, CertificatePlatform | undefined][] = [
       ['Windows', options.windows, 'windows'], ['MacOS', options.macOS, 'macos'], ['Linux', options.linux, 'linux'], ['File', options.file, undefined],
@@ -120,6 +124,34 @@ export class CertificateOptionsValidator {
       failures.push('File.PasswordSecretName is required: a private key file must be protected by a password, read from a protected secret. '
         + 'Set File.AllowUnprotectedPrivateKey to accept a plaintext key, for development only.');
     }
+  }
+}
+
+const OPTION_FIELDS: (keyof CertificateOptions)[] = ['windows', 'macOS', 'linux', 'file', 'requirePrivateKey', 'thumbprint'];
+const STORE_FIELDS: (keyof CertificateStoreOptions)[] = ['storeLocation', 'storeName', 'subject', 'issuer'];
+const LINUX_FIELDS: (keyof LinuxOpenSslProviderOptions)[] = ['provider', 'keyUri', 'certificateFile'];
+const FILE_FIELDS: (keyof CertificateFileOptions)[] = ['path', 'format', 'keyPath', 'passwordSecretName', 'allowUnprotectedPrivateKey'];
+
+/**
+ * A copy of options built in code holding only their own members, at every level, or why it can't be
+ * made: a member these options don't have - "Thumbprint" or "Issuer", as configuration spells them,
+ * would otherwise leave the pin unset - or a level that isn't a plain object. Nothing read from the
+ * copy comes from a polluted Object.prototype (security review L34, H16).
+ * @internal Shared with the loader.
+ */
+export function ownCertificateOptions(given: CertificateOptions): { options: CertificateOptions } | { failure: string } {
+  try {
+    const options = ownOptions(given, OPTION_FIELDS, 'CertificateOptions');
+    const level = <T extends object>(value: T | undefined, fields: (keyof T & string)[], where: string): T | undefined =>
+      (value === undefined || value === null ? value : ownOptions(value, fields, where));
+    const copy: CertificateOptions = Object.assign(Object.create(null) as CertificateOptions, options);
+    if ('windows' in options) copy.windows = level(options.windows, STORE_FIELDS, 'CertificateOptions.windows');
+    if ('macOS' in options) copy.macOS = level(options.macOS, STORE_FIELDS, 'CertificateOptions.macOS');
+    if ('linux' in options) copy.linux = level(options.linux, LINUX_FIELDS, 'CertificateOptions.linux');
+    if ('file' in options) copy.file = level(options.file, FILE_FIELDS, 'CertificateOptions.file');
+    return { options: copy };
+  } catch (error) {
+    return { failure: (error as Error).message };
   }
 }
 

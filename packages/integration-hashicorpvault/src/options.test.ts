@@ -3,7 +3,9 @@ import { afterEach, describe, it } from 'node:test';
 import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
 import { VaultClientOptions } from './client-options.js';
 import { VaultClient } from './client.js';
+import { checkConnectionOptions } from './connection.js';
 import { VaultRetryOptions } from './retry.js';
+import { createSecureContextOptions } from './tls.js';
 import { MAX_TOKEN_LENGTH, StaticVaultToken } from './token.js';
 import { decrypt, harness, makeProtector, type Harness } from './fake-vault.test-support.js';
 
@@ -58,7 +60,9 @@ describe('VaultClient addresses and options', () => {
 
   it('defaults to a local Vault, 60 seconds, and no redirects', () => {
     const client = make({});
-    assert.deepEqual(client.options, {});
+    // No prototype: an option left unset can't be read from a polluted Object.prototype (security review H16).
+    assert.deepEqual(client.options, Object.create(null));
+    assert.equal(Object.getPrototypeOf(client.options), null);
     assert.equal(VaultClientOptions.DEFAULT_ADDRESS, 'https://127.0.0.1:8200');
     assert.equal(VaultClientOptions.DEFAULT_REQUEST_TIMEOUT_MS, 60_000);
   });
@@ -170,5 +174,53 @@ describe('VaultClientOptions.fromEnvironment', () => {
     const options = VaultClientOptions.fromEnvironment(protector, { VAULT_DISABLE_REDIRECTS: 'false', VAULT_RATE_LIMIT: '2.7' });
     assert.equal(options.followRedirects, undefined);
     assert.equal(options.rateLimiter?.burst, 2);
+  });
+});
+
+// Sets a member on Object.prototype - as a prototype-pollution bug elsewhere in an application
+// would - for the length of `run`.
+function withPolluted<T>(name: string, value: unknown, run: () => T): T {
+  Object.defineProperty(Object.prototype, name, { value, configurable: true, writable: true });
+  try {
+    return run();
+  } finally {
+    delete (Object.prototype as Record<string, unknown>)[name];
+  }
+}
+
+describe('strict option names (security review L34, H16)', () => {
+  const refused = (pattern: RegExp) => (e: unknown) => e instanceof InvalidArgumentError && pattern.test(e.message);
+
+  it('VaultClient refuses an option it does not know, naming the one meant', () => {
+    assert.throws(() => make({ followRedirect: true } as VaultClientOptions),
+      refused(/'VaultClientOptions' has an unknown option 'followRedirect'\. Did you mean 'followRedirects'\?/));
+    assert.throws(() => make({ retry: { retrymax: 3 } } as never),
+      refused(/'VaultClientOptions\.retry' has an unknown option 'retrymax'\. Options built in code spell it 'retryMax'\./));
+  });
+
+  it('VaultClient reads only the options\' own members, never a polluted prototype\'s', () => {
+    for (const name of ['followRedirects', 'allowUnencryptedHttp']) {
+      const options = withPolluted(name, true, () => make({}).options);
+      assert.equal((options as Record<string, unknown>)[name], undefined, name);
+    }
+    assert.throws(() => withPolluted('allowUnencryptedHttp', true, () => make({ address: 'http://vault.example.com' })), /must be https/);
+  });
+
+  it('tls refuses a member it does not know, which would otherwise trust Node\'s whole store', () => {
+    assert.throws(() => createSecureContextOptions({ serverCertificatefile: '/etc/vault-ca.pem' } as never),
+      refused(/'tls' has an unknown option 'serverCertificatefile'\. Options built in code spell it 'serverCertificateFile'\./));
+  });
+
+  it('tls reads only its own members: a polluted prototype can\'t skip verification', () => {
+    const options = withPolluted('insecureSkipVerify', true, () => createSecureContextOptions({}));
+    assert.equal(options.rejectUnauthorized, true);
+  });
+
+  it('the connection options refuse a member that neither they nor the integration\'s own options name', () => {
+    assert.throws(() => checkConnectionOptions({ mountpath: 'kv/team-a' } as never, 'secret'),
+      refused(/'VaultConnectionOptions' has an unknown option 'mountpath'\. Options built in code spell it 'mountPath'\./));
+    assert.throws(() => checkConnectionOptions({ kvVersion: 2 } as never, 'secret', 'HashiCorpVaultPipelineOptions'), refused(/unknown option 'kvVersion'/));
+    assert.equal(checkConnectionOptions({ kvVersion: 2 } as never, 'secret', 'HashiCorpVaultPipelineOptions', ['kvVersion' as never]).mountPath, 'secret');
+    assert.equal(withPolluted('mountPath', 'evil', () => checkConnectionOptions({}, 'secret').mountPath), 'secret');
   });
 });

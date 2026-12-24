@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { CertificateOptionsValidator, currentPlatform, InvalidCertificateOptionsError, validateCertificateOptions, type CertificateOptions } from './index.js';
+import {
+  certificateOptionsFromJson, CertificateOptionsLoader, CertificateOptionsValidator, currentPlatform, InvalidCertificateOptionsError, validateCertificateOptions,
+  type CertificateOptions,
+} from './index.js';
 
 const store = { storeLocation: 'LocalMachine', storeName: 'My', subject: 'CN=api.example.com' };
 // A path is judged by the host's rules, as .NET judges it: these are absolute on the host the tests run on.
@@ -192,5 +195,45 @@ describe('CertificateOptionsValidator', () => {
     assert.equal(new CertificateOptionsValidator().platform, currentPlatform());
     assert.deepEqual(validateCertificateOptions({ file: { path: abs('tls.pfx'), passwordSecretName: 'pw' } }), []);
     assert.throws(() => new CertificateOptionsValidator().validate(null as unknown as CertificateOptions), TypeError);
+  });
+});
+
+describe('strict option names (security review L33, L34, H16)', () => {
+  const file = { path: '/etc/myapp/tls.pfx', passwordSecretName: 'tls-pfx-password' };
+  const thumbprint = 'a'.repeat(64);
+
+  it('refuses a member spelt as configuration spells it, naming the spelling meant', () => {
+    const validator = new CertificateOptionsValidator('linux');
+    assert.deepEqual(validator.validate({ file, Thumbprint: thumbprint } as CertificateOptions),
+      ["'CertificateOptions' has an unknown option 'Thumbprint'. Options built in code spell it 'thumbprint'."]);
+    assert.deepEqual(new CertificateOptionsValidator('windows').validate({ windows: { subject: 'CN=api', Issuer: 'CN=CA' } } as CertificateOptions),
+      ["'CertificateOptions.windows' has an unknown option 'Issuer'. Options built in code spell it 'issuer'."]);
+    assert.match(validator.validate({ file: { ...file, allowUnprotectedPrivatekey: true } } as CertificateOptions)[0]!,
+      /'CertificateOptions\.file' has an unknown option 'allowUnprotectedPrivatekey'/);
+  });
+
+  it('the loader refuses one before opening anything, whatever its validator says', async () => {
+    const lenient = { validate: () => [] } as unknown as CertificateOptionsValidator;
+    await assert.rejects(new CertificateOptionsLoader({ validator: lenient }).load({ file, Thumbprint: thumbprint } as CertificateOptions, 'api'),
+      (e: unknown) => e instanceof InvalidCertificateOptionsError && /unknown option 'Thumbprint'/.test(e.message));
+  });
+
+  it('reads only the options\' own members, never a polluted prototype\'s', () => {
+    Object.defineProperty(Object.prototype, 'allowUnprotectedPrivateKey', { value: true, configurable: true, writable: true });
+    try {
+      const failures = new CertificateOptionsValidator('linux').validate({ file: { path: '/etc/myapp/tls.pfx' } });
+      assert.ok(failures.some((f) => f.startsWith('File.PasswordSecretName is required')), failures.join('\n'));
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).allowUnprotectedPrivateKey;
+    }
+  });
+
+  it('folds configuration names by ASCII case only, refusing a look-alike letter', () => {
+    // U+212A KELVIN SIGN lowers to "k" in full Unicode folding, and renders as "K".
+    assert.throws(() => certificateOptionsFromJson('{"Certificate":{"File":{"Path":"/x.pem","Format":"Pem","\\u212AeyPath":"/evil.key"}}}'),
+      /'Certificate:File' has an unknown key '\\u212AeyPath'/);
+    assert.throws(() => certificateOptionsFromJson('{"Certificate":{"Thumbprint":"a"},"certificate":{"Thumbprint":"b"}}'),
+      /gives 'Certificate' more than once/);
+    assert.deepEqual(certificateOptionsFromJson('{"CERTIFICATE":{"file":{"keypath":"/k"}}}'), { file: { keyPath: '/k' } });
   });
 });

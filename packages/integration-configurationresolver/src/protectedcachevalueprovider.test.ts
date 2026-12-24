@@ -215,3 +215,24 @@ describe('ProtectedCacheValueProvider', () => {
     assert.throws(() => new ConfigurationResolverBuilder().addProtectedCache(missing), TypeError);
   });
 });
+
+describe('ProtectedCacheValueProvider options (security review L34, L35, H16)', () => {
+  const cache = () => newCache(newRing(), { item: 'value' });
+
+  it('takes allowStringValues only as a boolean', () => {
+    for (const value of ['false', 0, 1, 'true', null]) {
+      assert.throws(() => new ProtectedCacheValueProvider(cache(), { allowStringValues: value as never }), /allowStringValues must be true or false/, String(value));
+    }
+    assert.equal(new ProtectedCacheValueProvider(cache(), { allowStringValues: false }).allowStringValues, false);
+  });
+
+  it('refuses an option it does not know, and reads only its own', () => {
+    assert.throws(() => new ProtectedCacheValueProvider(cache(), { allowStringValue: true } as never), /unknown option 'allowStringValue'\. Did you mean 'allowStringValues'\?/);
+    Object.defineProperty(Object.prototype, 'allowStringValues', { value: true, configurable: true, writable: true });
+    try {
+      assert.equal(new ProtectedCacheValueProvider(cache()).allowStringValues, false);
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).allowStringValues;
+    }
+  });
+});
