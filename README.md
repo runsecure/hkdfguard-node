@@ -498,10 +498,16 @@ Every file is read through `readTrustedFile` (package `@runsecure/hkdfguard-secu
 refused, with a `KeyFileError` whose `code` is `'EACCES'`, unless it and every folder above it are
 owned and modifiable only by the operating system's administrators and the principals the
 `KeyFileTrust` adds. Add the account that deploys secrets, never the one the application runs as:
-one that can rewrite its own secrets can be made to roll one back. On Linux, a file on a network
-filesystem, or on FUSE that root didn't mount, is refused too (FUSE with `EPERM`): there, what the
-checks read is decided by a server or by the user's own daemon. A FUSE daemon that never answers
-can still stall the read, so keep trusted files off FUSE you don't control.
+one that can rewrite its own secrets can be made to roll one back. A file is refused too, with
+`EPERM`, when the file or any folder on its path is on a volume that an ordinary user mounted, or
+on a network filesystem (refused with `EACCES`). On such volumes, what the checks read is decided
+by a server, a user's disk image or FUSE daemon, or a virtual machine's host. This covers:
+- on Linux, FUSE that root didn't mount, and a host-shared virtiofs folder;
+- on macOS, a volume whose owner isn't root, such as a disk image attached with
+  `hdiutil attach -owners on` or a macFUSE volume.
+
+The folders a symbolic link leads away from are checked as well as the file's own. A FUSE daemon
+that never answers can still stall the read, so keep trusted files off FUSE you don't control.
 
 A name is a file name: 1-255 ASCII letters, digits, `-`, `_` and `.`, not starting with `.`, so it
 can't reach outside the folder. Any other name (for example `ConnectionStrings:Admin`), a missing

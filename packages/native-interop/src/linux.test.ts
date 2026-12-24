@@ -15,7 +15,7 @@ import { NotInstalledError, UntrustedError } from './errors.js';
 import { HkdfGuardNative } from './hkdfguardnative.js';
 import { hostLibrary } from './host.js';
 import { WRAPPED_MAX_LENGTH } from './library.js';
-import { linuxListDependencies, linuxReadLink, linuxStatus, linuxTrustedFile, linuxVerifyBeforeLoading } from './linux.js';
+import { linuxListDependencies, linuxQueryPackages, linuxReadLink, linuxStatus, linuxTrustedFile, linuxVerifyBeforeLoading } from './linux.js';
 import {
   ENV_AUDIT, ENV_LIBRARY_PATH, ENV_PRELOAD, linuxParseListing, linuxReadEnvironment, linuxResolveTrusted, linuxVerifyDependencies,
   linuxVerifyEnvironment, linuxVerifyListing, linuxVerifyLoadedImage,
@@ -684,4 +684,24 @@ function runCli(...args: string[]): { status: number | null; output: string } {
   if (result.error !== undefined) throw result.error;
   return { status: result.status, output: `${result.stdout}${result.stderr}` };
 }
+
+describe('linuxQueryPackages', () => {
+  it("runs the package manager from / with a HOME that names nothing, so no file of this account's applies",
+    { skip: !(process.platform === 'linux' && process.getuid?.() === 0) && 'Linux, as root (it puts a program in a root-owned folder)' }, (t) => {
+      // A stand-in for rpm: reports the HOME and working directory it was given, where rpm would read
+      // ~/.rpmmacros and ~/.rpmrc (security review L32).
+      const folder = mkdtempSync('/opt/hkdfguard-query-');
+      t.after(() => rmSync(folder, { recursive: true, force: true }));
+      chmodSync(folder, 0o755);
+      const program = join(folder, 'rpm');
+      writeFileSync(program, '#!/bin/sh\necho "HOME=$HOME cwd=$(pwd)"\n', { mode: 0o755 });
+      const cwd = process.cwd();
+      process.chdir(folder);
+      try {
+        assert.equal(linuxQueryPackages(program, []), 'HOME=/nonexistent cwd=/\n');
+      } finally {
+        process.chdir(cwd);
+      }
+    });
+});
 

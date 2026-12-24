@@ -50,7 +50,11 @@ const LINUX_PACKAGE_QUERY_TIMEOUT_MS = 30_000;
 export function linuxQueryPackages(program: string, args: readonly string[]): string | undefined {
   if (linuxStatus(program) === undefined) return undefined;
   const result = spawnSync(linuxTrustedFile(program), [...args], {
-    env: { LC_ALL: 'C' }, // never this process's: no PATH, no options from the environment
+    // Never this process's environment: no PATH, no options from it. HOME names nothing, and the
+    // working directory is /, so no file of this account's - rpm's ~/.rpmmacros and ~/.rpmrc, or
+    // ~/.config/rpm/macros - can change the database it reads (security review L32).
+    env: { LC_ALL: 'C', HOME: '/nonexistent' },
+    cwd: '/',
     shell: false,
     stdio: ['ignore', 'pipe', 'ignore'],
     encoding: 'utf8',
@@ -74,6 +78,7 @@ const LINUX_LISTING_MAX_BYTES = 1 << 20;
 export function linuxListDependencies(interpreter: string, library: string, environment: Readonly<Record<string, string>>): string {
   const result = spawnSync(interpreter, ['--list', library], {
     env: { ...environment }, // never undefined, which would mean "inherit this process's environment"
+    cwd: '/',
     shell: false,
     stdio: ['ignore', 'pipe', 'pipe'],
     encoding: 'utf8',

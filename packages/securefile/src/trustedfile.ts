@@ -159,7 +159,7 @@ export function withTrustedFile<T>(platform: string, arch: string, path: string,
     case 'win32':
       return withWindowsFile(windowsAddon(), path, trust, use);
     case 'linux':
-      return withUnixFile(path, trust, use, (given, resolved) => verifyLocalFilesystem(given, resolved));
+      return withUnixFile(path, trust, use, (given, resolved, _addon, accepted) => verifyLocalFilesystem(given, resolved, undefined, undefined, accepted));
     case 'darwin':
       // .NET and Java read struct stat at arm64 offsets; Node's lstat has no such limit, but the
       // supported platforms are kept the same in every port.
@@ -530,18 +530,18 @@ function native<T>(path: string, call: () => T): T {
 
 // macOS: the kernel says whether each filesystem on the way is local; an add-on built before it
 // could be asked is refused, never taken to mean "local".
-function verifyLocalOnMac(path: string, resolved: string, addon: UnixAddon): void {
+function verifyLocalOnMac(path: string, resolved: string, addon: UnixAddon, accepted: readonly string[]): void {
   const filesystem = addon.filesystem;
   if (filesystem === undefined) {
     throw new UnsupportedPlatformError('The native add-on of @runsecure/hkdfguard-securefile is out of date: it can\'t say which filesystem a '
       + 'file is on. Run "npm rebuild @runsecure/hkdfguard-securefile".');
   }
-  verifyLocalMount(path, resolved, (item) => filesystem(item));
+  verifyLocalMount(path, resolved, (item) => filesystem(item), accepted);
 }
 
 // Wires the unix.ts rules to real files; exercised by the Unix-only real-file tests.
 function withUnixFile<T>(path: string, trust: KeyFileTrust, use: (file: TrustedFile) => T,
-  verifyLocal: (path: string, resolved: string, addon: UnixAddon) => void): T {
+  verifyLocal: (path: string, resolved: string, addon: UnixAddon, accepted: readonly string[]) => void): T {
   // The working directory is already a resolved path; resolveTrusted handles ".." itself.
   let absolute = path;
   if (!path.startsWith('/')) {
@@ -549,9 +549,11 @@ function withUnixFile<T>(path: string, trust: KeyFileTrust, use: (file: TrustedF
     absolute = workingDirectory.endsWith('/') ? workingDirectory + path : `${workingDirectory}/${path}`;
   }
   const addon = unixAddon(); // loaded first: no file is trusted unless its ACL can be read
-  const resolved = resolveTrusted(absolute, trust, statusOrUndefined, readLink, (p) => aclWriters(p, addon));
-  // Nothing on the way is on a network filesystem, whose own permissions the checks above can't see.
-  verifyLocal(path, resolved, addon);
+  const accepted: string[] = [];
+  const resolved = resolveTrusted(absolute, trust, statusOrUndefined, readLink, (p) => aclWriters(p, addon), (p) => accepted.push(p));
+  // Nothing on the way - the resolved file's folders, or any folder a symbolic link led away from -
+  // is on a network filesystem, or one a user mounted, whose own permissions the checks above can't see.
+  verifyLocal(path, resolved, addon, accepted);
 
   // resolved holds no symbolic link, so O_NOFOLLOW changes nothing for a file that passed; it only
   // makes certain the last component is still not one when it is opened. (libuv adds O_CLOEXEC.)

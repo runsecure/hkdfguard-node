@@ -1,7 +1,8 @@
 import { strict as assert } from 'node:assert';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { describe, it, type TestContext } from 'node:test';
 import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
 import { keyFileDirectory, windowsCurrentUserSid } from '@runsecure/hkdfguard-test-support';
@@ -258,3 +259,43 @@ describe('readTrustedFile on Linux and macOS, system files', { skip: !isUnix && 
       fileError('ENOENT'));
   });
 });
+
+const MAC_MOUNT_OPT_IN = 'attaches and detaches a disk image: set HKDFGUARD_TEST_MACOS_MOUNT=1';
+
+describe('readTrustedFile on a volume an ordinary user mounted (macOS)', () => {
+  it('refuses a file on it, and a link on it to a trusted file elsewhere', {
+    skip: !(process.platform === 'darwin' && process.arch === 'arm64') ? 'Apple silicon macOS only.'
+      : process.env.HKDFGUARD_TEST_MACOS_MOUNT !== '1' && MAC_MOUNT_OPT_IN,
+  }, (t) => {
+    // `hdiutil attach -owners on` needs no privilege, and gives a local APFS volume that keeps owners,
+    // which only its owner (f_owner) shows to be this account's (security review L28 and LM7).
+    const directory = trustedDirectory(t);
+    if (directory === undefined) return;
+    const image = join(directory, 'volume.dmg');
+    const mountPoint = join(directory, 'mnt');
+    mkdirSync(mountPoint);
+    execFileSync('hdiutil', ['create', '-size', '8m', '-fs', 'APFS', '-volname', 'hkdfguard-probe', image], { stdio: 'ignore' });
+    execFileSync('hdiutil', ['attach', image, '-owners', 'on', '-mountpoint', mountPoint, '-nobrowse'], { stdio: 'ignore' });
+    // Detached here, not in an after hook: the folder's own cleanup would run first and fail on the mount.
+    try {
+      readThroughVolume(directory, mountPoint);
+    } finally {
+      execFileSync('hdiutil', ['detach', mountPoint, '-force'], { stdio: 'ignore' });
+    }
+  });
+});
+
+function readThroughVolume(directory: string, mountPoint: string): void {
+  const outside = join(directory, 'secret.enc');
+  writeFileSync(outside, random(16));
+  assert.equal(readTrustedFileSync(outside, trustCurrentUser(), LIMIT).length, 16);
+
+  const onVolume = join(mountPoint, 'secret.enc');
+  writeFileSync(onVolume, random(16));
+  assert.throws(() => readTrustedFileSync(onVolume, trustCurrentUser(), LIMIT), fileError('EPERM', `user id ${process.geteuid!()} mounted`));
+
+  const link = join(mountPoint, 'link.enc');
+  symlinkSync(outside, link);
+  assert.throws(() => readTrustedFileSync(link, trustCurrentUser(), LIMIT), fileError('EPERM', `'${mountPoint}' is on a volume (apfs)`));
+}
+

@@ -35,6 +35,7 @@
 #if !defined(_FORTIFY_SOURCE) && defined(__OPTIMIZE__) && !defined(_MSC_VER)
 #define _FORTIFY_SOURCE 2
 #endif
+#include <stddef.h>
 #include <node_api.h>
 
 #if defined(_WIN32)
@@ -238,13 +239,26 @@ static napi_value describe_descriptor(napi_env env, PSECURITY_DESCRIPTOR descrip
       const ACCESS_ALLOWED_ACE* ace = raw; /* the mask follows the header in every ACE type */
       int sid_follows_mask = header->AceType == ACCESS_ALLOWED_ACE_TYPE || header->AceType == ACCESS_DENIED_ACE_TYPE
         || header->AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE || header->AceType == ACCESS_DENIED_CALLBACK_ACE_TYPE;
+      /* Nothing past the ACE's own size is read, as in hkdfguard_native.c (security review L31): an
+         ACE too short for its mask, or for the SID its type puts after the mask (the count checked
+         first, then the length the count gives), refuses the whole descriptor. */
+      DWORD sid_offset = (DWORD)offsetof(ACCESS_ALLOWED_ACE, SidStart);
+      BOOL too_short = header->AceSize < sizeof(ACE_HEADER) + sizeof(ACCESS_MASK);
+      if (!too_short && sid_follows_mask) {
+        too_short = header->AceSize < sid_offset + GetSidLengthRequired(0)
+          || header->AceSize < sid_offset + GetSidLengthRequired(((const SID*)&ace->SidStart)->SubAuthorityCount)
+          || !IsValidSid((PSID)&ace->SidStart);
+      }
+      if (too_short) {
+        napi_throw_error(env, NULL, "hkdfguard_securefile: the DACL holds an access control entry too short for what its type says it holds");
+        return NULL;
+      }
       napi_value entry;
       CHECK(napi_create_object(env, &entry));
       CHECK(napi_set_named_property(env, entry, "type", js_uint(env, header->AceType)));
       CHECK(napi_set_named_property(env, entry, "flags", js_uint(env, header->AceFlags)));
-      CHECK(napi_set_named_property(env, entry, "mask", js_uint(env, header->AceSize >= 8 ? ace->Mask : 0)));
-      CHECK(napi_set_named_property(env, entry, "sid",
-        sid_follows_mask && header->AceSize > 8 ? sid_value(env, (PSID)&ace->SidStart) : js_null(env)));
+      CHECK(napi_set_named_property(env, entry, "mask", js_uint(env, ace->Mask)));
+      CHECK(napi_set_named_property(env, entry, "sid", sid_follows_mask ? sid_value(env, (PSID)&ace->SidStart) : js_null(env)));
       CHECK(napi_set_element(env, aces, i, entry));
     }
   }
@@ -1039,6 +1053,10 @@ static napi_value filesystem(napi_env env, napi_callback_info info) {
   UNIX_CHECK(napi_set_named_property(env, result, "type", value));
   UNIX_CHECK(napi_get_boolean(env, (mounted.f_flags & MNT_IGNORE_OWNERSHIP) != 0, &value));
   UNIX_CHECK(napi_set_named_property(env, result, "ownershipIgnored", value));
+  /* Who mounted it: 0 for the system's volumes; an ordinary user for a disk image they attached or
+     a FUSE volume, whose owners and modes that user's image or daemon chose. */
+  UNIX_CHECK(napi_create_uint32(env, (uint32_t)mounted.f_owner, &value));
+  UNIX_CHECK(napi_set_named_property(env, result, "owner", value));
   return result;
 }
 #endif

@@ -152,6 +152,14 @@ describe('Unix key-file location rules', () => {
     refused(() => fs.resolve('/srv/current.key'), 'EACCES', 'could not be read as a symbolic link');
   });
 
+  it('report every path accepted, the folders before a symbolic link included', () => {
+    const fs = standard().file(KEY_FILE).dir('/srv').dir('/srv/mnt').link('/srv/mnt/key', KEY_FILE);
+    const accepted: string[] = [];
+    assert.equal(resolveTrusted('/srv/mnt/key', KeyFileTrust.administratorsOnly, (p) => fs.entries.get(p), (p) => fs.links.get(p), () => [],
+      (p) => accepted.push(p)), KEY_FILE);
+    assert.deepEqual(accepted, ['/', '/srv', '/srv/mnt', '/etc', '/etc/hkdfguard', '/etc/hkdfguard/keys', KEY_FILE]);
+  });
+
   it('resolve . and .. after links, the way the kernel does', () => {
     const fs = standard().file(KEY_FILE);
     assert.equal(fs.resolve('/etc/./hkdfguard/keys/../keys//v1.key'), KEY_FILE);
@@ -343,6 +351,25 @@ describe('verifyLocalFilesystem', () => {
     assert.deepEqual(asked, [KEY_FILE, '/etc/hkdfguard/keys', '/etc/hkdfguard']);
   });
 
+  it('checks the folders a symbolic link led away from too', () => {
+    // /srv/fuse is a user's FUSE mount holding a "root-owned" link to the real, trusted file (security review LM7).
+    const accepted = ['/', '/srv', '/srv/fuse', '/etc', '/etc/hkdfguard', '/etc/hkdfguard/keys', KEY_FILE];
+    const userFuse = () => ({ device: '0:47', mountPoint: '/srv/fuse', fstype: 'fuse.sshfs', superOptions: 'rw,user_id=1000' });
+    const rootFuse = () => ({ device: '0:47', mountPoint: '/srv/fuse', fstype: 'fuse.sshfs', superOptions: 'rw,user_id=0' });
+    const fuseAt = (path: string) => (item: string) => (item === path ? FUSE : EXT4);
+    verifyLocalFilesystem('/srv/fuse/key', KEY_FILE, fuseAt('/srv/fuse'), userFuse); // the resolved file's folders alone: nothing to see
+    refused(() => verifyLocalFilesystem('/srv/fuse/key', KEY_FILE, fuseAt('/srv/fuse'), userFuse, accepted), 'EPERM',
+      "'/srv/fuse' is on a FUSE filesystem (fuse.sshfs) that user id 1000 mounted");
+    refused(() => verifyLocalFilesystem('/srv/fuse/key', KEY_FILE, typesOf({ '/srv': NFS }), userFuse, accepted), 'EACCES', "'/srv' is on NFS");
+    verifyLocalFilesystem('/srv/fuse/key', KEY_FILE, fuseAt('/srv/fuse'), rootFuse, accepted);
+  });
+
+  it('refuses a host-shared virtiofs folder with its own message', () => {
+    const virtiofs = () => ({ device: '0:50', mountPoint: '/etc/hkdfguard', fstype: 'virtiofs', superOptions: 'rw' });
+    refused(() => verifyLocalFilesystem(KEY_FILE, KEY_FILE, (item) => (item === '/etc/hkdfguard' ? FUSE : EXT4), virtiofs), 'EPERM',
+      "'/etc/hkdfguard' is in a host-shared virtiofs folder");
+  });
+
   const MOUNTINFO = [
     '22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw,errors=remount-ro',
     '40 22 0:45 / /run/user/1000/doc rw,nosuid,nodev,relatime shared:20 - fuse.portal portal rw,user_id=1000,group_id=1000',
@@ -407,14 +434,14 @@ describe('verifyLocalFilesystem', () => {
 });
 
 describe('verifyLocalMount (macOS)', () => {
-  const APFS = { local: true, type: 'apfs' };
-  const mountedAt = (mounts: Record<string, { local: boolean; type: string; ownershipIgnored?: boolean } | number>) => (path: string) => mounts[path] ?? APFS;
+  const APFS = { local: true, type: 'apfs', owner: 0 };
+  const mountedAt = (mounts: Record<string, { local: boolean; type: string; ownershipIgnored?: boolean; owner?: number } | number>) => (path: string) => mounts[path] ?? APFS;
 
   it('accepts a path on local filesystems all the way up', () => {
     const seen: string[] = [];
     verifyLocalMount(KEY_FILE, KEY_FILE, (path) => { seen.push(path); return APFS; });
     assert.deepEqual(seen, [KEY_FILE, '/etc/hkdfguard/keys', '/etc/hkdfguard', '/etc', '/']);
-    for (const type of ['hfs', 'devfs', 'exfat', 'msdos']) verifyLocalMount(KEY_FILE, KEY_FILE, () => ({ local: true, type }));
+    for (const type of ['hfs', 'devfs', 'exfat', 'msdos']) verifyLocalMount(KEY_FILE, KEY_FILE, () => ({ local: true, type, owner: 0 }));
   });
 
   it("refuses a file, or a folder above it, on a filesystem the kernel doesn't count as local", () => {
@@ -431,17 +458,43 @@ describe('verifyLocalMount (macOS)', () => {
 
   it('refuses a file, or a folder above it, on a volume mounted with ownership ignored', () => {
     for (const at of [KEY_FILE, '/etc/hkdfguard']) {
-      refused(() => verifyLocalMount(KEY_FILE, KEY_FILE, mountedAt({ [at]: { local: true, type: 'apfs', ownershipIgnored: true } })), 'EACCES',
+      refused(() => verifyLocalMount(KEY_FILE, KEY_FILE, mountedAt({ [at]: { local: true, type: 'apfs', ownershipIgnored: true, owner: 0 } })), 'EACCES',
         `'${at}' is on a volume mounted with ownership ignored`);
     }
-    verifyLocalMount(KEY_FILE, KEY_FILE, () => ({ local: true, type: 'apfs', ownershipIgnored: false }));
+    verifyLocalMount(KEY_FILE, KEY_FILE, () => ({ local: true, type: 'apfs', ownershipIgnored: false, owner: 0 }));
+  });
+
+  it('refuses a file, or a folder above it, on a volume an ordinary user mounted, whatever its type', () => {
+    // A disk image attached with `hdiutil attach -owners on`: local, owners kept, apfs or hfs - and
+    // the owners and modes in it are whatever the image says (security review L28).
+    for (const type of ['apfs', 'hfs', 'macfuse', 'fskit']) {
+      for (const at of [KEY_FILE, '/etc/hkdfguard']) {
+        refused(() => verifyLocalMount(KEY_FILE, KEY_FILE, mountedAt({ [at]: { local: true, type, ownershipIgnored: false, owner: 501 } })), 'EPERM',
+          `'${at}' is on a volume (${type}) that user id 501 mounted`, 'volumes root mounted');
+      }
+    }
+    refused(() => verifyLocalMount(KEY_FILE, KEY_FILE, mountedAt({ '/etc': { local: true, type: 'apfs' } })), 'EPERM',
+      'an unknown account', 'npm rebuild');
+  });
+
+  it('checks the folders a symbolic link led away from too', () => {
+    // /srv/mnt is a user's volume holding a root-owned link to the real, trusted file (security review LM7).
+    const accepted = ['/', '/srv', '/srv/mnt', '/etc', '/etc/hkdfguard', '/etc/hkdfguard/keys', KEY_FILE];
+    const userVolume = mountedAt({ '/srv/mnt': { local: true, type: 'apfs', owner: 501 } });
+    verifyLocalMount('/srv/mnt/key', KEY_FILE, userVolume); // the resolved file's folders alone: nothing to see
+    refused(() => verifyLocalMount('/srv/mnt/key', KEY_FILE, userVolume, accepted), 'EPERM', "'/srv/mnt' is on a volume (apfs) that user id 501");
+    refused(() => verifyLocalMount('/srv/mnt/key', KEY_FILE, mountedAt({ '/srv/mnt': { local: false, type: 'nfs' } }), accepted), 'EACCES',
+      "'/srv/mnt' is on nfs");
+    const seen: string[] = [];
+    verifyLocalMount('/srv/mnt/key', KEY_FILE, (path) => { seen.push(path); return APFS; }, accepted);
+    assert.deepEqual(seen, [KEY_FILE, '/etc/hkdfguard/keys', '/etc/hkdfguard', '/etc', '/', '/srv', '/srv/mnt']);
   });
 
   it("reads this Mac's own volumes as keeping owners", { skip: process.platform !== 'darwin' && 'macOS only' }, () => {
     const filesystem = unixAddon().filesystem!;
     for (const path of ['/', '/System/Volumes/Data', '/private/etc']) {
       const mounted = filesystem(path);
-      assert.ok(typeof mounted === 'object' && mounted.local && mounted.ownershipIgnored === false, `${path}: ${JSON.stringify(mounted)}`);
+      assert.ok(typeof mounted === 'object' && mounted.local && mounted.ownershipIgnored === false && mounted.owner === 0, `${path}: ${JSON.stringify(mounted)}`);
     }
   });
 });

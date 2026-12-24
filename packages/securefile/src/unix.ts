@@ -115,17 +115,22 @@ export const MAX_SYMBOLIC_LINKS = 40;
  * @param getStatus lstat-style status of a path, or undefined if nothing is there.
  * @param readLink A symbolic link's stored target, or undefined if it can't be read as one.
  * @param getAclWriters Whom a path's ACL lets change it; none by default (the simulated filesystems).
+ * @param accepted Called with each path it accepted - '/', every directory it passed through (those
+ *   before a symbolic link too) and the file - each holding no symbolic link, so that the filesystem
+ *   checks can cover the folders a link led away from as well as the resolved file's own.
  * @throws KeyFileError 'ENOENT' when nothing is at the path or a directory on it is missing; 'EACCES'
  *   when a component is not trusted or the path isn't a regular file.
  * @throws InvalidArgumentError the path is not absolute.
  */
 export function resolveTrusted(path: string, trust: KeyFileTrust, getStatus: (path: string) => UnixFileStatus | undefined,
-  readLink: (path: string) => string | undefined, getAclWriters: (path: string) => readonly AclWriter[] = () => []): string {
+  readLink: (path: string) => string | undefined, getAclWriters: (path: string) => readonly AclWriter[] = () => [],
+  accepted: (path: string) => void = () => undefined): string {
   if (!path.startsWith('/')) throw new InvalidArgumentError(`'${path}' is not an absolute path.`);
 
   const root = getStatus('/');
   if (root === undefined) throw new KeyFileError('EACCES', path, "'/' could not be examined.");
   requireTrusted('/', root, trust, path, getAclWriters);
+  accepted('/');
 
   const pending: string[] = [];
   pushComponents(pending, path);
@@ -166,6 +171,7 @@ export function resolveTrusted(path: string, trust: KeyFileTrust, getStatus: (pa
     }
 
     requireTrusted(candidate, status, trust, path, getAclWriters);
+    accepted(candidate);
     resolved = candidate;
     resolvedType = status.type;
   }
@@ -363,6 +369,12 @@ export function verifyFuseMount(path: string, item: string, mountOf: (item: stri
   } catch (error) {
     throw new KeyFileError('EPERM', path, `'${path}' is not trusted: '${item}' is on FUSE, and its mount couldn't be read from /proc/self/mountinfo (${(error as NodeJS.ErrnoException).code ?? 'EIO'}).`, { cause: error });
   }
+  // virtiofs reports FUSE's magic number: a folder a virtual machine's host shares (Docker Desktop's
+  // bind mounts, a VM's shared folder), whose owners and modes the host decides (security review R3).
+  if (mount?.fstype === 'virtiofs') {
+    throw new KeyFileError('EPERM', path, `'${path}' is not trusted: '${item}' is in a host-shared virtiofs folder, whose owners and modes `
+      + 'the host decides, not this system. Trusted files are only read from a local filesystem: copy the file into the container or VM.');
+  }
   if (mount === undefined || !mount.fstype.startsWith('fuse')) {
     throw new KeyFileError('EPERM', path, `'${path}' is not trusted: '${item}' is on FUSE, and its mount wasn't found in /proc/self/mountinfo.`);
   }
@@ -376,19 +388,20 @@ export function verifyFuseMount(path: string, item: string, mountOf: (item: stri
 
 /**
  * Refuses `resolved` - a file's path with every link resolved, as {@link resolveTrusted} returns it -
- * if it or any folder above it, up to /, is on one of the {@link NETWORK_FILESYSTEMS}, or on
- * {@link FUSE} that root didn't mount. A path whose filesystem can't be read is refused too. Linux
- * only: on macOS, where a filesystem's type number isn't fixed, {@link verifyLocalMount} asks the
- * kernel instead.
+ * if it or any folder above it, up to /, or any of `accepted`, is on one of the
+ * {@link NETWORK_FILESYSTEMS}, or on {@link FUSE} that root didn't mount. A path whose filesystem
+ * can't be read is refused too. Linux only: on macOS, where a filesystem's type number isn't fixed,
+ * {@link verifyLocalMount} asks the kernel instead.
  *
  * @param path The path as given, for messages.
+ * @param accepted Every path {@link resolveTrusted} accepted, those before a symbolic link included.
  * @param typeOf statfs's f_type for a path; throws when it can't be read.
  * @param mountOf The mount a FUSE path is on (by default from /proc/self/mountinfo and st_dev).
  * @throws KeyFileError 'EACCES', or 'EPERM' for FUSE that root didn't mount
  */
 export function verifyLocalFilesystem(path: string, resolved: string, typeOf: (path: string) => number = filesystemType,
-  mountOf: (item: string) => MountEntry | undefined = mountFromProc): void {
-  for (let item = resolved; ; item = parentOf(item)) {
+  mountOf: (item: string) => MountEntry | undefined = mountFromProc, accepted: Iterable<string> = []): void {
+  for (const item of itemsToCheck(resolved, accepted)) {
     let type: number;
     try {
       type = typeOf(item);
@@ -402,22 +415,25 @@ export function verifyLocalFilesystem(path: string, resolved: string, typeOf: (p
         + 'trusted files are only read from a local filesystem');
     }
     if (type >>> 0 === FUSE) verifyFuseMount(path, item, mountOf);
-    if (item === '/') return;
   }
 }
 
 /**
  * macOS's {@link verifyLocalFilesystem}: refuses `resolved` if it or any folder above it, up to /,
- * is on a filesystem the kernel doesn't count as local - NFS, SMB, AFP, WebDAV - for the same
- * reason: who may write there is decided on a server, where these checks can't see. A path whose
- * filesystem can't be read is refused too.
+ * or any of `accepted`, is on a filesystem the kernel doesn't count as local - NFS, SMB, AFP, WebDAV
+ * - for the same reason: who may write there is decided on a server, where these checks can't see.
+ * A volume an ordinary user mounted - a disk image attached with owners honoured, a FUSE volume - is
+ * refused too: its owners and modes are whatever that user's image or daemon says. So is a path
+ * whose filesystem can't be read.
  *
  * @param path The path as given, for messages.
  * @param filesystemOf The filesystem a path is on (the add-on's statfs), or the errno.
- * @throws KeyFileError 'EACCES'
+ * @param accepted Every path {@link resolveTrusted} accepted, those before a symbolic link included.
+ * @throws KeyFileError 'EACCES', or 'EPERM' for a volume root didn't mount
  */
-export function verifyLocalMount(path: string, resolved: string, filesystemOf: (path: string) => MountedFilesystem | number): void {
-  for (let item = resolved; ; item = parentOf(item)) {
+export function verifyLocalMount(path: string, resolved: string, filesystemOf: (path: string) => MountedFilesystem | number,
+  accepted: Iterable<string> = []): void {
+  for (const item of itemsToCheck(resolved, accepted)) {
     const mounted = filesystemOf(item);
     if (typeof mounted === 'number') throw untrusted(path, `the filesystem '${item}' is on couldn't be read (errno ${mounted})`);
     if (!mounted.local) {
@@ -430,8 +446,30 @@ export function verifyLocalMount(path: string, resolved: string, filesystemOf: (
       throw untrusted(path, `'${item}' is on a volume mounted with ownership ignored, where every file reads as this account's own; `
         + "trusted files are only read from a volume that keeps owners (turn off 'Ignore ownership on this volume' in its Get Info)");
     }
-    if (item === '/') return;
+    if (mounted.owner !== 0) {
+      throw new KeyFileError('EPERM', path, `'${path}' is not trusted: '${item}' is on a volume (${mounted.type}) that `
+        + `${mounted.owner === undefined ? 'an unknown account (the add-on is out of date: run "npm rebuild @runsecure/hkdfguard-securefile")' : `user id ${mounted.owner}`} `
+        + 'mounted, such as a disk image or a FUSE volume, whose owners and modes that account chose. Trusted files are only read from volumes root mounted.');
+    }
   }
+}
+
+// `resolved` and every folder above it, up to /, then each of `accepted` not among them: every
+// directory the path passed through, also those a symbolic link led away from (security review LM7).
+function itemsToCheck(resolved: string, accepted: Iterable<string>): string[] {
+  const items: string[] = [];
+  for (let item = resolved; ; item = parentOf(item)) {
+    items.push(item);
+    if (item === '/') break;
+  }
+  const seen = new Set(items);
+  for (const item of accepted) {
+    if (!seen.has(item)) {
+      seen.add(item);
+      items.push(item);
+    }
+  }
+  return items;
 }
 
 function filesystemType(path: string): number {

@@ -32,9 +32,9 @@ quoted code if they have moved.
 
 **Hosts needed:**
 - Linux with FUSE and `user_allow_other`: LM7 (and its network-filesystem variant).
-- macOS with macFUSE: L28.
+- macOS: L28. No macFUSE needed: a disk image shows it on stock macOS (see §7).
 - Windows: L29, L30, L31, and the short-name test for R-items touching `trustedfile.ts`.
-- An RPM-based Linux (Fedora, RHEL): L32.
+- An RPM-based Linux (Fedora, RHEL): L32. A Fedora container is enough.
 - Everything else can be fixed and tested on any machine.
 
 **Release:** nothing here blocks 0.9.4 on its own, but L40 (the README's release-gate claim) and L39
@@ -47,7 +47,7 @@ go out.
 
 #### LM7. The local-filesystem check skips folders traversed before a symbolic link
 
-- [ ] Fixed
+- [x] Fixed (2026-12-23, phase 8): D16. `resolveTrusted` reports every path it accepts, and `verifyLocalFilesystem` and `verifyLocalMount` check those as well as the resolved file's folders. Tested with fakes on Linux and macOS. **Confirmed against a real daemon** in a Docker container with `user_allow_other`. A non-root `bindfs` mount over the user's own folder on the path showed that folder and a link in it as root's, with the link pointing to a root-owned file. The old code read the file through it; the new code refuses with `EPERM` at the mount.
 
 **Where:** `packages/securefile/src/trustedfile.ts:552-554` (`withUnixFile`);
 `packages/securefile/src/unix.ts:120-175` (`resolveTrusted`), `:389-407` (`verifyLocalFilesystem`),
@@ -92,7 +92,7 @@ NFS; a root-mounted FUSE folder still passes. On a FUSE host, repeat with a real
 
 #### L28. macOS: a user-mounted FUSE volume still passes
 
-- [ ] Fixed
+- [x] Fixed (2026-12-23, phase 8): D17 as amended. The add-on's `filesystem()` returns `owner` (`f_owner`), and `verifyLocalMount` refuses any volume whose owner isn't 0 with `EPERM`, whatever its type. Tested with fakes, and with an opt-in real test (`HKDFGUARD_TEST_MACOS_MOUNT=1`). That test attaches an APFS image with `-owners on` and checks that a file on it, and a link on it to a trusted file elsewhere, are both refused. The old code read the file. macFUSE itself wasn't tried.
 
 **Where:** `packages/securefile/src/unix.ts:419-435` (`verifyLocalMount`);
 `packages/securefile/native/hkdfguard_securefile.c:1023-1042` (`filesystem()`).
@@ -105,12 +105,18 @@ refuses only non-local and ownership-ignored volumes.
 the configured path mounts over it with `-o local` and a daemon reporting uid 0, 0644, no ACL. The
 daemon's bytes are returned as trusted.
 
-**Status:** *unconfirmed* (macFUSE's `local` option and `allow_other` rules).
+**Status:** *unconfirmed* (macFUSE's `local` option and `allow_other` rules). **Confirmed without
+macFUSE (2026-12-23, macOS 27.3):** an ordinary user attached an APFS disk image over a folder they
+own with `hdiutil attach -owners on`. `statfs` reported `MNT_LOCAL`, no `MNT_IGNORE_OWNERSHIP`,
+`f_owner` 501 and type `apfs`, so today's check passes it. An image built elsewhere can hold
+root-owned 0644 files, so the attacker supplies the bytes. That is worse than LM7, and should be
+rated low-to-medium. Without `-owners on`, the same attach sets `MNT_IGNORE_OWNERSHIP` and is
+already refused.
 
-**Fix (D17):** have `filesystem()` also return `statfs.f_owner`, and refuse a volume whose owner
-isn't 0 unless it is a known system filesystem (`apfs`, `hfs`). Alternatively refuse the
-`macfuse`/`osxfuse`/`fskit` type names outright. Recommended: the `f_owner` rule, which also covers
-other user-mounted volumes.
+**Fix (D17, amended in §7):** have `filesystem()` also return `statfs.f_owner`, and refuse every
+volume whose owner isn't 0, whatever its type. The `apfs`/`hfs` exception first proposed here is the
+case shown above. Every system volume on the test Mac (`/`, `/System/Volumes/*`, the Preboot,
+Recovery and cryptex mounts) has `f_owner` 0.
 
 **Tests:** unit tests with a fake `filesystemOf` reporting `f_owner` 501 and 0; on a Mac with
 macFUSE, a real user mount.
@@ -180,7 +186,7 @@ concurrent open waits.
 
 #### L31. securefile's copy of the ACE reader was not given H15's bounds check
 
-- [ ] Fixed
+- [x] Fixed (2026-12-23, phase 8); not yet run on Windows: the three-part check from `hkdfguard_native.c`, and a short ACE refuses the descriptor. `ace->Mask` and the SID are no longer guarded by `AceSize >= 8` and `> 8`. Compiles with mingw-w64 and gcc (`-Wall -Wextra -Werror`). No C unit test: a hand-built ACL needs Windows to run.
 
 **Where:** `packages/securefile/native/hkdfguard_securefile.c:236-250` and `sid_value` (`:198-204`).
 
@@ -207,7 +213,7 @@ its count describes fits and `IsValidSid`), and refuse the descriptor rather tha
 
 #### L32. The `rpm` version query isn't isolated from the service account
 
-- [ ] Fixed
+- [x] Fixed (2026-12-23, phase 8): `linuxQueryPackages` passes `HOME=/nonexistent` and `cwd: '/'`; `linuxListDependencies` gets `cwd: '/'`. No `--dbpath`. **Mechanism confirmed** in a Fedora container with rpm 6.1.0. With `HOME` unset, rpm doesn't use the passwd home: it reads `./~/.rpmmacros` from the **working directory**, and a planted `%_dbpath` there took effect. `HOME=/nonexistent` with `cwd` `/` ignores both. Tested as root on Linux with a stand-in program that reports the `HOME` and directory it was given.
 
 **Where:** `packages/native-interop/src/linux.ts:52-60`.
 
@@ -505,7 +511,7 @@ the file's size. Memory is fine. The cost is below the PKCS#12 derivation budget
 
 #### R3. virtiofs is refused with a misleading message
 
-- [ ] Fixed
+- [x] Fixed (2026-12-23, phase 8): D21. `virtiofs` is refused with its own message ("a host-shared virtiofs folder, whose owners and modes the host decides"). Tested with a mountinfo fake.
 
 **Where:** `packages/securefile/src/unix.ts:295` (`FUSE = 0x65735546`), `:366-367`.
 
@@ -550,10 +556,10 @@ allow it only when root mounted it, as FUSE.
 | # | Question | Recommendation |
 |---|---|---|
 | D16 | LM7: how to cover folders before a link | **Check every directory `resolveTrusted` accepts**, not only the result's folders. Costs one `statfs` per component; paths are short. |
-| D17 | L28: macOS user-mounted volumes | **Refuse a volume whose `f_owner` isn't 0**, apart from the system's own APFS/HFS volumes. Needs one more field from the add-on. |
-| D18 | L30: per-process open cap | **Move the cap and quarantine into the add-on**, one table per process. Documenting per-Worker caps is the fallback. |
+| D17 | L28: macOS user-mounted volumes | **Refuse every volume whose `f_owner` isn't 0**, with no exception by type (amended: user-attached APFS/HFS images are the case). Needs one more field from the add-on. |
+| D18 | L30: per-process open cap | **Run timed opens on the add-on's own threads** (two per process, with the quarantine table beside them), not on libuv's pool (amended, see §7). Documenting per-Worker caps is the fallback. |
 | D19 | L34: unknown option names | **Refuse them** everywhere options are read, as `certificateOptionsFromJson` already does. This breaks callers passing extra keys; note it in the release notes. |
-| D20 | L41: `keyBase64` | **Return a copy the caller owns**, and name it in the how-to beside `writeDek`. Deprecating it is the stronger option if nothing but the CLI path uses it. |
+| D20 | L41: `keyBase64` | **Remove it** (amended): nothing outside tests calls it, and nothing has been released, so `writeDek` becomes the only way out, as the how-to already says. |
 | D21 | R3: virtiofs | **Refuse with its own message**; revisit if a deployment needs it. |
 
 ## 4. Workstreams
@@ -605,3 +611,89 @@ checking the settings), and release notes for the stricter option validation.
 As in the earlier plans: each fix with a test that fails on the old code, where a test can be
 written here; a note in this document's box with the commit; anything that couldn't run on the
 fixing machine named as such in the box, so the platform sessions can pick it up.
+
+## 7. Review of this plan (2026-12-23)
+
+The findings were checked against the code at `5a2f397` (`40ba0fa` plus this document). Every
+finding's mechanism matches the code. Changes to the plan:
+
+- **L28 is reproducible on stock macOS**, and D17's type exception must go. An ordinary user's
+  `hdiutil attach -owners on` mounts an APFS or HFS image over a folder they own, with ownership
+  honoured, `f_owner` 501 and `MNT_LOCAL`. This passes `verifyLocalMount` today and returns bytes
+  the attacker chose. It moves up the order, and it is fixed and tested on this Mac.
+- **D18: a counter in the add-on isn't enough.** Each open is N-API async work, so it runs on a
+  libuv pool thread and waits there up to 5 s (`open_execute`, with the `cancel_slow_open`
+  watchdog). Any queue in front of a semaphore, in C or JS, still holds a pool thread. The add-on
+  should run timed opens on two threads of its own and report back through a threadsafe function,
+  so an oplock can never hold a libuv thread. Node loads a given `.node` once per process, so
+  Workers share those threads. A second installed copy of the package loads a separate file with
+  its own threads; document that.
+- **D20: remove `keyBase64`.** Its only callers are tests (`pipeline/src/streams.test.ts`,
+  `cache-jsonsecretsfile/src/cache.test.ts` and its own package's tests). The how-to already says
+  `writeDek` is the only way out; make that true. The `PipelineDataProtector` interface in
+  `abstractions/src/interfaces.ts` loses the method too.
+- **L32: no `--dbpath`.** Fedora 36 and later keep the database in `/usr/lib/sysimage/rpm`, so a
+  fixed `/var/lib/rpm` hard-codes one layout. `HOME=/nonexistent` and `cwd: '/'` take the account's
+  files (`~/.rpmmacros`, `~/.rpmrc`, and `~/.config/rpm/macros` from rpm 4.18) out of the default
+  paths, which is the fix. It is tested in a Fedora container with a planted `~/.rpmmacros`.
+- **L38: match without knowing the mount.** Mount names are arbitrary. Treat any read whose
+  second-to-last segment is `key` or `token` as issuing. Over-matching only gives up a retry.
+- **R1: cap the hops.** Following a link one hop at a time needs the same limit as `resolveTrusted`
+  (`MAX_SYMBOLIC_LINKS`, refusing with `ELOOP`).
+- **L40 needs the settings first.** The maintainer confirms the `release` environment's branch
+  rule and admin bypass. The README then states only what is confirmed.
+- **H16's `cf_string_into`:** terminate `out[capacity - 1]` after the call rather than confirm the
+  CF behaviour. It is cheaper and certain.
+- **Real FUSE without a Linux VM:** Docker Desktop can run a container with `--device /dev/fuse`
+  and `--cap-add SYS_ADMIN`, with `user_allow_other` and a non-root user mount. That would confirm
+  LM7, L23 and R3 against a real daemon. Try it before asking for a VM.
+
+### Implementation phases
+
+Each phase is one commit, with the usual rules (§6). Phases 7–10 run on this Mac, with Docker for
+Linux. Phase 11 needs Windows.
+
+| Phase | Items | Where | Size |
+|---|---|---|---|
+| 7 | W20: L39 (absolute tool paths, `runWithDek` refuses a bare name), L41's doc half, L40 once the settings are confirmed | here | S |
+| 8 | Trusted files, any host: LM7 (D16, Linux and macOS walks), L28 (D17, add-on field and rule), R3 (D21), L31 (C, mingw compile), L32 (Fedora container) | here, Docker | M–L |
+| 9 | W16: shared ASCII member reader (L33), unknown keys refused (L34, D19), booleans checked (L35), `Object.hasOwn` reads and `integer()` (H16) | here | M |
+| 10 | W17 (L36, L37, L38, body pool), W18 (L41 removal, L42, R2), W19 (R1), H16's `untilAborted`, version regex and `cf_string_into` | here | M |
+| 11 | Windows: L29, L30 (D18, the add-on's own open threads), L31 run, H16's hard-link check | Windows | L |
+
+**Phase 8, in detail:**
+- `resolveTrusted` reports each directory it accepts (a callback). `withUnixFile` runs `verifyLocal`
+  on each, as well as on the resolved file's folders.
+- `filesystem()` adds `owner` (`f_owner`); `verifyLocalMount` refuses `owner !== 0` with `EPERM`.
+- In `verifyFuseMount`, `virtiofs` gets its own refusal.
+- Tests:
+  - fakes for a FUSE or NFS folder holding a root-owned link to a local file, and for a macOS
+    volume with `owner` 501;
+  - a real `hdiutil attach -owners on` mount on this Mac, behind an opt-in flag since it mounts a
+    volume;
+  - the FUSE container if it works.
+
+**Phase 9, in detail:**
+- `readMembers(object, known)` in `abstractions/internal`:
+  - ASCII folding only;
+  - refuses two members that fold equal;
+  - refuses an unknown key, naming it and the nearest known name.
+- `dek` and `options-certificate` use it, and the hand-built option types check their own keys.
+- `typeof value === 'boolean'` for the switches.
+- Release notes: options are now validated strictly.
+
+**Phase 8 status (2026-12-23):** LM7, L28, L31, L32 and R3 are fixed; see their boxes. A new
+question came up:
+- **Docker Desktop's `fakeowner` (D22, open).** On this Mac, Docker Desktop shares a host folder
+  into a container as a `fakeowner` filesystem (magic `0x6a656a63`), not virtiofs. Files the host's
+  uid 501 owns show as uid 0 inside the container. No check knows the type, so a bind-mounted key
+  file passes as root's.
+- It is R3's case under another name: the host decides ownership. But a developer bind-mounting key
+  files into a container is the usual way to work on Docker Desktop, so refusing it is the
+  maintainer's call. The options are to refuse it as R3 does, or to accept it and document it.
+
+**What needs the maintainer:**
+- L40's settings confirmation.
+- Agreement with the amended D17, D18 and D20.
+- A Windows session for phase 11.
+

@@ -76,6 +76,8 @@ export interface MountedFilesystem {
   readonly type: string;
   /** Whether it is mounted with owners ignored (MNT_IGNORE_OWNERSHIP): every file then reads as the caller's own. */
   readonly ownershipIgnored?: boolean;
+  /** The user id that mounted it (f_owner): 0 for the system's volumes. */
+  readonly owner?: number;
 }
 
 let addon: WindowsAddon | undefined;

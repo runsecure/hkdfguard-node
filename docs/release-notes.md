@@ -335,7 +335,22 @@ unchanged; the repository's compatibility corpora check it.
   every check, so one an account ran over its own folder on the path could report attacker-written
   files as root's. On Linux, a file or folder on FUSE is now refused with `KeyFileError` `EPERM`
   unless its mount's `user_id`, in `/proc/self/mountinfo`, is 0. Root's FUSE, such as a rootless
-  container's own filesystems, is still accepted.
+  container's own filesystems, is still accepted. A host-shared virtiofs folder is refused with a
+  message of its own.
+- **macOS: trusted files aren't read from a volume an ordinary user mounted.** Any account can
+  attach a disk image over a folder it owns with `hdiutil attach -owners on`. The image is local,
+  keeps owners, and holds whatever owners and modes its maker gave it, so it passed every check. A
+  volume whose owner (`statfs`'s `f_owner`) isn't root is now refused with `EPERM`. This also
+  covers macFUSE and FSKit volumes. The add-on reports the owner, so rebuild it.
+- **The filesystem checks cover the folders a symbolic link leads away from.** Before, only the
+  resolved file's folders were checked. A trusted link on a user's FUSE mount (or a network share)
+  could point at another trusted file, and the read went through, letting the user pick which
+  trusted file was read, such as a stale backup. Every folder the path passes through is now
+  checked, on Linux and macOS.
+- **The package-manager version query ignores the service account's own files.** `rpm` and
+  `dpkg-query` run from `/`, with `HOME=/nonexistent`. With `HOME` unset, `rpm` read
+  `~/.rpmmacros` relative to the working directory, so whoever could write there could point it
+  at a fake database and defeat the minimum-version check.
 - **Trusted files aren't read from 9P, VirtualBox shared folders or kAFS.** These hold files whose
   write access the host or server decides, not the owner, mode and ACL the checks read. WSL2's
   `/mnt/c` is 9P. They join NFS, SMB and the others already refused.
@@ -442,8 +457,8 @@ unchanged; the repository's compatibility corpora check it.
 - **Vault custom headers named like `constructor` or `toString` are sent as given**, not merged
   with what a plain object inherits.
 - **Windows: Service asserted identity (S-1-18-2) and Creator Group (S-1-3-1)** are refused as a
-  `KeyFileTrust`. The native library's ACL reader refuses an access control entry too short for what
-  its type holds, instead of reading past it.
+  `KeyFileTrust`. The ACL readers in the native library and in securefile's add-on refuse an access
+  control entry too short for what its type holds, instead of reading past it.
 
 ### Telemetry and logging
 
