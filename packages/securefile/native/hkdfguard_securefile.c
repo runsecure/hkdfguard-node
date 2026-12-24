@@ -684,7 +684,7 @@ static DWORD WINAPI open_thread(LPVOID parameter) {
     deliver(request);
     EnterCriticalSection(&opens_lock);
   }
-  return 0; /* never reached: the thread lives as long as the process */
+  /* No return: the thread lives as long as the process, and MSVC refuses an unreachable one (C4702). */
 }
 
 /* Under opens_lock: makes the open threads not yet made. Fails only if there are none at all. */
