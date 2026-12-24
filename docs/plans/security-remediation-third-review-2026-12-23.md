@@ -402,7 +402,7 @@ paths are covered.
 
 #### L39. The DEK delivery samples start the receiving program by bare name
 
-- [ ] Fixed
+- [x] Fixed (2026-12-23, phase 7): the sample `runWithDek` refuses a program that isn't an absolute path, and both calls use `HKDFGUARD` and `SSH` constants (`/usr/bin/...`, with the Windows runner paths named in a comment). The page's security note explains why. Documentation only: libuv's lookup order on Windows is still *unconfirmed*.
 
 **Where:** `docs/how-to/deliver-a-dek.md:155-162` (`runWithDek`, `spawn(command, args, …)`),
 called at `:201` (`'hkdfguard'`) and `:236` (`'ssh'`).
@@ -421,7 +421,7 @@ or `ssh.exe`, which is then started and handed the DEK's base64 on standard inpu
 
 #### L40. The README states the release gate as fact
 
-- [ ] Fixed
+- [x] Fixed (2026-12-23, phase 7): settings confirmed by the maintainer on 2026-12-23. Deployment is `main` only, and an administrator can bypass the required reviewer by turning the rules off, publishing, and turning them back on. The README says that, and adds that the one reviewer is the maintainer, who also starts releases, so self-review isn't prevented.
 
 **Where:** `README.md:913-917`.
 
@@ -438,7 +438,7 @@ admin bypass in the settings first, and say so only once confirmed.
 
 #### L41. The DEK delivery how-to omits `keyBase64`, which returns the protector's own buffer
 
-- [ ] Fixed
+- [x] Fixed (2026-12-23, phase 7): D20 as amended. `keyBase64` is removed from `PipelineDataProtector` and its interface. Tests read the DEK through a `dekOf` helper (test-support) that uses `writeDek`, and a test checks the method is gone. `getting-started.md`'s security note now speaks of what `writeDek` writes.
 
 **Where:** claim in `docs/how-to/deliver-a-dek.md:143`; code in
 `packages/cryptoprovider-managed/src/pipeline.ts:122-130` (and its class doc at `:46-50`).
@@ -561,6 +561,7 @@ allow it only when root mounted it, as FUSE.
 | D19 | L34: unknown option names | **Refuse them** everywhere options are read, as `certificateOptionsFromJson` already does. This breaks callers passing extra keys; note it in the release notes. |
 | D20 | L41: `keyBase64` | **Remove it** (amended): nothing outside tests calls it, and nothing has been released, so `writeDek` becomes the only way out, as the how-to already says. |
 | D21 | R3: virtiofs | **Refuse with its own message**; revisit if a deployment needs it. |
+| D22 | Docker Desktop's `fakeowner` bind mounts (found in phase 8) | **Accept and document** (maintainer's decision): it is how developers mount key files, and the host account deciding ownership is the setup they chose. |
 
 ## 4. Workstreams
 
@@ -655,10 +656,10 @@ Linux. Phase 11 needs Windows.
 
 | Phase | Items | Where | Size |
 |---|---|---|---|
-| 7 | W20: L39 (absolute tool paths, `runWithDek` refuses a bare name), L41's doc half, L40 once the settings are confirmed | here | S |
+| 7 | W20: L39 (absolute tool paths, `runWithDek` refuses a bare name), L41 (removed, moved here from phase 10), L40 once the settings are confirmed | here | S |
 | 8 | Trusted files, any host: LM7 (D16, Linux and macOS walks), L28 (D17, add-on field and rule), R3 (D21), L31 (C, mingw compile), L32 (Fedora container) | here, Docker | M–L |
 | 9 | W16: shared ASCII member reader (L33), unknown keys refused (L34, D19), booleans checked (L35), `Object.hasOwn` reads and `integer()` (H16) | here | M |
-| 10 | W17 (L36, L37, L38, body pool), W18 (L41 removal, L42, R2), W19 (R1), H16's `untilAborted`, version regex and `cf_string_into` | here | M |
+| 10 | W17 (L36, L37, L38, body pool), W18 (L42, R2), W19 (R1), H16's `untilAborted`, version regex and `cf_string_into` | here | M |
 | 11 | Windows: L29, L30 (D18, the add-on's own open threads), L31 run, H16's hard-link check | Windows | L |
 
 **Phase 8, in detail:**
@@ -689,8 +690,9 @@ question came up:
   uid 501 owns show as uid 0 inside the container. No check knows the type, so a bind-mounted key
   file passes as root's.
 - It is R3's case under another name: the host decides ownership. But a developer bind-mounting key
-  files into a container is the usual way to work on Docker Desktop, so refusing it is the
-  maintainer's call. The options are to refuse it as R3 does, or to accept it and document it.
+  files into a container is the usual way to work on Docker Desktop.
+- **Decided: accept and document.** The README's trusted-file section and the `NETWORK_FILESYSTEMS`
+  doc say so, and a test keeps the type accepted.
 
 **What needs the maintainer:**
 - L40's settings confirmation.

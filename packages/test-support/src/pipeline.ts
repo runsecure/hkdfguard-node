@@ -55,6 +55,13 @@ const INVALID_ARGUMENT = hasCode('ERR_HKDFGUARD_INVALID_ARGUMENT');
 const AUTHENTICATION_FAILED = hasCode('ERR_HKDFGUARD_AUTHENTICATION_FAILED');
 
 /** Decrypts a value the protector encrypted for `fileName`, as a string - only ever a test's own value. */
+/** The protector's DEK, read back through writeDek - the only way it leaves - as the host would unwrap it. */
+export async function dekOf(protector: PipelineDataProtector): Promise<Uint8Array> {
+  const stream = new CollectingStream();
+  await protector.writeDek(stream);
+  return new Uint8Array(Buffer.from(stream.bytes.toString('latin1'), 'base64'));
+}
+
 export function decryptPipelineValue(protector: PipelineDataProtector, encrypted: string, fileName: string): string {
   const result = new Uint8Array(protector.maxDecryptedLength(encrypted));
   return new TextDecoder().decode(result.subarray(0, protector.decrypt(encrypted, fileName, result)));

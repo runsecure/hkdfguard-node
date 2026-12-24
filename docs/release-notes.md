@@ -347,6 +347,16 @@ unchanged; the repository's compatibility corpora check it.
   could point at another trusted file, and the read went through, letting the user pick which
   trusted file was read, such as a stale backup. Every folder the path passes through is now
   checked, on Linux and macOS.
+- **`PipelineDataProtector.keyBase64` is removed; `writeDek` is the only way the DEK leaves.**
+  `keyBase64` returned the protector's own buffer, so a caller who zeroed it zeroed every later
+  call's answer. A caller who kept it held the live DEK until close. And the delivery how-to didn't
+  name it as a way out. Write the DEK to the tool's standard input with `writeDek`.
+- **The DEK delivery how-to starts its tools by full path.** On a Windows runner, a bare `hkdfguard`
+  or `ssh` is looked for in the working directory, the checkout, before `PATH`. A file planted
+  there would have been handed the DEK. The sample `runWithDek` now refuses a bare name.
+- **The README states the release gate as it is set.** Releases deploy only from `main`, through
+  one required reviewer who also starts releases. Self-review isn't prevented, and an administrator
+  can turn the rules off.
 - **The package-manager version query ignores the service account's own files.** `rpm` and
   `dpkg-query` run from `/`, with `HOME=/nonexistent`. With `HOME` unset, `rpm` read
   `~/.rpmmacros` relative to the working directory, so whoever could write there could point it

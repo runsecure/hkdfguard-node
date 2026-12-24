@@ -13,7 +13,7 @@ import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-manag
 import { DataEncryptionKey, DefaultFormatProvider, KeyRing } from '@runsecure/hkdfguard-dek';
 import { KeyFileTrust } from '@runsecure/hkdfguard-securefile';
 import {
-  CollectingStream, decryptPipelineValue, keyFileDirectory, PIPELINE_FORMAT_LIMIT, readTar, TestProvider, windowsCurrentUserSid,
+  CollectingStream, decryptPipelineValue, dekOf, keyFileDirectory, PIPELINE_FORMAT_LIMIT, readTar, TestProvider, windowsCurrentUserSid,
 } from '@runsecure/hkdfguard-test-support';
 import { SecretPipelineWriter, type SecretRequest } from './index.js';
 import { tarArchive } from './tar.js';
@@ -58,7 +58,7 @@ async function pulled(t: TestContext, secrets: ReadonlyMap<string, string> = SEC
 
 /** The key ring the application holds once the protector's key is wrapped and unwrapped. */
 async function ringFor(t: TestContext, protector: PipelineDataProtector): Promise<KeyRing> {
-  const key = new Uint8Array(Buffer.from(new TextDecoder().decode(protector.keyBase64()), 'base64'));
+  const key = await dekOf(protector);
   const provider = new TestProvider(); // AES-256-GCM over the key, as a key file's provider would be
   provider.key.set(key);
   const ring = new KeyRing(new DefaultFormatProvider());

@@ -509,6 +509,11 @@ by a server, a user's disk image or FUSE daemon, or a virtual machine's host. Th
 The folders a symbolic link leads away from are checked as well as the file's own. A FUSE daemon
 that never answers can still stall the read, so keep trusted files off FUSE you don't control.
 
+Docker Desktop's bind mounts are accepted. On a Mac they are a `fakeowner` filesystem, on which a
+host folder's files read as root's inside the container, whoever owns them on the host. So the host
+account decides what passes there. That suits development. In production, keep trusted files on
+the container's own filesystem, or on the host's through a Linux bind mount, which keeps real owners.
+
 A name is a file name: 1-255 ASCII letters, digits, `-`, `_` and `.`, not starting with `.`, so it
 can't reach outside the folder. Any other name (for example `ConnectionStrings:Admin`), a missing
 or empty file and a missing folder all resolve to 0, so the cache can sit in a
@@ -918,9 +923,11 @@ The **Release** workflow (`release.yml`) then:
    a pre-release suffix, are published as GitHub pre-releases.
 
 What keeps a release to reviewed code is set in GitHub, not in the workflow, which anyone who can
-push a branch can edit. The `release` environment allows only the `main` branch, needs reviewers,
-prevents self-review, and doesn't let administrators bypass it. A tag ruleset on `v*` restricts who
-can create tags. npm's trusted publisher for each package names that environment, so a run of an
+push a branch can edit. The `release` environment deploys only from the `main` branch, and needs
+one reviewer: the maintainer, who also starts releases. So a release started from any other
+account waits for the maintainer, but self-review isn't prevented. The gate doesn't hold against
+an administrator either: one can turn the environment's rules off, publish, and turn them back on.
+A tag ruleset on `v*` restricts who can create tags. npm's trusted publisher for each package names that environment, so a run of an
 edited workflow from another branch can't publish.
 
 npm has no author signing like Authenticode; provenance, the registry's own signature and the

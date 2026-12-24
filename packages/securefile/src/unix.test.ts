@@ -326,9 +326,10 @@ describe('verifyLocalFilesystem', () => {
     const seen: string[] = [];
     verifyLocalFilesystem(KEY_FILE, KEY_FILE, (path) => { seen.push(path); return EXT4; });
     assert.deepEqual(seen, [KEY_FILE, '/etc/hkdfguard/keys', '/etc/hkdfguard', '/etc', '/']);
-    // tmpfs, overlayfs and FUSE that root mounted - a container's own filesystems - aren't refused.
+    // tmpfs, overlayfs and FUSE that root mounted - a container's own filesystems - aren't refused,
+    // nor is Docker Desktop's fakeowner bind mount (decision D22).
     const rootFuse = { device: '0:46', mountPoint: '/', fstype: 'fuse.fuse-overlayfs', superOptions: 'rw,user_id=0,group_id=0' };
-    for (const type of [0x01021994, 0x794c7630, FUSE]) verifyLocalFilesystem(KEY_FILE, KEY_FILE, () => type, () => rootFuse);
+    for (const type of [0x01021994, 0x794c7630, FUSE, 0x6a656a63]) verifyLocalFilesystem(KEY_FILE, KEY_FILE, () => type, () => rootFuse);
   });
 
   it('refuses FUSE that root did not mount', () => {

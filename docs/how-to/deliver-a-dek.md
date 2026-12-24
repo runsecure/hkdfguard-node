@@ -144,21 +144,29 @@ replaces files too: unpack into a folder just emptied, or add GNU tar's `--keep-
 > in the next steps. Never write it to a secret store, a pipeline variable, an artifact, a cache or
 > a log.
 
-The rest of this page uses one helper, which starts a command and writes the DEK to its standard
-input. `writeDek` writes base64 of the DEK, with no line ending, from a buffer it zeroes once the
-stream is done with it:
+The rest of this page uses one helper, which starts a program by its full path and writes the DEK
+to its standard input. `writeDek` writes base64 of the DEK, with no line ending, from a buffer it
+zeroes once the stream is done with it:
 
 ```ts
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { isAbsolute } from 'node:path';
 
-async function runWithDek(protector: PipelineDataProtector, command: string, ...args: string[]): Promise<void> {
-  const tool = spawn(command, args, { stdio: ['pipe', 'inherit', 'inherit'] });
+// Where the runner's tools are. On a Windows runner, for example:
+// 'C:\Program Files\HkdfGuard\v1\hkdfguard.exe' and 'C:\Windows\System32\OpenSSH\ssh.exe'.
+const HKDFGUARD = '/usr/bin/hkdfguard';
+const SSH = '/usr/bin/ssh';
+
+async function runWithDek(protector: PipelineDataProtector, program: string, ...args: string[]): Promise<void> {
+  // A bare name is searched for, on Windows in the working directory - the checkout - first.
+  if (!isAbsolute(program)) throw new Error(`Give the program's full path, not '${program}'.`);
+  const tool = spawn(program, args, { stdio: ['pipe', 'inherit', 'inherit'] });
   const exited = once(tool, 'exit');
   await protector.writeDek(tool.stdin);
   tool.stdin.end();
   const [code] = await exited;
-  if (code !== 0) throw new Error(`${command} ${args[0]} failed with exit code ${code}.`);
+  if (code !== 0) throw new Error(`${program} ${args[0]} failed with exit code ${code}.`);
 }
 ```
 
@@ -166,6 +174,10 @@ async function runWithDek(protector: PipelineDataProtector, command: string, ...
 > environment variable, and never hold it in a shell variable: process listings, shell history, CI
 > logs and crash dumps record those. `writeDek` refuses a `Transform` stream such as a
 > `PassThrough`, because the reader would get a buffer that is zeroed underneath it.
+>
+> Start the program by its full path. On Windows, a bare name like `hkdfguard` or `ssh` is looked
+> for in the working directory before `PATH`. So anyone who can add a file to the checkout, such as
+> a pull request's author, could plant `hkdfguard.exe` and be handed the DEK.
 
 ## 3a. Deliver it signed (recommended)
 
@@ -198,7 +210,7 @@ in the native library's documentation.
 Seal the DEK in the pipeline:
 
 ```ts
-await runWithDek(protector, 'hkdfguard', 'seal-dek',
+await runWithDek(protector, HKDFGUARD, 'seal-dek',
   '--service-name', 'com.company.orders',
   '--to', 'orders.ek', '--to-fingerprint', ordersDeliveryKeyFingerprint,
   '--expires-in', '15m',
@@ -233,7 +245,7 @@ right, and deliver a service's envelopes in the order they were sealed.
 Where the host can't take envelopes, pipe the DEK straight to `wrap` on the host. Over SSH:
 
 ```ts
-await runWithDek(protector, 'ssh', '-T', 'deploy@orders-host',
+await runWithDek(protector, SSH, '-T', 'deploy@orders-host',
   'sudo', '-n', 'hkdfguard', 'wrap',
   '-sn', 'com.company.orders',
   '-kf', '/etc/hkdfguard/keys/com.company.orders/v3.key',

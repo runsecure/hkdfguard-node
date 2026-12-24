@@ -10,7 +10,7 @@ export {
 export { awaitNativeAccess, NATIVE_ACCESS_TIMEOUT_MS, probeNativeAccess } from './nativeaccess.js';
 export { IMAGE_DLLCHARACTERISTICS_GUARD_CF, LOAD_LIBRARY_SEARCH_SYSTEM32, peDependentLoadFlags, peDllCharacteristics } from './pe.js';
 export {
-  CollectingStream, decryptPipelineValue, LARGE_VALUE_LENGTH, PIPELINE_FORMAT_LIMIT, readTar, secretPipelineWriterContract, type PipelineStoreUnderTest,
+  CollectingStream, decryptPipelineValue, dekOf, LARGE_VALUE_LENGTH, PIPELINE_FORMAT_LIMIT, readTar, secretPipelineWriterContract, type PipelineStoreUnderTest,
   type PipelineWriterFixture, type TarEntry,
 } from './pipeline.js';
 export { MAC_ACE_GENERIC_ALL, MAC_ACE_GENERIC_READ, MAC_ACE_GENERIC_WRITE, rawMacAclSetter } from './macacl.js';

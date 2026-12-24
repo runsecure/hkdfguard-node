@@ -44,8 +44,8 @@ export function pipelineSessionForTests(protector: PipelineDataProtector): AeadS
  * - It generates one random 32-byte DEK for its whole life and uses it with `algorithm` alone -
  *   AES-256-GCM unless another is given - deriving K_chacha from it for ChaCha20-Poly1305.
  * - **The DEK exists in memory only, and is persisted only on the host.** No public API accepts a
- *   DEK, and none may be added. It leaves the process only through {@link writeDek} or
- *   {@link keyBase64}, to the hkdfguard CLI that wraps it on the host (`hkdfguard wrap --dek-stdin`)
+ *   DEK, and none may be added. It leaves the process only through {@link writeDek}, to the
+ *   hkdfguard CLI that wraps it on the host (`hkdfguard wrap --dek-stdin`)
  *   or seals it for the host (`hkdfguard seal-dek --dek-stdin`). Never write it to a secret store, a
  *   pipeline variable, an artifact, a cache or a log. So every pipeline run makes a new DEK; deploy
  *   the run's values and its key file together.
@@ -54,7 +54,7 @@ export function pipelineSessionForTests(protector: PipelineDataProtector): AeadS
  * - Neither the key file nor the DEK records the algorithm: the host must register the key file at
  *   `keyVersion` with the same `algorithm`. Emit both with the key file, as the host's KeyFiles entry
  *   (`{ "Version": keyVersion, "Path": ..., "Algorithm": ... }`), so the two can't drift apart.
- * - writeDek and keyBase64 hand over the DEK, never K_chacha: the host derives K_chacha itself.
+ * - writeDek hands over the DEK, never K_chacha: the host derives K_chacha itself.
  * - close() zeroes the DEK, K_chacha and the base64 buffer; every later operation throws ClosedError.
  *
  * Node has no pinned memory: zeroing reaches these buffers, not copies OpenSSL may have made.
@@ -76,7 +76,6 @@ export function pipelineSessionForTests(protector: PipelineDataProtector): AeadS
 export class PipelineDataProtector implements PipelineDataProtectorContract {
   readonly #session: AeadSession;
   readonly #key: Uint8Array;
-  #base64: Uint8Array | undefined;
   #closed = false;
 
   /**
@@ -101,7 +100,7 @@ export class PipelineDataProtector implements PipelineDataProtectorContract {
     }
     this.#key = internals.key ?? randomFillSync(new Uint8Array(KEY_SIZE));
     // The session takes a copy: it zeroes what it is given (or derives K_chacha from it), while the
-    // DEK itself stays here for keyBase64 and writeDek until close.
+    // DEK itself stays here for writeDek until close.
     try {
       this.#session = new AeadSession(algorithm, Uint8Array.from(this.#key), internals.budget ?? new EncryptionBudget());
     } catch (error) {
@@ -120,19 +119,9 @@ export class PipelineDataProtector implements PipelineDataProtectorContract {
   }
 
   /**
-   * The DEK - never K_chacha - base64-encoded as ASCII bytes: encoded once, into a buffer zeroed on
-   * close. Encoded byte to byte, so the DEK never exists as a string, which could not be zeroed.
-   */
-  keyBase64(): Uint8Array {
-    this.#requireOpen();
-    this.#base64 ??= base64Bytes(this.#key);
-    return this.#base64;
-  }
-
-  /**
    * Writes the DEK - never K_chacha - to `destination` as `hkdfguard wrap --dek-stdin` and
    * `hkdfguard seal-dek --dek-stdin` read it: its base64 form as ASCII, no line ending. Encoded straight from the key into a Buffer of its own - never through a
-   * string, nor the buffer {@link keyBase64} returns - which is zeroed once the stream is done with
+   * string - which is zeroed once the stream is done with
    * it: its write called back, or the stream closed. An abort destroys `destination` first, so no
    * more of the key is written, and still zeroes the buffer only once the stream lets go of it.
    * Resolves once the stream has accepted the bytes; `destination` is left open. See
@@ -203,7 +192,7 @@ export class PipelineDataProtector implements PipelineDataProtectorContract {
     return this.formatProvider.maxDecryptedLength(encrypted);
   }
 
-  /** Zeroes the DEK, K_chacha (the session's key) and the base64 form. Safe to call more than once. */
+  /** Zeroes the DEK and K_chacha (the session's key). Safe to call more than once. */
   close(): void {
     if (this.#closed) {
       return;
@@ -211,7 +200,6 @@ export class PipelineDataProtector implements PipelineDataProtectorContract {
     this.#closed = true;
     this.#session.close();
     wipe(this.#key);
-    wipe(this.#base64);
   }
 
   #requireOpen(): void {

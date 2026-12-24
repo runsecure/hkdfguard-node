@@ -379,9 +379,9 @@ On Linux, as root or a member of `hkdfguard-deployers`, with `'/usr/bin/hkdfguar
 
 > **Security:** pass the DEK on standard input, as above. Never pass it as a command-line argument
 > or an environment variable: process listings, shell history, CI logs and crash dumps record
-> those. Don't build it in a PowerShell or Bash variable either, and never decode `keyBase64()`
-> into a JavaScript `string` (`TextDecoder`, `Buffer.toString`, a template literal). Those can't be
-> cleared from memory. And never store it anywhere else: the key file is its only durable copy.
+> those. Don't build it in a PowerShell or Bash variable either, and never read what `writeDek`
+> writes into a JavaScript `string` (`TextDecoder`, `Buffer.toString`, a template literal). Those
+> can't be cleared from memory. And never store it anywhere else: the key file is its only durable copy.
 
 ## 6. Use the key file
 

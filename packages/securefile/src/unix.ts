@@ -286,6 +286,11 @@ export function readLink(path: string): string | undefined {
  * refuses every drive but a local fixed one for the same reason.) A filesystem that keeps POSIX
  * permissions and ACLs itself - CephFS, Lustre - and FUSE, which a rootless container's own root can
  * be, aren't among them; but FUSE is only accepted when root mounted it (see {@link FUSE}).
+ *
+ * Docker Desktop's bind mounts (type "fakeowner", 0x6a656a63, on macOS hosts) are accepted, by
+ * decision D22: inside the container a host folder's files read as root's, whoever owns them on the
+ * host, so the host account decides what passes. That is how a developer bind-mounts key files; in
+ * production, keep trusted files on the container's or host's own filesystem.
  */
 export const NETWORK_FILESYSTEMS: ReadonlyMap<number, string> = new Map([
   [0x6969, 'NFS'], [0xff534d42, 'CIFS (SMB)'], [0xfe534d42, 'SMB2'], [0x517b, 'SMB'], [0x564c, 'NCP'], [0x5346414f, 'AFS'],

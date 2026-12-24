@@ -5,6 +5,7 @@ import { AeadAlgorithm, AuthenticationFailedError, configurationPurpose, type Da
 import { ProtectedCache } from '@runsecure/hkdfguard-cache';
 import { buildKeyRing, DataEncryptionKey, DefaultFormatProvider, KeyRing } from '@runsecure/hkdfguard-dek';
 import { EncryptedConfigurationReader, flattenJson, mapLookup } from '@runsecure/hkdfguard-encryptedconfig';
+import { dekOf } from '@runsecure/hkdfguard-test-support';
 import { PipelineDataProtector } from './pipeline.js';
 import { ManagedCryptoProviderFactory, providerForTests } from './provider.js';
 
@@ -27,10 +28,10 @@ async function ringWithKey(key: Uint8Array): Promise<KeyRing> {
   return ring;
 }
 
-/** A pipeline protector and its key, read back through keyBase64. */
-function pipelineAndKey(): { pipeline: PipelineDataProtector; key: Uint8Array } {
+/** A pipeline protector and its key, read back through writeDek. */
+async function pipelineAndKey(): Promise<{ pipeline: PipelineDataProtector; key: Uint8Array }> {
   const pipeline = new PipelineDataProtector(new DefaultFormatProvider(), VERSION);
-  const key = new Uint8Array(Buffer.from(new TextDecoder().decode(pipeline.keyBase64()), 'base64'));
+  const key = await dekOf(pipeline);
   return { pipeline, key };
 }
 
@@ -46,7 +47,7 @@ describe('the managed provider with the dek and cache packages', () => {
   });
 
   it("decrypts pipeline values through a ring protector for the identifier's purpose", async () => {
-    const { pipeline, key } = pipelineAndKey();
+    const { pipeline, key } = await pipelineAndKey();
     const ring = await ringWithKey(key);
     try {
       assert.equal(unprotect(ring.createProtector(configurationPurpose(ID)), pipeline.encrypt('hello', ID)), 'hello');
@@ -57,7 +58,7 @@ describe('the managed provider with the dek and cache packages', () => {
   });
 
   it("decrypts ring values for the identifier's purpose through the pipeline protector", async () => {
-    const { pipeline, key } = pipelineAndKey();
+    const { pipeline, key } = await pipelineAndKey();
     const ring = await ringWithKey(key);
     try {
       const formatted = ring.createProtector(configurationPurpose(ID)).encrypt('hello');
@@ -70,7 +71,7 @@ describe('the managed provider with the dek and cache packages', () => {
   });
 
   it('never decrypts pipeline values under a plain purpose of the same name', async () => {
-    const { pipeline, key } = pipelineAndKey();
+    const { pipeline, key } = await pipelineAndKey();
     const ring = await ringWithKey(key);
     try {
       assert.throws(() => unprotect(ring.createProtector(ID), pipeline.encrypt('hello', ID)), AuthenticationFailedError);
@@ -94,7 +95,7 @@ describe('the managed provider with the dek and cache packages', () => {
 
   it('decrypts at runtime every secret the pipeline encrypted into an appsettings.json', async () => {
     // Deploy time: the pipeline encrypts each secret for its configuration key into the file.
-    const { pipeline, key } = pipelineAndKey();
+    const { pipeline, key } = await pipelineAndKey();
     const secrets: Record<string, string> = {
       'ConnectionStrings:Admin': 'Server=db;Password=hunter2',
       'ConnectionStrings:Reporting': 'Server=db;Password=reporting',

@@ -14,7 +14,7 @@ import { AttributeNames, HkdfGuardTelemetry, MetricNames, SpanNames } from '@run
 import { SecretPipelineWriter, type SecretRequest } from '@runsecure/hkdfguard-pipeline';
 import { FILE_TOO_LARGE, KeyFileError, KeyFileTrust } from '@runsecure/hkdfguard-securefile';
 import {
-  capturingLogger, keyFileDirectory, RecordingKey, TestProvider, useMetricRecorder, useSpanRecorder, windowsCurrentUserSid,
+  capturingLogger, dekOf, keyFileDirectory, RecordingKey, TestProvider, useMetricRecorder, useSpanRecorder, windowsCurrentUserSid,
 } from '@runsecure/hkdfguard-test-support';
 import { InvalidSecretDataError, JsonSecretsFileReadOnlyCache, type JsonSecretsFileCacheOptions } from './index.js';
 
@@ -121,7 +121,7 @@ describe('JsonSecretsFileReadOnlyCache: loading', () => {
     await writer.writeJsonSecrets(f.path);
 
     // What the application holds once the pipeline's key has been wrapped and unwrapped.
-    const key = new Uint8Array(Buffer.from(new TextDecoder().decode(protector.keyBase64()), 'base64'));
+    const key = await dekOf(protector);
     const provider = new TestProvider(); // AES-256-GCM over the key, as a key file's provider would be
     provider.key.set(key);
     const ring = new KeyRing(new DefaultFormatProvider());

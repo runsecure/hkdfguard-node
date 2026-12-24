@@ -174,13 +174,6 @@ export interface PipelineDataProtector {
   maxDecryptedLength(encrypted: string): number;
 
   /**
-   * The key, base64-encoded as ASCII bytes, for the native wrap process at the end of the pipeline.
-   * The buffer is owned by the protector and zeroed on close: never convert it to a string, and
-   * pass it to the wrap tool on standard input, never as an argument or environment variable.
-   */
-  keyBase64(): Uint8Array;
-
-  /**
    * Writes the key to `destination` exactly as the wrap tool's `--dek-stdin` reads it - its base64
    * form as ASCII, with no line ending - resolving once the stream has accepted it: the stdin of
    * `hkdfguard wrap ... --dek-stdin`, or of `ssh -T host sudo -n hkdfguard wrap ... --dek-stdin`.

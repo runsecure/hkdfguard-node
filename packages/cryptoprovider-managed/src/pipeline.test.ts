@@ -10,7 +10,7 @@ import {
   AeadAlgorithm, AuthenticationFailedError, ClosedError, configurationAad, EncryptionLimitReachedError, InvalidArgumentError, InvalidConfigurationKeyError, isZero,
   KeyNotFoundError, type EncryptedFormatProvider,
 } from '@runsecure/hkdfguard-abstractions';
-import { TestFormatProvider } from '@runsecure/hkdfguard-test-support';
+import { CollectingStream, dekOf, TestFormatProvider } from '@runsecure/hkdfguard-test-support';
 import { base64Bytes } from './codec.js';
 import { PipelineDataProtector, pipelineForTests, pipelineSessionForTests } from './pipeline.js';
 import { providerForTests } from './provider.js';
@@ -80,12 +80,15 @@ describe('PipelineDataProtector', () => {
     assert.throws(() => p.decrypt('not-a-valid-format', id, new Uint8Array(16)));
   });
 
-  it('exposes its key as base64 in one reused buffer', () => {
+  it('hands its key over only through writeDek, as base64', async () => {
+    // keyBase64 returned the protector's own buffer, a second way out (security review L41): gone.
     const key = new Uint8Array(randomBytes(32));
     const p = pipelineForTests(new TestFormatProvider(), 1, { key: Uint8Array.from(key) });
-    const first = p.keyBase64();
-    assert.equal(new TextDecoder().decode(first), Buffer.from(key).toString('base64'));
-    assert.equal(p.keyBase64(), first);
+    assert.ok(!('keyBase64' in p));
+    const stream = new CollectingStream();
+    await p.writeDek(stream);
+    assert.equal(stream.bytes.toString('latin1'), Buffer.from(key).toString('base64'));
+    p.close();
   });
 
   it('encodes base64 byte to byte, matching Node for every length and byte value', () => {
@@ -108,17 +111,16 @@ describe('PipelineDataProtector', () => {
     assert.equal(decrypt(p, formatted, id), 'one');
   });
 
-  it('close zeroes the key and its base64 form, and fails later use', () => {
+  it('close zeroes the key, and fails later use', async () => {
     const key = new Uint8Array(randomBytes(32));
     const p = pipelineForTests(new TestFormatProvider(), 1, { key });
     const formatted = p.encrypt('hello', id);
-    const encoded = p.keyBase64();
     p.close();
     p.close();
-    assert.ok(isZero(key) && isZero(encoded));
+    assert.ok(isZero(key));
     assert.throws(() => p.encrypt('hello', id), ClosedError);
     assert.throws(() => decrypt(p, formatted, id), ClosedError);
-    assert.throws(() => p.keyBase64(), ClosedError);
+    await assert.rejects(p.writeDek(new CollectingStream()), ClosedError);
   });
 
   for (const algorithm of [AeadAlgorithm.Aes256Gcm, AeadAlgorithm.ChaCha20Poly1305]) {
@@ -185,9 +187,9 @@ describe('PipelineDataProtector.writeDek', () => {
     assert.ok(stdin.writable && !stdin.writableEnded);
   });
 
-  it('zeroes the bytes it wrote once the stream accepts them, leaving keyBase64 alone', async () => {
+  it('zeroes the bytes it wrote once the stream accepts them', async () => {
     const p = newPipeline();
-    const encoded = Uint8Array.from(p.keyBase64());
+    const encoded = new Uint8Array(Buffer.from(Buffer.from(await dekOf(p)).toString('base64'), 'latin1'));
     const stdin = new RecordingStream(20);
 
     const writing = p.writeDek(stdin);
@@ -197,7 +199,6 @@ describe('PipelineDataProtector.writeDek', () => {
 
     assert.ok(Buffer.isBuffer(stdin.handed[0]) && isZero(stdin.handed[0]!));
     assert.deepEqual(new Uint8Array(stdin.copies[0]!), encoded);
-    assert.deepEqual(p.keyBase64(), encoded);
   });
 
   it('hands the key to a child process\'s standard input', async () => {
@@ -291,7 +292,7 @@ const VECTOR_DEK = new Uint8Array(Buffer.from(vectors.dek, 'hex'));
 const VECTOR_K_CHACHA = new Uint8Array(Buffer.from(vectors.chachapoly_key.key, 'hex'));
 
 describe('PipelineDataProtector (spec §9.1)', () => {
-  it('takes no DEK through its public surface', () => {
+  it('takes no DEK through its public surface', async () => {
     // The package exports no hook, and its exports map keeps every module but the index out of reach.
     const index = require('@runsecure/hkdfguard-cryptoprovider-managed') as Record<string, unknown>;
     assert.deepEqual(Object.keys(index).sort(), [
@@ -307,22 +308,20 @@ describe('PipelineDataProtector (spec §9.1)', () => {
     const offered = Uint8Array.from(VECTOR_DEK);
     const p = new Constructor(new TestFormatProvider(), 1, AeadAlgorithm.Aes256Gcm, offered, { key: offered, dek: offered });
     const q = new PipelineDataProtector(new TestFormatProvider(), 1);
-    const own = Buffer.from(new TextDecoder().decode(p.keyBase64()), 'base64');
-    assert.notDeepEqual(new Uint8Array(own), VECTOR_DEK);
-    assert.notEqual(new TextDecoder().decode(p.keyBase64()), new TextDecoder().decode(q.keyBase64()));
+    const own = await dekOf(p);
+    assert.notDeepEqual(own, VECTOR_DEK);
+    assert.notDeepEqual(own, await dekOf(q));
     p.close();
     q.close();
   });
 
-  it('hands over the DEK, never K_chacha, through keyBase64 and writeDek', async () => {
+  it('hands over the DEK, never K_chacha, through writeDek', async () => {
     const p = pipelineForTests(new TestFormatProvider(), 1, { key: Uint8Array.from(VECTOR_DEK) }, AeadAlgorithm.ChaCha20Poly1305);
-    const fromBase64 = new Uint8Array(Buffer.from(new TextDecoder().decode(p.keyBase64()), 'base64'));
-    assert.deepEqual(fromBase64, VECTOR_DEK);
-    assert.notDeepEqual(fromBase64, VECTOR_K_CHACHA);
-
     const written: Buffer[] = [];
     await p.writeDek(new Writable({ write(chunk: Buffer, _encoding, callback) { written.push(Buffer.from(chunk)); callback(); } }));
-    assert.deepEqual(new Uint8Array(Buffer.from(Buffer.concat(written).toString('latin1'), 'base64')), VECTOR_DEK);
+    const handed = new Uint8Array(Buffer.from(Buffer.concat(written).toString('latin1'), 'base64'));
+    assert.deepEqual(handed, VECTOR_DEK);
+    assert.notDeepEqual(handed, VECTOR_K_CHACHA);
     p.close();
   });
 
@@ -338,18 +337,16 @@ describe('PipelineDataProtector (spec §9.1)', () => {
   });
 
   for (const algorithm of [AeadAlgorithm.Aes256Gcm, AeadAlgorithm.ChaCha20Poly1305]) {
-    it(`close zeroes the DEK, the session's key and the base64 buffer (${algorithm})`, () => {
+    it(`close zeroes the DEK and the session's key (${algorithm})`, () => {
       const key = Uint8Array.from(VECTOR_DEK);
       const p = pipelineForTests(new TestFormatProvider(), 1, { key }, algorithm);
       const sessionKey = sessionKeyForTests(pipelineSessionForTests(p));
       if (algorithm === AeadAlgorithm.ChaCha20Poly1305) assert.deepEqual(sessionKey, VECTOR_K_CHACHA);
       else assert.deepEqual(sessionKey, VECTOR_DEK);
       assert.notEqual(sessionKey, key); // the session holds a key of its own
-      const encoded = p.keyBase64();
       p.close();
       assert.ok(isZero(key), 'DEK');
       assert.ok(isZero(sessionKey), 'session key');
-      assert.ok(isZero(encoded), 'base64');
     });
   }
 });
