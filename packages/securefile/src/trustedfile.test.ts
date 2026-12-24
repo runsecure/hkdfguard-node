@@ -1,9 +1,10 @@
 import { strict as assert } from 'node:assert';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { describe, it, type TestContext } from 'node:test';
+import { Worker } from 'node:worker_threads';
 import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
 import { keyFileDirectory, windowsCurrentUserSid } from '@runsecure/hkdfguard-test-support';
 import { FILE_TOO_LARGE, KeyFileError, UnsupportedPlatformError } from './errors.js';
@@ -313,5 +314,85 @@ describe('KeyFileTrust options (security review L34, H16)', () => {
     } finally {
       delete (Object.prototype as Record<string, unknown>).unixUserIds;
     }
+  });
+});
+
+// Security review L30 (D18): the add-on makes every async open on two threads of its own, shared by
+// the whole process, and hands each result back to the JavaScript thread - main or Worker - that
+// asked. An open can't be held up on demand here (that takes another process's opportunistic lock),
+// so these show the threads and the hand-back working across threads, and surviving a Worker's end.
+describe('readTrustedFile on Windows, the add-on\'s open threads', { skip: !isWindows && 'Windows only.' }, () => {
+  const WORKER = `
+    const { parentPort, workerData } = require('node:worker_threads');
+    const { readTrustedFile } = require(workerData.trustedfile);
+    const { KeyFileTrust } = require(workerData.trust);
+    const trust = new KeyFileTrust({ windowsPrincipals: [workerData.sid] });
+    Promise.all(workerData.paths.map((path) => readTrustedFile(path, trust, 1024))).then(
+      (read) => parentPort.postMessage({ read: read.map((bytes) => Buffer.from(bytes).toString('hex')) }),
+      (error) => parentPort.postMessage({ error: String(error) }));
+  `;
+  const workerData = (paths: string[]) => ({
+    paths, sid: windowsCurrentUserSid(), trustedfile: join(__dirname, 'trustedfile.js'), trust: join(__dirname, 'trust.js'),
+  });
+
+  function files(directory: string, count: number): { paths: string[]; contents: Uint8Array[] } {
+    const contents = Array.from({ length: count }, () => random(16));
+    const paths = contents.map((bytes, i) => {
+      const path = join(directory, `secret-${i}.enc`);
+      writeFileSync(path, bytes);
+      return path;
+    });
+    return { paths, contents };
+  }
+
+  it('reads many files at once, from the main thread and two Workers, every result to the thread that asked', async (t) => {
+    const directory = trustedDirectory(t);
+    if (directory === undefined) return;
+    const { paths, contents } = files(directory, 24);
+    const expected = contents.map((bytes) => Buffer.from(bytes).toString('hex'));
+    const worker = (slice: string[]) => new Promise<{ read?: string[]; error?: string }>((resolve, reject) => {
+      const running = new Worker(WORKER, { eval: true, workerData: workerData(slice) });
+      running.once('message', (message: { read?: string[]; error?: string }) => {
+        resolve(message);
+        void running.terminate();
+      });
+      running.once('error', reject);
+    });
+    const [main, first, second] = await Promise.all([
+      Promise.all(paths.map((path) => readTrustedFile(path, trustCurrentUser(), LIMIT))),
+      worker(paths.slice(0, 12)),
+      worker(paths.slice(12)),
+    ]);
+    assert.deepEqual(main.map((bytes) => Buffer.from(bytes).toString('hex')), expected);
+    assert.deepEqual(first, { read: expected.slice(0, 12) });
+    assert.deepEqual(second, { read: expected.slice(12) });
+  });
+
+  it('survives a Worker ending with its opens in flight', async (t) => {
+    const directory = trustedDirectory(t);
+    if (directory === undefined) return;
+    const { paths, contents } = files(directory, 16);
+    for (let round = 0; round < 4; round++) {
+      const running = new Worker(WORKER, { eval: true, workerData: workerData(paths) });
+      await new Promise((resolve) => running.once('online', resolve));
+      await running.terminate();
+    }
+    const read = await Promise.all(paths.map((path) => readTrustedFile(path, trustCurrentUser(), LIMIT)));
+    assert.deepEqual(read.map((bytes) => Buffer.from(bytes)), contents.map((bytes) => Buffer.from(bytes)));
+  });
+
+  // Security review H16, to confirm on Windows: GetFinalPathNameByHandleW names one path of a file,
+  // and the final-path check expects the one opened. With two hard links, which does it give?
+  it('reads a file with two hard links through either name', async (t) => {
+    const directory = trustedDirectory(t);
+    if (directory === undefined) return;
+    const contents = random(16);
+    const first = join(directory, 'first.enc');
+    const second = join(directory, 'second.enc');
+    writeFileSync(first, contents);
+    linkSync(first, second);
+    assert.deepEqual(await readTrustedFile(first, trustCurrentUser(), LIMIT), contents);
+    assert.deepEqual(await readTrustedFile(second, trustCurrentUser(), LIMIT), contents);
+    assert.deepEqual(readTrustedFileSync(second, trustCurrentUser(), LIMIT), contents);
   });
 });

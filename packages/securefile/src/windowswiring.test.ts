@@ -140,6 +140,44 @@ describe('the Windows wiring, before the file is opened', () => {
   });
 });
 
+describe('the Windows wiring, expanding short names', () => {
+  // Security review L29: GetLongPathNameW reads every folder, following a link or junction, and the
+  // walk came only after it.
+  it('refuses a link on a path with a short name before expanding it', async () => {
+    const short = 'C:\\KEYS~1\\app\\secret.txt';
+    const linked = () => {
+      let expanded = 0;
+      const made = fake({
+        fullPath: () => short,
+        longPath: (path: string) => { expanded++; return path; },
+        fileAttributes: (path: string) => (path === 'C:\\KEYS~1' ? DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT : DIRECTORY),
+      });
+      return { ...made, expanded: () => expanded };
+    };
+    const sync = linked();
+    refused(() => read(sync.addon), 'EACCES', 'C:\\KEYS~1');
+    assert.equal(sync.expanded(), 0);
+    const async = linked();
+    await assert.rejects(withWindowsFileAsync(async.addon, short, KeyFileTrust.administratorsOnly, () => undefined), { code: 'EACCES' });
+    assert.equal(async.expanded(), 0);
+    const location = linked();
+    assert.throws(() => verifyWindowsLocation(location.addon, 'C:\\KEYS~1\\app', KeyFileTrust.administratorsOnly, 'folder'), { code: 'EACCES' });
+    assert.equal(location.expanded(), 0);
+  });
+
+  it('expands a short name once the folders as given pass, then walks the expanded path', () => {
+    const { addon, calls } = fake({
+      fullPath: () => 'C:\\KEYS~1\\app\\secret.txt',
+      longPath: (path: string) => { calls.push(`expand ${path}`); return path.replace('KEYS~1', 'keys'); },
+    });
+    assert.equal(read(addon), 'secret');
+    const expandedAt = calls.indexOf('expand C:\\KEYS~1\\app\\secret.txt');
+    const walkedAt = calls.indexOf('security C:\\KEYS~1\\app');
+    assert.ok(walkedAt >= 0 && expandedAt > walkedAt, calls.join(', '));
+    assert.ok(calls.indexOf('security C:\\keys\\app') > expandedAt, calls.join(', '));
+  });
+});
+
 describe('the Windows wiring, checking a location without opening it', () => {
   it('checks the folders above a file, or a folder and the folders above it, opening nothing', () => {
     const file = fake();

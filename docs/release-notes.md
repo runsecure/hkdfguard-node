@@ -422,6 +422,17 @@ unchanged; the repository's compatibility corpora check it.
   were counted, so a file of nested empty constructed strings cost work bounded only by its size.
 - **The version scripts refuse a version npm would.** `release-tag.sh` and `set-version.mjs` took
   `01.2.3` or `1.0.0-rc.01`, which npm refuses at publish.
+- **Windows: a short name in a trusted path is expanded only after its folders pass.** A path
+  holding `~` (an 8.3 short name) was expanded with `GetLongPathNameW` before the folder walk, and
+  that call reads every folder, following a directory link or junction an account had made on the
+  path, to `\\server\share` say, so the service authenticated to that server before the path was
+  refused. The folders as given are now walked first; the expanded path is walked again as before.
+- **Windows: an oplocked trusted file can't hold libuv's thread pool, from any Worker.** Async
+  opens ran on libuv's pool, capped at two by state each Worker, and each installed copy of the
+  package, kept for itself, so a few held-up files could still take every pool thread (`dns.lookup`,
+  async `fs`, crypto and zlib) for five seconds at a time. The securefile add-on now makes every
+  async open on two threads of its own, shared by the whole process, with the per-path queue and
+  the 30-second refusal of a timed-out path beside them. Rebuild the add-on.
 - **A PKCS#12 key bag with malformed attributes leaves no key behind.** A key bag's attributes were
   read after its key was decrypted (or copied, for a plain bag), so one that failed to parse left
   the plaintext key unwiped. They're now read first.

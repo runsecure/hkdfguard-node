@@ -123,7 +123,7 @@ macFUSE, a real user mount.
 
 #### L29. Windows: short-name expansion still walks through a link before the folder check
 
-- [ ] Fixed
+- [x] Fixed (2026-12-24, phase 11): `fullPath` takes the trusted principals: when the path holds `~`, it runs `verifyFolders` (with `skipMissing`, and the path itself for a folder) on the path as given before `expandShortNames`, then the callers walk the expanded path as before. The comment now says so. Tests with the fake add-on: `C:\KEYS~1\app\secret.txt` with `C:\KEYS~1` a reparse point is refused with `longPath` never called (sync, async and `verifyWindowsLocation`; fails on the old code), and a clean short path is walked as given, then expanded, then walked again. Run on macOS with the fake; **not yet run on Windows** against a real junction.
 
 **Where:** `packages/securefile/src/trustedfile.ts:451-458` (`fullPath`), called from
 `beforeWindowsOpen` (`:316-323`) before `verifyFolders`.
@@ -157,7 +157,7 @@ refused without `longPath` being called.
 
 #### L30. Windows: the open cap and quarantine are per module instance, not per process
 
-- [ ] Fixed or documented
+- [x] Fixed (2026-12-24, phase 11): D18 as amended. `openFileAsync` no longer uses `napi_async_work`: requests go into a process-wide queue served by two threads the add-on makes on first use (`OPEN_THREADS`), with the per-path rule (a path being opened waits) and a 30 s quarantine table (`OPEN_BACKOFF_MS`, 256 paths, case-insensitive) beside it, all under one critical section, and each result returns to the asking thread through a `napi_threadsafe_function` (closed, not leaked, when a Worker's environment is gone). The JavaScript cap and quarantine stay as each module's first line; their comments and the README say what is process-wide now. Compiles with mingw-w64 and gcc (`-Wall -Wextra -Werror`) and node-gyp on macOS. **Not yet run on Windows.** Windows-only tests: 24 concurrent reads from the main thread and two Workers each reach the thread that asked; Workers terminated with opens in flight leave later reads working. An open can't be held up on demand without another process's oplock, so the cap and quarantine themselves have no test.
 
 **Where:** `packages/securefile/src/trustedfile.ts:289-293` (`MAX_ASYNC_OPENS`, `asyncOpens`,
 `opensInFlight`), `:415-416` (`timedOut`).
@@ -332,7 +332,7 @@ and `"false"`; this is for hand-built objects and setters.
 
 #### L36. A token source that finishes after the timeout writes into an abandoned buffer
 
-- [x] Fixed (2026-12-24, phase 10): `copyTokenWithin` gives the source a scratch buffer of its own (`Buffer.alloc`), copies a valid token to `destination`, wipes the scratch, and wipes it again when a source still running at the timeout finishes. `VaultTokenSource.copyToken`'s doc says to write nothing once the signal is aborted. Test: a source writing 50 ms after a 10 ms timeout leaves both buffers zero. The new test fails on the old code (sources stashed, tests kept). Run on macOS.
+- [x] Fixed (2026-12-24, phase 10, `a9e1fbe`): `copyTokenWithin` gives the source a scratch buffer of its own (`Buffer.alloc`), copies a valid token to `destination`, wipes the scratch, and wipes it again when a source still running at the timeout finishes. `VaultTokenSource.copyToken`'s doc says to write nothing once the signal is aborted. Test: a source writing 50 ms after a 10 ms timeout leaves both buffers zero. The new test fails on the old code (sources stashed, tests kept). Run on macOS.
 
 **Where:** `packages/integration-hashicorpvault/src/http.ts:64-80` (`runWithin`), `:92-94`
 (`copyTokenWithin`); `packages/pipeline-hashicorpvault/src/writer.ts:137-152`. (The Vault cache uses
@@ -357,7 +357,7 @@ afterwards.
 
 #### L37. `VaultClient.close()` doesn't stop a request's retries
 
-- [x] Fixed (2026-12-24, phase 10): `close()` aborts a `closing` controller on the shared state; `#sendWithRetries` checks `closed` before each attempt, after a failed one and before the backoff, and the backoff waits on the deadline and `closing` together. Rejects with `ClosedError`. Tests: closing while a request fails over reaches Vault once; closing during a 10 s backoff rejects at once. The new test fails on the old code (sources stashed, tests kept). Run on macOS.
+- [x] Fixed (2026-12-24, phase 10, `a9e1fbe`): `close()` aborts a `closing` controller on the shared state; `#sendWithRetries` checks `closed` before each attempt, after a failed one and before the backoff, and the backoff waits on the deadline and `closing` together. Rejects with `ClosedError`. Tests: closing while a request fails over reaches Vault once; closing during a 10 s backoff rejects at once. The new test fails on the old code (sources stashed, tests kept). Run on macOS.
 
 **Where:** `packages/integration-hashicorpvault/src/client.ts:326-336` (`close`), `:651` (the only
 `closed` check), `:758-796` (`#sendWithRetries`).
@@ -382,7 +382,7 @@ call rejects with `ClosedError`.
 
 #### L38. The issuing-read matcher misses GCP's legacy key and token paths
 
-- [x] Fixed (2026-12-24, phase 10): §7's rule: any read whose second-to-last segment is `key` or `token` is issuing, whatever the mount, besides the existing matches. Over-matches a few plain reads (`auth/token/lookup-self`), which then lose only their retry. The legacy endpoints' shape is still *unconfirmed* against Vault. Tests: `gcp/key/my-rs`, `gcp/token/my-rs`, another mount, a namespace and an encoded `token` answered 502 aren't retried. The new test fails on the old code (sources stashed, tests kept).
+- [x] Fixed (2026-12-24, phase 10, `a9e1fbe`): §7's rule: any read whose second-to-last segment is `key` or `token` is issuing, whatever the mount, besides the existing matches. Over-matches a few plain reads (`auth/token/lookup-self`), which then lose only their retry. The legacy endpoints' shape is still *unconfirmed* against Vault. Tests: `gcp/key/my-rs`, `gcp/token/my-rs`, another mount, a namespace and an encoded `token` answered 502 aren't retried. The new test fails on the old code (sources stashed, tests kept).
 
 **Where:** `packages/integration-hashicorpvault/src/retry.ts:28-37, 209-215` (`isIssuingRead`).
 
@@ -468,7 +468,7 @@ consider deprecating it in favour of `writeDek`.
 
 #### L42. A protector exposes its key ring at runtime
 
-- [x] Fixed (2026-12-24, phase 10): `Protector`'s name, AAD and ring are `#` fields; `KeyRing.rotation` is `#rotation`, reached through `rotationOf`/`setRotation` in `keyring.ts`, which the package index doesn't export. Test: a protector has no own properties and no `ring`, `aad` or `name`, and a ring has no `rotation`. The new test fails on the old code (sources stashed, tests kept). Run on macOS.
+- [x] Fixed (2026-12-24, phase 10, `a9e1fbe`): `Protector`'s name, AAD and ring are `#` fields; `KeyRing.rotation` is `#rotation`, reached through `rotationOf`/`setRotation` in `keyring.ts`, which the package index doesn't export. Test: a protector has no own properties and no `ring`, `aad` or `name`, and a ring has no `rotation`. The new test fails on the old code (sources stashed, tests kept). Run on macOS.
 
 **Where:** `packages/dek/src/keyring.ts:458-466` (`Protector`'s `name`, `aad` and `ring` are
 TypeScript `private`, ordinary properties at runtime); `:67` (`KeyRing.rotation`, public and
@@ -484,7 +484,7 @@ or change `protector.aad` in place. No key bytes are reachable (DEKs, sessions a
 
 #### R1. Pipeline folder walk: `realpath` skips links inside a trusted link's target
 
-- [x] Fixed (2026-12-24, phase 10): `prepareFolder` no longer calls `realpath`: a trusted link is read with `readlink` and its target's names are walked one by one (absolute targets restart at their root, `..` steps back to a folder already checked), at most 40 links (`MAX_SYMBOLIC_LINKS`, as securefile), refusing with an ELOOP message. Messages keep the path's own spelling. Tests: another account's link inside a trusted link's target is refused (root only; run as root in a `node:22-bookworm` container), and a relative target with `..` is followed and a self-loop refused (macOS and the container). The new test fails on the old code (sources stashed, tests kept).
+- [x] Fixed (2026-12-24, phase 10, `a9e1fbe`): `prepareFolder` no longer calls `realpath`: a trusted link is read with `readlink` and its target's names are walked one by one (absolute targets restart at their root, `..` steps back to a folder already checked), at most 40 links (`MAX_SYMBOLIC_LINKS`, as securefile), refusing with an ELOOP message. Messages keep the path's own spelling. Tests: another account's link inside a trusted link's target is refused (root only; run as root in a `node:22-bookworm` container), and a relative target with `..` is followed and a self-loop refused (macOS and the container). The new test fails on the old code (sources stashed, tests kept).
 
 **Where:** `packages/pipeline/src/writer.ts:583` (`real = await realpath(path)`), `:594-604`
 (`checkRealFolders`).
@@ -499,7 +499,7 @@ target, so every link met is held to the ownership rule.
 
 #### R2. DER: empty constructed segments aren't counted
 
-- [x] Fixed (2026-12-24, phase 10): `segmentsOf` counts every segment, constructed ones too, against `MAX_SEGMENTS`. Test: 64 constructed strings of 2,048 empty constructed segments each are refused. The new test fails on the old code (sources stashed, tests kept). Run on macOS.
+- [x] Fixed (2026-12-24, phase 10, `a9e1fbe`): `segmentsOf` counts every segment, constructed ones too, against `MAX_SEGMENTS`. Test: 64 constructed strings of 2,048 empty constructed segments each are refused. The new test fails on the old code (sources stashed, tests kept). Run on macOS.
 
 **Where:** `packages/abstractions/src/internal/der.ts:190, 225-238` (`segmentsOf`).
 
@@ -556,7 +556,7 @@ allow it only when root mounted it, as FUSE.
     `integer()` takes `/^-?\d+$/` strings, and numbers whose JSON text is digits only (read through
     `JSON.parse`'s reviver `context.source`, Node 21+); `1e3`, `1.0` and `" 60"` are refused. The
     other items are phase 10 and 11.
-  - Progress (2026-12-24, phase 10): **body pool**, **`untilAborted`**, **version scripts** and
+  - Progress (2026-12-24, phase 10, `a9e1fbe`): **body pool**, **`untilAborted`**, **version scripts** and
     **`cf_string_into`** done. `SecureBuffer.write` encodes a string into its own buffer
     (`Buffer.byteLength`, then `buffer.write`), latin1 or UTF-8; `writeFromStream` uses it, and a
     test with `Buffer.from` watched sees no string passed to it. `untilAborted` attaches a no-op
@@ -566,6 +566,10 @@ allow it only when root mounted it, as FUSE.
     harness for scripts. `cf_string_into` sets `out[capacity - 1] = 0` after the call (and returns at
     once for capacity 0); compiles warning-free with node-gyp on macOS, with no unit test, since a
     partial CF failure can't be made on demand. Left: the Windows hard-link check (phase 11).
+  - Progress (2026-12-24, phase 11): a Windows-only test reads a file with two hard links in one
+    trusted folder through each name (async and sync). It settles the question when it first runs on
+    Windows: if `GetFinalPathNameByHandleW` names the other link, the final-path check refuses it
+    and the test fails. **Not yet run on Windows.**
 
 ## 3. Decisions
 

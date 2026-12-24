@@ -524,13 +524,15 @@ the lookup); a missing secret isn't remembered, so a file added later is found. 
 is refused with a `KeyFileError` whose `code` is `ERR_HKDFGUARD_FILE_TOO_LARGE`, read no more than
 one byte past that; any other read failure rejects with the `KeyFileError` `readTrustedFile` reports.
 A file is read as `readTrustedFile` reads it: on the calling thread, except on Windows, where the
-open is made on a worker thread. Any account that may read a file can hold its open up for five
-seconds with an opportunistic lock; after that the path is refused with `EBUSY` for 30 seconds
-without being opened again. Lookups of one path open it one at a time, so concurrent lookups of a
-held-up file wait on the one open and then are refused with it, and at most two opens are in flight
-at once across all paths, so held-up files take at most two of libuv's thread-pool threads
-(`dns.lookup`, async `fs`, crypto and zlib share the pool) and other lookups wait their turn. Limit
-who may read the folder to the service and its deployers. A cached
+open is made on one of the securefile add-on's two open threads. Any account that may read a file
+can hold its open up for five seconds with an opportunistic lock; after that the path is refused
+with `EBUSY` for 30 seconds without being opened again. Lookups of one path open it one at a time,
+so concurrent lookups of a held-up file wait on the one open and then are refused with it. The two
+open threads are the add-on's own, shared by the whole process - the main thread, every Worker and
+every installed copy of the package - and the per-path queue and the 30 seconds are too, so held-up
+files take at most those two threads, never libuv's thread pool (`dns.lookup`, async `fs`, crypto
+and zlib), and other lookups wait their turn. Limit who may read the folder to the service and its
+deployers. A cached
 value isn't refreshed: a changed file is picked up by a new cache instance.
 
 ### All the secrets in one JSON file

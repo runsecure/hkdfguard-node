@@ -249,9 +249,10 @@ export function withWindowsFile<T>(addon: WindowsAddon, path: string, trust: Key
 }
 
 /**
- * {@link withWindowsFile}, the open made on a worker thread (the add-on's openFileAsync): an open an
- * opportunistic lock holds up - for up to 5 seconds - keeps the JavaScript thread free meanwhile.
- * An add-on built before it existed opens on the calling thread. Exported for the tests.
+ * {@link withWindowsFile}, the open made on one of the add-on's own open threads (openFileAsync): an
+ * open an opportunistic lock holds up - for up to 5 seconds - keeps the JavaScript thread free
+ * meanwhile, and libuv's thread pool too. An add-on built before it existed opens on the calling
+ * thread. Exported for the tests.
  */
 export async function withWindowsFileAsync<T>(addon: WindowsAddon, path: string, trust: KeyFileTrust, use: (file: TrustedFile) => T): Promise<T> {
   const { full, trusted } = beforeWindowsOpen(addon, path, trust);
@@ -281,10 +282,13 @@ export async function withWindowsFileAsync<T>(addon: WindowsAddon, path: string,
 }
 
 /**
- * The most opens {@link withWindowsFileAsync} has on libuv's thread pool at once, across every path:
- * each open an opportunistic lock holds up keeps a pool thread for up to 5 seconds, and the pool
- * (4 threads by default) is what dns.lookup, async fs, crypto and zlib run on too. With many such
- * files at once, lookups wait their turn rather than taking the whole pool.
+ * The most opens {@link withWindowsFileAsync} hands the add-on at once, across every path, from this
+ * copy of the module. The add-on itself makes every open on two threads of its own, shared by the
+ * whole process - every Worker and every installed copy of this package - and never on libuv's
+ * pool, which dns.lookup, async fs, crypto and zlib run on; it also opens a path once at a time, and
+ * refuses one whose open timed out in the last 30 seconds, whoever asked (security review L30).
+ * This cap, the per-path queue and the timed-out paths below are this module's own first line: they
+ * answer at once, with the reason, without queueing in the add-on.
  */
 export const MAX_ASYNC_OPENS = 2;
 let asyncOpens = 0;
@@ -315,7 +319,7 @@ async function withAsyncOpenSlot<T>(open: () => Promise<T>): Promise<T> {
 // elsewhere). Then a path whose open timed out moments ago is refused at once.
 function beforeWindowsOpen(addon: WindowsAddon, path: string, trust: KeyFileTrust): { full: string; trusted: readonly string[] } {
   const trusted = trustedPrincipals(trust, addon.canonicalSid, addon.accountName);
-  const full = fullPath(addon, path);
+  const full = fullPath(addon, path, trusted, false);
   // A missing folder is an answer from the trusted folder above it: nothing is opened, so a junction
   // made at its name after this walk can't lead the open anywhere (security review L21).
   if (verifyFolders(addon, full, trusted, true) === MISSING) throw notFound(full);
@@ -348,7 +352,7 @@ export function verifyTrustedLocationSync(path: string, trust: KeyFileTrust, kin
 /** {@link verifyTrustedLocationSync}'s Windows checks, through `addon`. Exported from this module for the tests. */
 export function verifyWindowsLocation(addon: WindowsAddon, path: string, trust: KeyFileTrust, kind: 'file' | 'folder'): void {
   const trusted = trustedPrincipals(trust, addon.canonicalSid, addon.accountName);
-  const full = fullPath(addon, path);
+  const full = fullPath(addon, path, trusted, kind === 'folder');
   if (verifyFolders(addon, full, trusted, true, kind === 'folder') === MISSING) throw notFound(full);
 }
 
@@ -445,13 +449,18 @@ export function forgetTimedOutOpens(): void {
  */
 //
 // The path's form - a local fixed drive, not UNC or a device - is checked on GetFullPathNameW's
-// answer, which touches nothing on disk, before any short name is expanded: GetLongPathNameW reads
-// each folder, so a UNC path or one through a link would be contacted before it was refused
-// (security review L21). Checked again once expanded.
-function fullPath(addon: WindowsAddon, path: string): string {
+// answer, which touches nothing on disk, before any short name is expanded (security review L21).
+// GetLongPathNameW reads each folder, following a directory link or junction on the way, which the
+// form can't show: so the folders above the path as given (with `includeSelf`, the path too) are
+// walked first, as they will be once expanded - none a reparse point, each trusted - and only then is
+// a short name expanded, through folders already checked (security review L29). A walk that meets a
+// missing folder has checked every folder above it, so expanding is safe then too; the caller's own
+// walk of the expanded path reports it. The form is checked again once expanded.
+function fullPath(addon: WindowsAddon, path: string, trusted: readonly string[], includeSelf: boolean): string {
   const full = native(path, () => addon.fullPath(path));
   verifyForm(addon, full);
   if (!full.includes('~')) return full;
+  verifyFolders(addon, full, trusted, true, includeSelf);
   const expanded = expandShortNames(full, addon.longPath);
   verifyForm(addon, expanded);
   return expanded;

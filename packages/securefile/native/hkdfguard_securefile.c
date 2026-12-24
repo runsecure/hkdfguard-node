@@ -507,56 +507,205 @@ static napi_value open_result(napi_env env, HANDLE handle, DWORD error) {
   return result;
 }
 
-/* An openFileAsync call: the path, and the outcome its worker thread leaves for the JavaScript thread. */
-typedef struct {
-  napi_async_work work;
-  napi_deferred deferred;
+/* --- openFileAsync: timed opens on the add-on's own threads -------------------------------------
+ *
+ * An open an opportunistic lock holds up keeps its thread for up to OPEN_TIMEOUT_MS. Made on libuv's
+ * thread pool - which dns.lookup, async fs, crypto and zlib share, four threads by default - a few
+ * such files held every pool thread, process-wide. A cap kept in JavaScript can't stop that: each
+ * Worker, and each installed copy of the package, has its own (security review L30, D18). So the
+ * opens run here, on OPEN_THREADS threads of this add-on's own, which every Worker and copy in the
+ * process shares - the add-on is loaded once per process - and never on the pool. Beside them, as
+ * process-wide as they are:
+ *  - a queue of opens waiting for a thread, taken in order, except that a path being opened waits
+ *    for that open to finish (one open of a path at a time, whoever asked);
+ *  - the paths whose open was cancelled in the last OPEN_BACKOFF_MS: one asked for again meanwhile
+ *    is answered ERROR_OPERATION_ABORTED at once, without a thread waiting on it again.
+ * All of it under opens_lock. The threads are made on first use and live as long as the process. */
+
+#define OPEN_THREADS 2
+#define OPEN_BACKOFF_MS 30000
+#define MAX_QUARANTINED_PATHS 256
+
+/* An openFileAsync call: the path, the outcome its open thread leaves, and how that reaches the
+ * JavaScript thread that asked. */
+typedef struct open_request {
+  struct open_request* next; /* in the queue */
   wchar_t* path;
   HANDLE handle;
   DWORD error;
+  napi_deferred deferred;
+  napi_threadsafe_function done;
 } open_request;
 
-/* On a worker thread: the open, which an opportunistic lock can hold up for OPEN_TIMEOUT_MS. */
-static void open_execute(napi_env env, void* data) {
-  (void)env;
-  open_request* request = data;
-  request->handle = open_for_reading(request->path, &request->error);
+typedef struct {
+  wchar_t* path; /* NULL when the slot is free */
+  ULONGLONG until;
+} quarantined_path;
+
+static INIT_ONCE opens_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION opens_lock;
+static CONDITION_VARIABLE opens_ready;
+static open_request* queue_head = NULL;
+static open_request* queue_tail = NULL;
+static int open_threads = 0;
+static const wchar_t* opening[OPEN_THREADS]; /* the path each thread is opening; NULL when idle */
+static quarantined_path quarantined[MAX_QUARANTINED_PATHS];
+
+static BOOL CALLBACK init_opens(PINIT_ONCE once, PVOID parameter, PVOID* context) {
+  (void)once;
+  (void)parameter;
+  (void)context;
+  InitializeCriticalSection(&opens_lock);
+  InitializeConditionVariable(&opens_ready);
+  return TRUE;
 }
 
-/* Back on the JavaScript thread: settles the promise with what openFile would have returned. */
-static void open_complete(napi_env env, napi_status status, void* data) {
-  open_request* request = data;
-  napi_value result = NULL;
-  if (status == napi_ok) {
-    result = open_result(env, request->handle, request->error);
-  } else if (request->handle != INVALID_HANDLE_VALUE) {
-    CloseHandle(request->handle);
+/* Paths compare as Windows compares them: ignoring case. */
+static int same_path(const wchar_t* a, const wchar_t* b) {
+  return CompareStringOrdinal(a, -1, b, -1, TRUE) == CSTR_EQUAL;
+}
+
+/* Under opens_lock: whether path's open was cancelled less than OPEN_BACKOFF_MS ago. Forgets expired entries. */
+static int is_quarantined(const wchar_t* path) {
+  ULONGLONG now = GetTickCount64();
+  int found = 0;
+  for (int i = 0; i < MAX_QUARANTINED_PATHS; i++) {
+    if (quarantined[i].path == NULL) continue;
+    if (now >= quarantined[i].until) {
+      free(quarantined[i].path);
+      quarantined[i].path = NULL;
+    } else if (same_path(quarantined[i].path, path)) {
+      found = 1;
+    }
   }
+  return found;
+}
+
+/* Under opens_lock: remembers that path's open was cancelled, for OPEN_BACKOFF_MS - in place of the
+ * entry that ends soonest when the table is full. Without memory for the copy, it isn't remembered. */
+static void quarantine(const wchar_t* path) {
+  int same = -1, empty = -1, soonest = -1;
+  for (int i = 0; i < MAX_QUARANTINED_PATHS && same < 0; i++) {
+    if (quarantined[i].path == NULL) {
+      if (empty < 0) empty = i;
+    } else if (same_path(quarantined[i].path, path)) {
+      same = i;
+    } else if (soonest < 0 || quarantined[i].until < quarantined[soonest].until) {
+      soonest = i;
+    }
+  }
+  const int slot = same >= 0 ? same : empty >= 0 ? empty : soonest;
+  wchar_t* copy = _wcsdup(path);
+  if (copy == NULL) return;
+  free(quarantined[slot].path);
+  quarantined[slot].path = copy;
+  quarantined[slot].until = GetTickCount64() + OPEN_BACKOFF_MS;
+}
+
+/* Under opens_lock: takes the first queued request whose path no thread is opening; NULL if none. */
+static open_request* take_ready(void) {
+  open_request* previous = NULL;
+  for (open_request* request = queue_head; request != NULL; previous = request, request = request->next) {
+    int busy = 0;
+    for (int i = 0; i < OPEN_THREADS; i++) busy |= opening[i] != NULL && same_path(opening[i], request->path);
+    if (busy) continue;
+    if (previous == NULL) queue_head = request->next;
+    else previous->next = request->next;
+    if (queue_tail == request) queue_tail = previous;
+    request->next = NULL;
+    return request;
+  }
+  return NULL;
+}
+
+static void free_request(open_request* request) {
+  if (request->handle != INVALID_HANDLE_VALUE) CloseHandle(request->handle);
+  free(request->path);
+  free(request);
+}
+
+/* On the JavaScript thread that asked: settles the promise with what openFile would have returned.
+ * With env NULL the environment is being torn down (a Worker ending): the handle is only closed. */
+static void open_complete(napi_env env, napi_value callback, void* context, void* data) {
+  (void)callback;
+  (void)context;
+  open_request* request = data;
+  if (env == NULL) {
+    free_request(request);
+    return;
+  }
+  napi_value result = open_result(env, request->handle, request->error);
+  request->handle = INVALID_HANDLE_VALUE; /* owned by the result now, or closed by open_result */
   if (result != NULL) {
     napi_resolve_deferred(env, request->deferred, result);
   } else {
     napi_value reason = NULL;
     bool pending = false;
     if (napi_is_exception_pending(env, &pending) == napi_ok && pending) napi_get_and_clear_last_exception(env, &reason);
-    if (reason == NULL) {
-      napi_value message;
-      if (napi_create_string_utf8(env, "hkdfguard_securefile: the open was cancelled", NAPI_AUTO_LENGTH, &message) == napi_ok) {
-        napi_create_error(env, NULL, message, &reason);
-      }
-    }
     if (reason == NULL) napi_get_undefined(env, &reason);
     napi_reject_deferred(env, request->deferred, reason);
   }
-  napi_delete_async_work(env, request->work);
-  free(request->path);
-  free(request);
+  free_request(request);
 }
 
-/* openFileAsync(path): openFile, made on a worker thread - a promise of the same result - so an open
- * an opportunistic lock holds up keeps the JavaScript thread free meanwhile. */
+/* Hands a finished request to the JavaScript thread that asked; if that thread can no longer take it
+ * (its environment is closing), the handle is closed here. Either way this thread is done with it. */
+static void deliver(open_request* request) {
+  napi_threadsafe_function done = request->done;
+  if (napi_call_threadsafe_function(done, request, napi_tsfn_blocking) != napi_ok) free_request(request);
+  napi_release_threadsafe_function(done, napi_tsfn_release);
+}
+
+/* An open thread: takes each ready request in turn, and opens its path - unless that path's open was
+ * cancelled moments ago - outside the lock. */
+static DWORD WINAPI open_thread(LPVOID parameter) {
+  const int self = (int)(INT_PTR)parameter;
+  EnterCriticalSection(&opens_lock);
+  for (;;) {
+    open_request* request = take_ready();
+    if (request == NULL) {
+      SleepConditionVariableCS(&opens_ready, &opens_lock, INFINITE);
+      continue;
+    }
+    if (is_quarantined(request->path)) {
+      request->handle = INVALID_HANDLE_VALUE;
+      request->error = ERROR_OPERATION_ABORTED;
+    } else {
+      opening[self] = request->path;
+      LeaveCriticalSection(&opens_lock);
+      request->handle = open_for_reading(request->path, &request->error);
+      EnterCriticalSection(&opens_lock);
+      opening[self] = NULL;
+      if (request->handle == INVALID_HANDLE_VALUE && request->error == ERROR_OPERATION_ABORTED) quarantine(request->path);
+      /* A request for the same path, passed over meanwhile, is ready now. */
+      WakeAllConditionVariable(&opens_ready);
+    }
+    LeaveCriticalSection(&opens_lock);
+    deliver(request);
+    EnterCriticalSection(&opens_lock);
+  }
+  return 0; /* never reached: the thread lives as long as the process */
+}
+
+/* Under opens_lock: makes the open threads not yet made. Fails only if there are none at all. */
+static int start_open_threads(void) {
+  while (open_threads < OPEN_THREADS) {
+    HANDLE thread = CreateThread(NULL, 0, open_thread, (LPVOID)(INT_PTR)open_threads, 0, NULL);
+    if (thread == NULL) break;
+    CloseHandle(thread);
+    open_threads++;
+  }
+  return open_threads > 0;
+}
+
+/* openFileAsync(path): openFile, made on one of the add-on's open threads - a promise of the same
+ * result - so an open an opportunistic lock holds up keeps neither the JavaScript thread nor libuv's
+ * pool. ERROR_OPERATION_ABORTED, at once, for a path whose open was cancelled within OPEN_BACKOFF_MS,
+ * by any caller in the process. */
 static napi_value open_file_async_call(napi_env env, napi_callback_info info) {
   wchar_t* path = single_wide_arg(env, info);
   if (path == NULL) return NULL;
+  InitOnceExecuteOnce(&opens_once, init_opens, NULL, NULL);
   open_request* request = calloc(1, sizeof *request);
   if (request == NULL) {
     free(path);
@@ -570,17 +719,26 @@ static napi_value open_file_async_call(napi_env env, napi_callback_info info) {
   napi_value name;
   if (napi_create_promise(env, &request->deferred, &promise) != napi_ok
       || napi_create_string_utf8(env, "hkdfguard_securefile.openFileAsync", NAPI_AUTO_LENGTH, &name) != napi_ok
-      || napi_create_async_work(env, NULL, name, open_execute, open_complete, request, &request->work) != napi_ok) {
+      || napi_create_threadsafe_function(env, NULL, NULL, name, 0, 1, NULL, NULL, NULL, open_complete, &request->done) != napi_ok) {
     free(path);
     free(request);
     napi_throw_error(env, NULL, "hkdfguard_securefile: openFileAsync couldn't be started");
     return NULL;
   }
-  if (napi_queue_async_work(env, request->work) != napi_ok) {
-    napi_delete_async_work(env, request->work);
+  EnterCriticalSection(&opens_lock);
+  int started = start_open_threads();
+  if (started) {
+    if (queue_tail == NULL) queue_head = request;
+    else queue_tail->next = request;
+    queue_tail = request;
+    WakeAllConditionVariable(&opens_ready);
+  }
+  LeaveCriticalSection(&opens_lock);
+  if (!started) {
+    napi_release_threadsafe_function(request->done, napi_tsfn_abort);
     free(path);
     free(request);
-    napi_throw_error(env, NULL, "hkdfguard_securefile: openFileAsync couldn't be queued");
+    napi_throw_error(env, NULL, "hkdfguard_securefile: openFileAsync couldn't start a thread");
     return NULL;
   }
   return promise;
