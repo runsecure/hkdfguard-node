@@ -245,7 +245,7 @@ its signature checks.
 
 #### L33. Case-variant duplicate members are first-wins in the options JSON readers
 
-- [x] Fixed (2026-12-24, phase 9): `asciiLower`, `configurationMember` and `configurationMembers` in `abstractions/internal` (`options.ts`) fold A-Z only and refuse two members that fold equal. `keyRingOptionsFromJson` uses them for the section path, the section and each key file; the certificate reader for the section path, and its `SectionReader` and enum names fold ASCII only. Both inputs above are refused in both packages, as is a section named twice in two cases; `"keyfiles"` alone still matches. Messages escape non-ASCII, so the Kelvin sign shows as `\u212A`. Every new test fails on the old code (sources stashed, tests kept). Pure JavaScript, run on macOS only; not yet run on Linux or Windows.
+- [x] Fixed (2026-12-24, phase 9, `b649b2d`): `asciiLower`, `configurationMember` and `configurationMembers` in `abstractions/internal` (`options.ts`) fold A-Z only and refuse two members that fold equal. `keyRingOptionsFromJson` uses them for the section path, the section and each key file; the certificate reader for the section path, and its `SectionReader` and enum names fold ASCII only. Both inputs above are refused in both packages, as is a section named twice in two cases; `"keyfiles"` alone still matches. Messages escape non-ASCII, so the Kelvin sign shows as `\u212A`. Every new test fails on the old code (sources stashed, tests kept). Pure JavaScript, run on macOS only; not yet run on Linux or Windows.
 
 **Where:** `packages/dek/src/options.ts:148-154, 193, 233-237`;
 `packages/options-certificate/src/options.ts:230-236, 336-340`.
@@ -284,7 +284,7 @@ switch, and the ports disagree. The chosen key file still has to pass the truste
 
 #### L34. Unknown option names are dropped silently, including ones that carry a protection
 
-- [x] Fixed (2026-12-24, phase 9): D19. Configuration: `configurationMembers` refuses an unknown name with the nearest known one. Code: `ownOptions` (same file) refuses an unknown own member, telling a configuration spelling (`Thumbprint`) to use the code one, and takes only a plain object. Applied to `KeyRingOptions` (and its key files), `KeyRingConfig` (and its key-file and ephemeral entries), `CertificateOptions` at every level (validator, and the loader whatever validator it's given), `VaultClientOptions` and its `retry`, `VaultTlsOptions`, `checkConnectionOptions` (the Vault cache and writer name their extra members), `KeyFileTrustOptions` and `ProtectedCacheValueProviderOptions`. `.NET`'s `HkdfGuardOptions` has exactly the eight fields Node reads, so a shared section still binds. Each typo above is refused with a message naming it. Release-noted as breaking. Every new test fails on the old code (sources stashed, tests kept). Pure JavaScript, run on macOS only; not yet run on Linux or Windows.
+- [x] Fixed (2026-12-24, phase 9, `b649b2d`): D19. Configuration: `configurationMembers` refuses an unknown name with the nearest known one. Code: `ownOptions` (same file) refuses an unknown own member, telling a configuration spelling (`Thumbprint`) to use the code one, and takes only a plain object. Applied to `KeyRingOptions` (and its key files), `KeyRingConfig` (and its key-file and ephemeral entries), `CertificateOptions` at every level (validator, and the loader whatever validator it's given), `VaultClientOptions` and its `retry`, `VaultTlsOptions`, `checkConnectionOptions` (the Vault cache and writer name their extra members), `KeyFileTrustOptions` and `ProtectedCacheValueProviderOptions`. `.NET`'s `HkdfGuardOptions` has exactly the eight fields Node reads, so a shared section still binds. Each typo above is refused with a message naming it. Release-noted as breaking. Every new test fails on the old code (sources stashed, tests kept). Pure JavaScript, run on macOS only; not yet run on Linux or Windows.
 
 **Where:**
 - `packages/dek/src/options.ts:131` ("unknown fields are ignored") and `:192` (reads only `FIELDS`).
@@ -309,7 +309,7 @@ a message pointing at the camelCase name.
 
 #### L35. Boolean switches are judged by truthiness
 
-- [x] Fixed (2026-12-24, phase 9): `optionalSwitch` (same file) for `disableEphemeralKeyRotation` in `buildKeyRing` and `allowStringValues`; `validateKeyRingOptions` reports a non-boolean `DisableEphemeralKeyRotation`; the telemetry setter throws `TypeError` (diagnostics doesn't depend on abstractions). Each given `'false'`, `0` and `1` is refused. Every new test fails on the old code (sources stashed, tests kept). Pure JavaScript, run on macOS only; not yet run on Linux or Windows.
+- [x] Fixed (2026-12-24, phase 9, `b649b2d`): `optionalSwitch` (same file) for `disableEphemeralKeyRotation` in `buildKeyRing` and `allowStringValues`; `validateKeyRingOptions` reports a non-boolean `DisableEphemeralKeyRotation`; the telemetry setter throws `TypeError` (diagnostics doesn't depend on abstractions). Each given `'false'`, `0` and `1` is refused. Every new test fails on the old code (sources stashed, tests kept). Pure JavaScript, run on macOS only; not yet run on Linux or Windows.
 
 **Where:**
 - `packages/diagnostics/src/telemetry.ts:60-62` (`set enableSensitiveLogging(value)`), read with
@@ -332,7 +332,7 @@ and `"false"`; this is for hand-built objects and setters.
 
 #### L36. A token source that finishes after the timeout writes into an abandoned buffer
 
-- [ ] Fixed
+- [x] Fixed (2026-12-24, phase 10): `copyTokenWithin` gives the source a scratch buffer of its own (`Buffer.alloc`), copies a valid token to `destination`, wipes the scratch, and wipes it again when a source still running at the timeout finishes. `VaultTokenSource.copyToken`'s doc says to write nothing once the signal is aborted. Test: a source writing 50 ms after a 10 ms timeout leaves both buffers zero. The new test fails on the old code (sources stashed, tests kept). Run on macOS.
 
 **Where:** `packages/integration-hashicorpvault/src/http.ts:64-80` (`runWithin`), `:92-94`
 (`copyTokenWithin`); `packages/pipeline-hashicorpvault/src/writer.ts:137-152`. (The Vault cache uses
@@ -357,7 +357,7 @@ afterwards.
 
 #### L37. `VaultClient.close()` doesn't stop a request's retries
 
-- [ ] Fixed
+- [x] Fixed (2026-12-24, phase 10): `close()` aborts a `closing` controller on the shared state; `#sendWithRetries` checks `closed` before each attempt, after a failed one and before the backoff, and the backoff waits on the deadline and `closing` together. Rejects with `ClosedError`. Tests: closing while a request fails over reaches Vault once; closing during a 10 s backoff rejects at once. The new test fails on the old code (sources stashed, tests kept). Run on macOS.
 
 **Where:** `packages/integration-hashicorpvault/src/client.ts:326-336` (`close`), `:651` (the only
 `closed` check), `:758-796` (`#sendWithRetries`).
@@ -382,7 +382,7 @@ call rejects with `ClosedError`.
 
 #### L38. The issuing-read matcher misses GCP's legacy key and token paths
 
-- [ ] Fixed or documented
+- [x] Fixed (2026-12-24, phase 10): §7's rule: any read whose second-to-last segment is `key` or `token` is issuing, whatever the mount, besides the existing matches. Over-matches a few plain reads (`auth/token/lookup-self`), which then lose only their retry. The legacy endpoints' shape is still *unconfirmed* against Vault. Tests: `gcp/key/my-rs`, `gcp/token/my-rs`, another mount, a namespace and an encoded `token` answered 502 aren't retried. The new test fails on the old code (sources stashed, tests kept).
 
 **Where:** `packages/integration-hashicorpvault/src/retry.ts:28-37, 209-215` (`isIssuingRead`).
 
@@ -468,7 +468,7 @@ consider deprecating it in favour of `writeDek`.
 
 #### L42. A protector exposes its key ring at runtime
 
-- [ ] Fixed or accepted
+- [x] Fixed (2026-12-24, phase 10): `Protector`'s name, AAD and ring are `#` fields; `KeyRing.rotation` is `#rotation`, reached through `rotationOf`/`setRotation` in `keyring.ts`, which the package index doesn't export. Test: a protector has no own properties and no `ring`, `aad` or `name`, and a ring has no `rotation`. The new test fails on the old code (sources stashed, tests kept). Run on macOS.
 
 **Where:** `packages/dek/src/keyring.ts:458-466` (`Protector`'s `name`, `aad` and `ring` are
 TypeScript `private`, ordinary properties at runtime); `:67` (`KeyRing.rotation`, public and
@@ -484,7 +484,7 @@ or change `protector.aad` in place. No key bytes are reachable (DEKs, sessions a
 
 #### R1. Pipeline folder walk: `realpath` skips links inside a trusted link's target
 
-- [ ] Fixed
+- [x] Fixed (2026-12-24, phase 10): `prepareFolder` no longer calls `realpath`: a trusted link is read with `readlink` and its target's names are walked one by one (absolute targets restart at their root, `..` steps back to a folder already checked), at most 40 links (`MAX_SYMBOLIC_LINKS`, as securefile), refusing with an ELOOP message. Messages keep the path's own spelling. Tests: another account's link inside a trusted link's target is refused (root only; run as root in a `node:22-bookworm` container), and a relative target with `..` is followed and a self-loop refused (macOS and the container). The new test fails on the old code (sources stashed, tests kept).
 
 **Where:** `packages/pipeline/src/writer.ts:583` (`real = await realpath(path)`), `:594-604`
 (`checkRealFolders`).
@@ -499,7 +499,7 @@ target, so every link met is held to the ownership rule.
 
 #### R2. DER: empty constructed segments aren't counted
 
-- [ ] Fixed or accepted
+- [x] Fixed (2026-12-24, phase 10): `segmentsOf` counts every segment, constructed ones too, against `MAX_SEGMENTS`. Test: 64 constructed strings of 2,048 empty constructed segments each are refused. The new test fails on the old code (sources stashed, tests kept). Run on macOS.
 
 **Where:** `packages/abstractions/src/internal/der.ts:190, 225-238` (`segmentsOf`).
 
@@ -550,12 +550,22 @@ allow it only when root mounted it, as FUSE.
     the risk is only a partial write. Check, or terminate `out[capacity - 1]` after the call.
   - **To confirm on Windows:** `GetFinalPathNameByHandleW`'s answer for a file with several hard
     links (the final-path check assumes it names the path opened).
-  - Progress (2026-12-24, phase 9): **pollution** and **`integer()`** done. The option types under
+  - Progress (2026-12-24, phase 9, `b649b2d`): **pollution** and **`integer()`** done. The option types under
     L34 are copied by `ownOptions` to an object without a prototype, so every read listed above
     sees own members only; each has a test with `Object.prototype` polluted (fails on the old code).
     `integer()` takes `/^-?\d+$/` strings, and numbers whose JSON text is digits only (read through
     `JSON.parse`'s reviver `context.source`, Node 21+); `1e3`, `1.0` and `" 60"` are refused. The
     other items are phase 10 and 11.
+  - Progress (2026-12-24, phase 10): **body pool**, **`untilAborted`**, **version scripts** and
+    **`cf_string_into`** done. `SecureBuffer.write` encodes a string into its own buffer
+    (`Buffer.byteLength`, then `buffer.write`), latin1 or UTF-8; `writeFromStream` uses it, and a
+    test with `Buffer.from` watched sees no string passed to it. `untilAborted` attaches a no-op
+    `catch` in its already-aborted branch; a test sees no unhandled rejection. Both tests fail on the
+    old code. Both scripts use semver's number and identifier rules; checked by hand (`01.2.3`,
+    `1.0.0-rc.01` and `1.0.0-01` refused, `1.0.0-0a` and `1.0.0-alpha-beta.2` taken), with no test
+    harness for scripts. `cf_string_into` sets `out[capacity - 1] = 0` after the call (and returns at
+    once for capacity 0); compiles warning-free with node-gyp on macOS, with no unit test, since a
+    partial CF failure can't be made on demand. Left: the Windows hard-link check (phase 11).
 
 ## 3. Decisions
 

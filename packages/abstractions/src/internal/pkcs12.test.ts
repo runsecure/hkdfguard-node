@@ -172,6 +172,10 @@ describe('the DER reader', () => {
     const started = performance.now();
     assert.throws(() => der.octets(outer, 'The contents'), (error: unknown) => error instanceof DerError && /more than 65536 segments/.test((error as Error).message));
     assert.ok(performance.now() - started < 1000, `${performance.now() - started} ms`);
+    // Empty constructed segments count too (security review R2): 64 of 2,048 each, holding nothing.
+    const emptyConstructed = der.encode(CONSTRUCTED_OCTETS, Buffer.alloc(2 * 2048).fill(Buffer.from([CONSTRUCTED_OCTETS, 0])));
+    const hollow = der.read(der.encode(CONSTRUCTED_OCTETS, ...Array<Buffer>(64).fill(emptyConstructed)));
+    assert.throws(() => der.octets(hollow, 'The contents'), (error: unknown) => error instanceof DerError && /more than 65536 segments/.test((error as Error).message));
     // Nested segments still join, in order.
     const nested = der.encode(CONSTRUCTED_OCTETS, der.encode(der.OCTET_STRING, Buffer.from('ab')),
       der.encode(CONSTRUCTED_OCTETS, der.encode(der.OCTET_STRING, Buffer.from('cd')), der.encode(der.OCTET_STRING, Buffer.from('e'))),

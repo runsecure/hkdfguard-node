@@ -443,9 +443,14 @@ static void interaction_restore(Boolean previous) {
 }
 #pragma clang diagnostic pop
 
+// `text` as UTF-8 in `out`, always terminated: CFStringGetCString may fail part-way (the text is
+// longer than `capacity`) without saying what it left in `out`, so the last byte is set whatever it
+// did (security review H16). A description cut short is still one.
 static void cf_string_into(CFStringRef text, char* out, size_t capacity) {
+  if (capacity == 0) return;
   out[0] = 0;
   if (text != NULL) CFStringGetCString(text, out, (CFIndex)capacity, kCFStringEncodingUTF8);
+  out[capacity - 1] = 0;
 }
 
 static void execute_mac(key_call* call) {

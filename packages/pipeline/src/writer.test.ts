@@ -414,6 +414,35 @@ describe('SecretPipelineWriter writing files', () => {
     assert.deepEqual(await readdir(target), []);
   });
 
+  // Security review R1: a trusted link was resolved with realpath, which followed a link inside its
+  // target that another account owns, unchecked.
+  it("refuses a link another account owns inside a trusted link's target", { skip: (process.platform === 'win32' || process.getuid?.() !== 0) && 'Needs root, to give a link to another account.' }, async (t) => {
+    const { parent, writer } = await setUp(t);
+    const target = join(parent, 'real', 'inner');
+    await mkdir(target, { recursive: true, mode: 0o700 });
+    const hop = join(parent, 'hop');
+    await symlink(join(parent, 'real'), hop, 'dir');
+    await lchown(hop, 1, 1);
+    const link = join(parent, 'out');
+    await symlink(join(hop, 'inner'), link, 'dir');
+    await assert.rejects(writer.writeProtectedSecretFiles(join(link, 'secrets')),
+      (e: unknown) => e instanceof InvalidArgumentError && /symbolic link another account owns \(user id 1\)/.test(e.message) && e.message.includes('hop'));
+    assert.deepEqual(await readdir(target), []);
+  });
+
+  it('follows a relative link one hop at a time, and refuses a loop', { skip: process.platform === 'win32' && 'Windows has no modes.' }, async (t) => {
+    const { parent, writer } = await setUp(t);
+    await mkdir(join(parent, 'a', 'target'), { recursive: true, mode: 0o700 });
+    await mkdir(join(parent, 'b'), { mode: 0o700 });
+    if (!await symlinkOrSkip(t, join('..', 'a', '.', 'target'), join(parent, 'b', 'out'), 'dir')) return;
+    await writer.writeProtectedSecretFiles(join(parent, 'b', 'out', 'secrets'));
+    assert.deepEqual(await readdir(join(parent, 'a', 'target', 'secrets')), ['item']);
+
+    await symlink('loop', join(parent, 'loop'), 'dir');
+    await assert.rejects(writer.writeProtectedSecretFiles(join(parent, 'loop', 'secrets')),
+      (e: unknown) => e instanceof InvalidArgumentError && /more than 40 symbolic links/.test(e.message));
+  });
+
   it('writes the JSON file into place by rename, replacing a link, leaving no temporary file', async (t) => {
     const { parent, writer, decrypt } = await setUp(t);
     const folder = join(parent, 'config');

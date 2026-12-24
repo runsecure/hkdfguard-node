@@ -38,11 +38,21 @@ export class SecureBuffer {
     this.#buffer[this.#length++] = b;
   }
 
-  write(data: Uint8Array | string): void {
-    const bytes = typeof data === 'string' ? Buffer.from(data, 'latin1') : data;
-    this.#reserve(bytes.length);
-    this.#buffer.set(bytes, this.#length);
-    this.#length += bytes.length;
+  /**
+   * Appends `data`: bytes, or a string encoded as `encoding`. A string is encoded straight into this
+   * buffer - never through Buffer.from, which copies one under 4 KiB through Node's shared pool,
+   * where it would stay unzeroed (security review H16).
+   */
+  write(data: Uint8Array | string, encoding: 'latin1' | 'utf8' = 'latin1'): void {
+    if (typeof data === 'string') {
+      const length = Buffer.byteLength(data, encoding);
+      this.#reserve(length);
+      this.#length += this.#buffer.write(data, this.#length, length, encoding);
+      return;
+    }
+    this.#reserve(data.length);
+    this.#buffer.set(data, this.#length);
+    this.#length += data.length;
   }
 
   /** Zeroes what the buffer holds. Safe to call more than once. */

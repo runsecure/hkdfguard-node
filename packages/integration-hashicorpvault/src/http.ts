@@ -87,17 +87,33 @@ export function invalidTokenError(message: string): HkdfGuardError {
 /**
  * Has `source` copy its token into `destination` (at least MAX_TOKEN_LENGTH bytes, zeroed by the
  * caller), within `timeoutMs`, and returns its length.
+ *
+ * The source writes into a buffer of this call's own, copied to `destination` only once it is a
+ * token, and zeroed before this returns. A source still running when the call gives up (the timeout
+ * passed, or `signal` was aborted) may write after the caller has zeroed and dropped `destination`:
+ * it writes into that buffer instead, which is zeroed again once the source finishes (security
+ * review L36).
  * @throws HkdfGuardError ERR_HKDFGUARD_INVALID_VAULT_TOKEN: the source supplied no token, or one that isn't one
  */
 export async function copyTokenWithin(source: VaultTokenSource, destination: Buffer, timeoutMs: number, signal?: AbortSignal): Promise<number> {
-  const length: unknown = await runWithin((either) => source.copyToken(destination, either), timeoutMs, signal,
-    `The Vault token source supplied no token within ${timeoutMs} ms.`);
-  if (typeof length !== 'number' || !Number.isInteger(length) || length <= 0 || length > MAX_TOKEN_LENGTH || length > destination.length
-    || !isValidToken(destination.subarray(0, length))) {
-    throw invalidTokenError(
-      `The Vault token source supplied no token, or one that isn't a token: 1-${MAX_TOKEN_LENGTH} printable ASCII characters, with no spaces.`);
+  // Buffer.alloc, never the shared pool.
+  const scratch = Buffer.alloc(Math.max(destination.length, MAX_TOKEN_LENGTH));
+  let running: Promise<unknown> | undefined;
+  try {
+    const length: unknown = await runWithin((either) => (running = Promise.resolve(source.copyToken(scratch, either))), timeoutMs, signal,
+      `The Vault token source supplied no token within ${timeoutMs} ms.`);
+    if (typeof length !== 'number' || !Number.isInteger(length) || length <= 0 || length > MAX_TOKEN_LENGTH || length > destination.length
+      || !isValidToken(scratch.subarray(0, length))) {
+      throw invalidTokenError(
+        `The Vault token source supplied no token, or one that isn't a token: 1-${MAX_TOKEN_LENGTH} printable ASCII characters, with no spaces.`);
+    }
+    scratch.copy(destination, 0, 0, length);
+    return length;
+  } finally {
+    wipe(scratch);
+    const wipeLater = () => wipe(scratch);
+    running?.then(wipeLater, wipeLater);
   }
-  return length;
 }
 
 /**

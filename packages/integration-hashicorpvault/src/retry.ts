@@ -29,8 +29,11 @@ export type RetryPolicy = (statusCode: number, failure: unknown, attempt: RetryA
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'LIST']);
 // Path segments of the reads that issue a new credential, and a lease on it, each time: <engine>/creds/<role>
 // (database, AWS, Azure, Consul, Nomad, RabbitMQ, LDAP, AliCloud, MongoDB Atlas, Terraform...),
-// aws/sts/<role>, and Google Cloud's roleset, static-account and impersonated-account key and token
-// reads. Matched anywhere in the path, as an engine can be mounted at any path.
+// aws/sts/<role>, and Google Cloud's key and token reads: roleset/<name>/key, static-account/<name>/token,
+// impersonated-account/<name>/token, and the deprecated key/<roleset> and token/<roleset> Vault
+// still serves. Matched anywhere in the path, as an engine can be mounted at any path - so a read
+// whose second-to-last segment is key or token counts, whatever comes before it (security review
+// L38): over-matching a KV path such as secret/data/key/x only gives up a retry.
 const ISSUING_SEGMENTS = new Set(['creds', 'sts']);
 const ISSUING_GCP_PARENTS = new Set(['roleset', 'static-account', 'impersonated-account']);
 const ISSUING_GCP_LEAVES = new Set(['key', 'token']);
@@ -211,7 +214,8 @@ function isIssuingRead(path: unknown): boolean {
   if (typeof path !== 'string') return true;
   const segments = routed(path).split('/');
   return segments.some((segment, index) => ISSUING_SEGMENTS.has(segment)
-    || (ISSUING_GCP_LEAVES.has(segment) && index >= 2 && ISSUING_GCP_PARENTS.has(segments[index - 2]!)));
+    || (ISSUING_GCP_LEAVES.has(segment) && index >= 2 && ISSUING_GCP_PARENTS.has(segments[index - 2]!)))
+    || (segments.length >= 2 && ISSUING_GCP_LEAVES.has(segments[segments.length - 2]!));
 }
 
 function isCertificateFailure(failure: unknown): boolean {

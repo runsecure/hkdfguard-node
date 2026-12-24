@@ -34,7 +34,9 @@ export interface VaultTokenSource {
    * how many it wrote.
    * @param destination where to write the token: {@link MAX_TOKEN_LENGTH} bytes
    * @param signal aborted once the integration's timeout has passed, or the call that asked is
-   *   aborted: pass it on to any call the source makes
+   *   aborted: pass it on to any call the source makes, and write nothing once it is aborted - the
+   *   caller has stopped waiting. (A write after that lands in a buffer of the integration's own,
+   *   zeroed once the source finishes, never in one the caller has let go.)
    */
   copyToken(destination: Uint8Array, signal: AbortSignal): Promise<number> | number;
 }

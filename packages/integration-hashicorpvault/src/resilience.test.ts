@@ -42,6 +42,28 @@ describe('VaultClient retries', () => {
     assert.equal(h.vault.requests.length, 2);
   });
 
+  it('makes no further attempt once closed while a request fails over (security review L37)', async () => {
+    const client = h.client();
+    h.vault.respond = () => {
+      client.close();
+      return DROP;
+    };
+    await assert.rejects(client.read('a'), (error: Error) => error.name === 'ClosedError' && /closed while the request was being retried/.test(error.message));
+    assert.equal(h.vault.requests.length, 1);
+  });
+
+  it('stops waiting to retry once closed', async () => {
+    const client = h.client({ retry: { retryWaitMinMs: 10_000, retryWaitMaxMs: 10_000 } });
+    h.vault.respond = () => {
+      setTimeout(() => client.close(), 50);
+      return { status: 503 };
+    };
+    const started = Date.now();
+    await assert.rejects(client.read('a'), (error: Error) => error.name === 'ClosedError');
+    assert.ok(Date.now() - started < 5_000, 'waited out the backoff');
+    assert.equal(h.vault.requests.length, 1);
+  });
+
   it('asks the token provider once per request, not per retry', async () => {
     const token = await StaticVaultToken.protect(h.protector, TOKEN).getToken();
     let calls = 0;
@@ -129,6 +151,8 @@ describe('VaultClient retries', () => {
       '/v1/database/creds/app', '/v1/aws/creds/deploy', '/v1/aws/sts/deploy', '/v1/team-db/creds/r', '/v1/ns1/ns2/db/creds/r',
       '/v1/database/%63reds/app', '/v1/database//creds/app/', '/v1/azure/creds/r', '/v1/gcp/roleset/set1/key', '/v1/gcp/roleset/set1/token',
       '/v1/gcp/static-account/sa/key', '/v1/gcp/impersonated-account/ia/token', '/vault/v1/consul/creds/r?x=1',
+      // The deprecated GCP reads, leaf first (security review L38), at any mount.
+      '/v1/gcp/key/my-rs', '/v1/gcp/token/my-rs', '/v1/team-gcp/key/my-rs/', '/v1/ns1/gcp/%74oken/my-rs',
     ]) {
       const get = { method: 'GET', path, mayHaveReachedVault: true };
       for (const status of [0, 500, 502, 504]) assert.equal(defaultRetryPolicy(status, undefined, get), false, `${path} ${status}`);

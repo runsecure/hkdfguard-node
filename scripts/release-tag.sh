@@ -22,7 +22,11 @@ cd "$(dirname "$0")/.."
 die() { echo "error: $*" >&2; exit 1; }
 
 tag="${1:?usage: scripts/release-tag.sh <tag>}"
-readonly SEMVER='v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?'
+# Semantic versioning's own rule, as npm applies it: no number with a leading zero, in the version or
+# as a numeric pre-release identifier (01.2.3 and 1.0.0-rc.01 would be refused by npm later).
+readonly NUMBER='(0|[1-9][0-9]*)'
+readonly IDENTIFIER='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+readonly SEMVER="v${NUMBER}\\.${NUMBER}\\.${NUMBER}(-${IDENTIFIER}(\\.${IDENTIFIER})*)?"
 [[ ${tag} =~ ^${SEMVER}$ ]] || die "tag '${tag}' is not vMAJOR.MINOR.PATCH (optionally -suffix)"
 version="${tag#v}"
 

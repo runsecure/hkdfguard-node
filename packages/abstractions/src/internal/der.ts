@@ -182,10 +182,12 @@ export function integer(element: Element | undefined, what: string): number {
 }
 
 /**
- * The most primitive segments one constructed OCTET STRING may be joined from, counted across every
- * level of nesting - MAX_CHILDREN applies per level, and nesting multiplied it (security review L19).
- * Tools that write constructed strings write segments of 1 KiB or more, so this covers 64 MiB of
- * data, far over any file read here.
+ * The most segments one constructed OCTET STRING may be joined from, counted across every level of
+ * nesting - MAX_CHILDREN applies per level, and nesting multiplied it (security review L19). Every
+ * segment counts, constructed ones too, so empty constructed strings nested under one another can't
+ * cost a read of their children each without limit (security review R2). Tools that write
+ * constructed strings write segments of 1 KiB or more, so this covers 64 MiB of data, far over any
+ * file read here.
  */
 const MAX_SEGMENTS = 65_536;
 
@@ -221,16 +223,17 @@ export function octets(element: Element | undefined, what: string, tag = OCTET_S
 }
 
 // Calls `each` with every primitive segment's contents, in order, under `element`: refused past
-// MAX_SEGMENTS of them in all, or MAX_DEPTH levels, or a segment that isn't an OCTET STRING.
+// MAX_SEGMENTS segments in all, primitive and constructed, or MAX_DEPTH levels, or a segment that
+// isn't an OCTET STRING.
 function segmentsOf(element: Element, what: string, depth: number, count: { segments: number }, each: (contents: Buffer) => void): void {
   if (depth > MAX_DEPTH) throw new DerError(`${what} is nested too deep.`);
   for (const segment of children(element)) {
     if ((segment.tag & ~CONSTRUCTED) !== OCTET_STRING) throw new DerError(`${what} has a segment that isn't an OCTET STRING.`);
+    if (++count.segments > MAX_SEGMENTS) throw new DerError(`${what} has more than ${MAX_SEGMENTS} segments.`);
     if (segment.constructed) {
       segmentsOf(segment, what, depth + 1, count, each);
       continue;
     }
-    if (++count.segments > MAX_SEGMENTS) throw new DerError(`${what} has more than ${MAX_SEGMENTS} segments.`);
     each(segment.contents);
   }
 }

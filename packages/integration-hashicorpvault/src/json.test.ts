@@ -178,6 +178,26 @@ describe('JsonWriter', () => {
     assert.ok(last.every((b) => b === 0));
     assert.equal(buffer.length, 0);
   });
+
+  it('encodes a string straight into a secure buffer, never through the shared pool (security review H16)', () => {
+    const from = Buffer.from;
+    const pooled: unknown[] = [];
+    Buffer.from = ((...args: Parameters<typeof Buffer.from>) => {
+      if (typeof args[0] === 'string') pooled.push(args[0]);
+      return (from as (...a: unknown[]) => Buffer).apply(Buffer, args);
+    }) as typeof Buffer.from;
+    const buffer = new SecureBuffer(1);
+    try {
+      buffer.write('{"password":"');
+      buffer.write('h\u00e9llo \u{1F512}', 'utf8');
+      buffer.write('\u00e9', 'latin1');
+    } finally {
+      Buffer.from = from;
+    }
+    assert.deepEqual(pooled, []);
+    assert.deepEqual(buffer.view(), Buffer.concat([from('{"password":"', 'latin1'), from('h\u00e9llo \u{1F512}', 'utf8'), from([0xe9])]));
+    buffer.close();
+  });
 });
 
 describe('readResponse', () => {

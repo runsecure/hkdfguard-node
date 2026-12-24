@@ -393,6 +393,35 @@ unchanged; the repository's compatibility corpora check it.
   class instance's getters are on its prototype. `VaultClient.options` has no prototype.
 - **A JSON integer is digits only.** `keyRingOptionsFromJson` took `1e3`, `1.0` and `" 60"` as
   integers, where .NET refuses them.
+- **A Vault token source that finishes late leaves no token behind.** The pipeline writer gave the
+  source the buffer it zeroed once the call was done. A source that ignored its signal and wrote
+  after the timeout put the token in a buffer nobody would zero. The source now writes into a
+  buffer of the integration's own, zeroed again whenever the source finishes. A source should still
+  stop writing once its signal is aborted.
+- **`VaultClient.close()` stops a request's retries.** A request failing over when the client was
+  closed went on retrying: it opened new connections through the destroyed agents and sent the
+  token again. It now rejects with `ClosedError` before another attempt, and a wait between
+  attempts ends at once.
+- **GCP's deprecated key and token reads aren't replayed.** `gcp/key/<roleset>` and
+  `gcp/token/<roleset>` each issue a service-account key or token, but weren't recognised, so a
+  lost answer was retried and left one nobody holds. Any read whose second-to-last segment is `key`
+  or `token` is now treated as issuing: retried only when Vault provably didn't act on it. This
+  also gives up retries on a few plain reads, such as `auth/token/lookup-self`.
+- **Request bodies given as strings don't pass through Node's shared buffer pool.**
+  `VaultClient.writeFromStream`'s string chunks, and the strings written into a request body, were
+  copied with `Buffer.from`, which puts one under 4 KiB in a pool that's never zeroed. They're now
+  encoded straight into the zeroed body buffer.
+- **A protector doesn't expose its ring.** A `DataProtector` from `createProtector` kept its ring,
+  name and AAD in ordinary properties, so code handed one purpose's protector could make any other
+  purpose's, or change its AAD. They're now private (`#`) fields, as is a ring's rotation.
+- **The pipeline writer checks every link a trusted link leads through.** A link above the output
+  folder owned by this account or root was resolved with `realpath`, which also followed any link
+  inside its target, another account's included. Links are now followed one at a time, each held
+  to the ownership rule, and at most 40 of them.
+- **A BER string's empty constructed segments count against its limit.** Only primitive segments
+  were counted, so a file of nested empty constructed strings cost work bounded only by its size.
+- **The version scripts refuse a version npm would.** `release-tag.sh` and `set-version.mjs` took
+  `01.2.3` or `1.0.0-rc.01`, which npm refuses at publish.
 - **A PKCS#12 key bag with malformed attributes leaves no key behind.** A key bag's attributes were
   read after its key was decrypted (or copied, for a plain bag), so one that failed to parse left
   the plaintext key unwiped. They're now read first.

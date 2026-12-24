@@ -34,6 +34,14 @@ function isClosable(value: unknown): value is Closable {
 }
 
 /**
+ * A ring's rotation, if it has one. @internal For buildKeyRing and the package's tests; not exported
+ * from the package, so code handed a ring can't stop or drive its rotation.
+ */
+export let rotationOf: (ring: KeyRing) => Rotation | undefined;
+/** Sets a ring's rotation. @internal As {@link rotationOf}. */
+export let setRotation: (ring: KeyRing, rotation: Rotation | undefined) => void;
+
+/**
  * Tracks data encryption keys by version. The highest registered version is the current one,
  * automatically - there is no separate call to designate it, so it can never fall out of sync with
  * what is registered. Versions are 32-bit integers, the range every port shares.
@@ -63,8 +71,16 @@ export class KeyRing implements KeyRingContract {
   #current: number | undefined;
   #closed = false;
   readonly #rotationCallbacks: WeakRef<(version: number) => void>[] = [];
-  /** @internal The rotation - scheduled, early, or both - when this ring has ephemeral keys. */
-  rotation: Rotation | undefined;
+  // The rotation - scheduled, early, or both - when this ring has ephemeral keys. A # field, set and
+  // read through rotationOf and setRotation, which the package doesn't export (security review L42).
+  #rotation: Rotation | undefined;
+
+  static {
+    rotationOf = (ring) => ring.#rotation;
+    setRotation = (ring, rotation) => {
+      ring.#rotation = rotation;
+    };
+  }
 
   /** @param formatProvider Formats what this ring's protectors produce; a DefaultFormatProvider when omitted. */
   constructor(readonly formatProvider: EncryptedFormatProvider = new DefaultFormatProvider()) {}
@@ -77,7 +93,7 @@ export class KeyRing implements KeyRingContract {
 
   /** How often this ring adds a fresh ephemeral key, in milliseconds; undefined when it has no scheduled rotation. */
   get ephemeralKeyRotationIntervalMs(): number | undefined {
-    return this.rotation?.intervalMs;
+    return this.#rotation?.intervalMs;
   }
 
   /**
@@ -109,7 +125,7 @@ export class KeyRing implements KeyRingContract {
     if (superseded) {
       // Its retention runs from now, whoever added the new version - a rotation, or a caller - and
       // with scheduled rotation disabled as well (security review L24).
-      quietly(() => this.rotation?.superseded(previous!, performance.now()));
+      quietly(() => this.#rotation?.superseded(previous!, performance.now()));
       this.#notifyRotated(version);
     }
   }
@@ -186,7 +202,7 @@ export class KeyRing implements KeyRingContract {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    await this.rotation?.stop();
+    await this.#rotation?.stop();
     const failures: unknown[] = [];
     for (const key of this.#keys.values()) {
       if (isClosable(key)) {
@@ -457,26 +473,34 @@ export class Rotation {
   }
 }
 
-/** The ring's DataProtector. Only createProtector makes one, so every instance is bound to a real ring. */
+/**
+ * The ring's DataProtector. Only createProtector makes one, so every instance is bound to a real
+ * ring. Its name, AAD and ring are # fields: code handed one purpose's protector can't reach the
+ * ring to make another purpose's, or change the AAD in place (security review L42).
+ */
 class Protector implements DataProtector {
-  constructor(
-    private readonly name: string,
-    private readonly aad: Uint8Array,
-    private readonly ring: KeyRing,
-  ) {}
+  readonly #name: string;
+  readonly #aad: Uint8Array;
+  readonly #ring: KeyRing;
+
+  constructor(name: string, aad: Uint8Array, ring: KeyRing) {
+    this.#name = name;
+    this.#aad = aad;
+    this.#ring = ring;
+  }
 
   /** Encrypts `plaintext` (a string as UTF-8) under the current key and formats the result. The caller's plaintext is not zeroed. */
   encrypt(plaintext: Uint8Array | string): string {
     const telemetry = HkdfGuardTelemetry.dataProtection;
     return telemetry.withSpan(SpanNames.dataProtection.protectorEncrypt, (span) => {
       telemetry.logSensitiveOperation(span, SpanNames.dataProtection.protectorEncrypt, {
-        [AttributeNames.name]: this.name, [AttributeNames.plaintextLength]: plaintext.length,
+        [AttributeNames.name]: this.#name, [AttributeNames.plaintextLength]: plaintext.length,
       });
-      const { version, key } = this.ring.getCurrent();
+      const { version, key } = this.#ring.getCurrent();
       // The key zeroes what it encrypts; the caller's plaintext is theirs to keep.
       const scratch = typeof plaintext === 'string' ? encoder.encode(plaintext) : Uint8Array.from(plaintext);
       try {
-        return this.ring.formatProvider.format(version, key.encrypt(scratch, this.aad));
+        return this.#ring.formatProvider.format(version, key.encrypt(scratch, this.#aad));
       } finally {
         wipe(scratch);
       }
@@ -488,14 +512,14 @@ class Protector implements DataProtector {
     const telemetry = HkdfGuardTelemetry.dataProtection;
     return telemetry.withSpan(SpanNames.dataProtection.protectorDecrypt, (span) => {
       telemetry.logSensitiveOperation(span, SpanNames.dataProtection.protectorDecrypt, {
-        [AttributeNames.name]: this.name, [AttributeNames.encryptedLength]: encrypted.length,
+        [AttributeNames.name]: this.#name, [AttributeNames.encryptedLength]: encrypted.length,
       });
-      const value = this.ring.formatProvider.parse(encrypted);
-      return this.ring.get(value.keyVersion).decrypt(value.value, result, this.aad);
+      const value = this.#ring.formatProvider.parse(encrypted);
+      return this.#ring.get(value.keyVersion).decrypt(value.value, result, this.#aad);
     });
   }
 
   maxDecryptedLength(encrypted: string): number {
-    return this.ring.formatProvider.maxDecryptedLength(encrypted);
+    return this.#ring.formatProvider.maxDecryptedLength(encrypted);
   }
 }

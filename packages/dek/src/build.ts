@@ -7,7 +7,7 @@ import {
 import { optionalSwitch, ownOptions } from '@runsecure/hkdfguard-abstractions/internal';
 import type { Logger } from '@runsecure/hkdfguard-diagnostics';
 import { DataEncryptionKey } from './key.js';
-import { KeyRing, MAX_TIMER_DELAY_MS, Rotation } from './keyring.js';
+import { KeyRing, MAX_TIMER_DELAY_MS, Rotation, setRotation } from './keyring.js';
 
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -268,19 +268,20 @@ async function build(given: KeyRingConfig, internals: BuildInternals): Promise<K
     }
     if (ephemeral.length === 0) return ring;
 
-    ring.rotation = new Rotation(ring,
+    const rotation = new Rotation(ring,
       rotationDisabled ? undefined : (config.ephemeralKeyRotationHours ?? DEFAULT_EPHEMERAL_KEY_ROTATION_HOURS) * HOUR_MS,
       (config.ephemeralKeyRetentionMinutes ?? DEFAULT_EPHEMERAL_KEY_RETENTION_HOURS * 60) * 60 * 1000,
       ephemeral.map((e) => e.version),
       (algorithm, rotationSignal) => createEphemeralKey(algorithm, rotationSignal),
       config.logger,
       internals.manualRotation);
-    if (internals.earlyRotationMinimumGapMs !== undefined) ring.rotation.earlyRotationMinimumGapMs = internals.earlyRotationMinimumGapMs;
+    setRotation(ring, rotation);
+    if (internals.earlyRotationMinimumGapMs !== undefined) rotation.earlyRotationMinimumGapMs = internals.earlyRotationMinimumGapMs;
     for (const { version, algorithm } of ephemeral) {
       signal?.throwIfAborted();
       const key = await createEphemeralKey(algorithm!, signal);
       await addOwned(ring, version, key);
-      ring.rotation.trackEphemeralKey(version, key);
+      rotation.trackEphemeralKey(version, key);
     }
     return ring;
   } catch (error) {

@@ -232,6 +232,27 @@ describe('the token', () => {
       (e: unknown) => e instanceof DOMException && e.name === 'TimeoutError');
   });
 
+  it('leaves no token behind from a source that writes after the call gave up (security review L36)', async () => {
+    const destination = Buffer.alloc(MAX_TOKEN_LENGTH);
+    let given: Uint8Array | undefined;
+    let wrote!: () => void;
+    const written = new Promise<void>((resolve) => { wrote = resolve; });
+    // A source that ignores its signal, finishing 50 ms after a 10 ms timeout.
+    const late = (d: Uint8Array) => new Promise<number>((resolve) => {
+      given = d;
+      setTimeout(() => {
+        d.set(Buffer.from('hvs.late-token'));
+        resolve(14);
+        wrote();
+      }, 50);
+    });
+    await assert.rejects(copyTokenWithin({ copyToken: late }, destination, 10), (e: unknown) => e instanceof DOMException && e.name === 'TimeoutError');
+    await written;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(destination.every((b) => b === 0), 'the caller\'s buffer was written after the call gave up');
+    assert.ok(given!.every((b) => b === 0), 'the source\'s buffer still holds the token');
+  });
+
   it('gets a provider\'s protected token, refusing none', async () => {
     assert.equal(await getTokenWithin(new StaticVaultToken('protected'), 1000), 'protected');
     await assert.rejects(getTokenWithin({ getToken: () => '' }, 1000), invalidToken);

@@ -10,7 +10,7 @@ import { capturingLogger, RecordingFactory, TestProvider, useFailingTracer, useS
 import { buildKeyRing, buildKeyRingForTests, MAX_EPHEMERAL_KEY_ROTATION_HOURS, type KeyFileConfig, type KeyRingConfig } from './build.js';
 import { DefaultFormatProvider, InvalidFormatError } from './format.js';
 import { DataEncryptionKey } from './key.js';
-import { DuplicateVersionError, KeyRing, Rotation } from './keyring.js';
+import { DuplicateVersionError, KeyRing, Rotation, rotationOf, setRotation } from './keyring.js';
 
 const utf8 = (s: string) => new TextEncoder().encode(s);
 const INT32_MAX = 2 ** 31 - 1, INT32_MIN = -(2 ** 31);
@@ -403,7 +403,7 @@ describe('buildKeyRing', () => {
     const factory = new RecordingFactory();
     const ring = await buildKeyRingForTests({ ...base(factory), ephemeralKeys: [1], ephemeralKeyStorage: 'Native' }, { manualRotation: true });
     try {
-      assert.ok(await ring.rotation!.rotate());
+      assert.ok(await rotationOf(ring)!.rotate());
       assert.deepEqual(factory.requests.map((r) => [r.kind, r.serviceName]), [['nativeEphemeral', 'test.service'], ['nativeEphemeral', 'test.service']]);
     } finally {
       await ring.close();
@@ -449,13 +449,29 @@ describe('buildKeyRing', () => {
   });
 });
 
+describe('what a protector or ring exposes (security review L42)', () => {
+  it('a protector holds its name, AAD and ring privately, so it reaches no other purpose', async () => {
+    const ring = await buildKeyRing({ cryptoProviderFactory: new RecordingFactory(), ephemeralKeys: [1] });
+    try {
+      const protector = ring.createProtector('orders');
+      assert.deepEqual(Object.getOwnPropertyNames(protector), []);
+      for (const name of ['ring', 'aad', 'name']) assert.equal(name in protector, false, name);
+      assert.equal('rotation' in ring, false);
+      // Still bound to its purpose.
+      assert.throws(() => ring.createProtector('payments').decrypt(protector.encrypt('x'), new Uint8Array(8)));
+    } finally {
+      await ring.close();
+    }
+  });
+});
+
 describe('ephemeral key rotation', () => {
   async function rotating(change: Partial<KeyRingConfig> = {}, earlyRotationMinimumGapMs?: number) {
     const factory = new RecordingFactory();
     const log = capturingLogger();
     const ring = await buildKeyRingForTests({ cryptoProviderFactory: factory, ephemeralKeys: [1], logger: log.logger, ...change },
       { manualRotation: true, earlyRotationMinimumGapMs });
-    return { ring, factory, log, rotation: ring.rotation! };
+    return { ring, factory, log, rotation: rotationOf(ring)! };
   }
 
   it('defaults to 24 hours of rotation and retention', async () => {
@@ -492,10 +508,10 @@ describe('ephemeral key rotation', () => {
     const factory = new RecordingFactory();
     const files = await buildKeyRing({ cryptoProviderFactory: factory, serviceName: 'test.service', keyFiles: { 4: 'four.key' } });
     assert.equal(files.ephemeralKeyRotationIntervalMs, undefined);
-    assert.equal(files.rotation, undefined);
+    assert.equal(rotationOf(files), undefined);
     const disabled = await buildKeyRing({ cryptoProviderFactory: factory, ephemeralKeys: [1], disableEphemeralKeyRotation: true });
     assert.equal(disabled.ephemeralKeyRotationIntervalMs, undefined);
-    assert.ok(disabled.rotation);
+    assert.ok(rotationOf(disabled));
     await files.close();
     await disabled.close();
   });
@@ -583,7 +599,7 @@ describe('ephemeral key rotation', () => {
       assert.equal(ring.currentVersion, 2);
       assert.equal(rotation.supersededAt.size, 0);
     } finally {
-      ring.rotation = rotation;
+      setRotation(ring, rotation);
       await ring.close();
     }
   });
@@ -595,7 +611,7 @@ describe('ephemeral key rotation', () => {
     const first = newKey();
     ring.add(1, first.key);
     const rotation = new Rotation(ring, undefined, 50, [1], async () => newKey().key, undefined);
-    ring.rotation = rotation;
+    setRotation(ring, rotation);
     try {
       const before = performance.now();
       ring.add(2, newKey().key);
@@ -680,7 +696,7 @@ describe('early rotation', () => {
     const log = capturingLogger();
     const ring = await buildKeyRingForTests({ cryptoProviderFactory: factory, ephemeralKeys: [1], logger: log.logger, ...change },
       { manualRotation: true, earlyRotationMinimumGapMs });
-    return { ring, factory, log, rotation: ring.rotation! };
+    return { ring, factory, log, rotation: rotationOf(ring)! };
   }
 
   it('rotates once when the current ephemeral key can no longer encrypt; the failing call still throws', async () => {

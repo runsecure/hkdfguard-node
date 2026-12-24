@@ -129,6 +129,8 @@ interface Shared {
   readonly ownHttpsAgent: boolean;
   readonly httpAgent: HttpAgent;
   closed: boolean;
+  // Aborted by close(), ending a retry's wait at once.
+  readonly closing: AbortController;
 }
 
 // The request's deadline passed: it fails with a TimeoutError naming it.
@@ -292,6 +294,7 @@ export class VaultClient extends VaultApis {
       checkRetry: retry.checkRetry ?? defaultRetryPolicy,
       backoff: retry.backoff ?? linearJitterBackoff,
       httpsAgent: https.agent, ownHttpsAgent: https.own, httpAgent: new HttpAgent({ keepAlive: true }), closed: false,
+      closing: new AbortController(),
     };
     this.#owner = true;
     this.#replicationStates = options.enforceReadYourWritesConsistency === true ? new ReplicationStateCache() : undefined;
@@ -325,12 +328,14 @@ export class VaultClient extends VaultApis {
 
   /**
    * Closes the client: a request started afterwards rejects with ClosedError, and the connections
-   * are closed (its own agents; one given in the options is the caller's). A copy's close does
-   * nothing. Safe to call more than once.
+   * are closed (its own agents; one given in the options is the caller's). A request in flight
+   * makes no further attempt: it rejects with ClosedError rather than retry, or wait to retry. A
+   * copy's close does nothing. Safe to call more than once.
    */
   close(): void {
     if (!this.#owner) return;
     this.#shared.closed = true;
+    this.#shared.closing.abort();
     this.#shared.httpAgent.destroy();
     if (this.#shared.ownHttpsAgent) this.#shared.httpsAgent.destroy();
   }
@@ -528,7 +533,7 @@ export class VaultClient extends VaultApis {
     const v1 = v1Path(path);
     const buffer = new SecureBuffer();
     try {
-      for await (const chunk of body) buffer.write(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk);
+      for await (const chunk of body) buffer.write(chunk, 'utf8');
       return await this.#execute('POST', v1, buffer.view(), queryParameters(options), options, readJsonRecord);
     } finally {
       buffer.close();
@@ -755,7 +760,13 @@ export class VaultClient extends VaultApis {
     protectedToken: string | undefined, deadline: Deadline,
   ): Promise<Sent> {
     const shared = this.#shared;
+    const closed = () => new ClosedError('This Vault client was closed while the request was being retried.');
+    // Its wait ends when the deadline passes or the client is closed.
+    const waitSignal = deadline.signal === undefined ? shared.closing.signal : AbortSignal.any([deadline.signal, shared.closing.signal]);
     for (let attempt = 0; ; attempt++) {
+      // Checked before every attempt: once closed, no connection is opened and no token sent again,
+      // through agents close() destroyed (security review L37).
+      if (shared.closed) throw attempt === 0 ? new ClosedError('This Vault client has been closed.') : closed();
       // A caller's agent is checked again before each attempt (it could have been changed since the
       // client was made), outside the try: a refusal is thrown at once, never retried.
       if (target.https && !shared.ownHttpsAgent) checkCallerAgent(shared.httpsAgent);
@@ -770,6 +781,7 @@ export class VaultClient extends VaultApis {
       } catch (error) {
         deadline.check();
         if (error instanceof DeadlineExceeded || attempt >= shared.retryMax) throw error;
+        if (shared.closed) throw closed();
         // Only the request's own failure - the connection, TLS, or the answer lost - is worth another
         // attempt. Anything thrown before the request went out (a path or header Node refuses, a
         // token the protector can't decrypt) would be thrown again the same way.
@@ -792,7 +804,13 @@ export class VaultClient extends VaultApis {
       const cause = failure === undefined ? `${status}${reasonPhrase(status)}` : String((failure as Error)?.message ?? failure);
       shared.logger?.warn?.(`Vault request ${method} ${withoutQuery(path)} failed (${cause}); retry ${attempt + 1} of ${shared.retryMax} in ${delayMs} ms.`,
         { [LogKeys.eventId]: 1, [LogKeys.eventName]: 'VaultRequestRetried' });
-      await delay(delayMs, deadline.signal);
+      if (shared.closed) throw closed();
+      try {
+        await delay(delayMs, waitSignal);
+      } catch (error) {
+        if (shared.closed) throw closed();
+        throw error;
+      }
     }
   }
 

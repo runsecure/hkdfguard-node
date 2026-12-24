@@ -1,9 +1,9 @@
 import { isUtf8 } from 'node:buffer';
 import { randomBytes } from 'node:crypto';
 import { constants, type Stats } from 'node:fs';
-import { copyFile, link, lstat, mkdir, open, readdir, realpath, rename, unlink, type FileHandle } from 'node:fs/promises';
+import { copyFile, link, lstat, mkdir, open, readdir, readlink, rename, unlink, type FileHandle } from 'node:fs/promises';
 import { EOL } from 'node:os';
-import { basename, dirname, join, parse, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
 import type { Writable } from 'node:stream';
 import {
   ClosedError, HkdfGuardError, InvalidArgumentError, wipe,
@@ -529,6 +529,9 @@ function ambiguousFileNameReason(secretName: string, name: string, key: string |
   return undefined;
 }
 
+/** The most symbolic links a folder's path may lead through, as securefile's resolveTrusted allows. */
+const MAX_SYMBOLIC_LINKS = 40;
+
 // Lower-cases ASCII letters only: String.toLowerCase would also fold some non-ASCII letters into ASCII
 // ones (the Kelvin sign into 'k'), matching an entry no ASCII-case-insensitive filesystem would.
 function asciiLower(s: string): string {
@@ -545,8 +548,9 @@ function asciiLower(s: string): string {
 // folder away and put another in its place. They are walked from the root down without following
 // links (security review L22): a symbolic link on the path must belong to root or this account -
 // another account's could be re-pointed once checked, even in a sticky folder such as /tmp, where it
-// can always change its own entries - and the folders it leads to are checked in turn. A missing
-// folder is created only once the one above it has passed.
+// can always change its own entries - and it is followed one hop at a time, the walk going on through
+// its target name by name, so the folders and links it leads to are checked in turn (at most
+// MAX_SYMBOLIC_LINKS links). A missing folder is created only once the one above it has passed.
 async function prepareFolder(folder: string): Promise<void> {
   const account = process.platform === 'win32' ? undefined : process.geteuid?.();
   if (account === undefined) {
@@ -558,15 +562,27 @@ async function prepareFolder(folder: string): Promise<void> {
   }
   const full = resolve(folder);
   const { root } = parse(full);
-  const names = full.slice(root.length).split(sep).filter((name) => name !== '');
+  const namesOf = (path: string) => path.split(sep).filter((name) => name !== '' && name !== '.');
+  // The names still to walk, in order: the path's own, with a link's target put in its place when
+  // one is met. `last` marks the folder's own name, which mustn't be a link.
+  const pending = namesOf(full.slice(root.length)).map((name, index, all) => ({ name, last: index === all.length - 1, ofPath: true }));
   checkFolderStatus(root, await lstat(root), account);
-  // `real` is where the walk is, with every link so far resolved; `given` the same place as the path
-  // spells it, for messages.
+  // `real` is where the walk is: every folder in it checked, none a link. `spelled` is the path as
+  // given, up to the last of its own names walked: messages name that, or for a name from a link's
+  // target, where the walk is.
   let real = root;
-  let given = root;
-  for (const [index, name] of names.entries()) {
+  let spelled = root;
+  let links = 0;
+  while (pending.length > 0) {
+    const { name, last, ofPath } = pending.shift()!;
+    if (name === '..') {
+      // Only a link's target holds one (resolve removed the path's own): up to a folder already checked.
+      real = dirname(real);
+      continue;
+    }
     const path = join(real, name);
-    given = join(given, name);
+    if (ofPath) spelled = join(spelled, name);
+    const given = ofPath ? spelled : path;
     let status = await lstatIfAny(path);
     if (status === undefined) {
       await mkdir(path, { mode: SECRET_FOLDER_MODE }).catch((error: NodeJS.ErrnoException) => {
@@ -575,31 +591,28 @@ async function prepareFolder(folder: string): Promise<void> {
       status = await lstat(path);
     }
     if (status.isSymbolicLink()) {
-      if (index === names.length - 1) throw new InvalidArgumentError(`'${folder}' is a symbolic link: secrets are written only to a folder itself.`);
+      if (last) throw new InvalidArgumentError(`'${folder}' is a symbolic link: secrets are written only to a folder itself.`);
       if (status.uid !== account && status.uid !== 0) {
         throw new InvalidArgumentError(`'${given}' is a symbolic link another account owns (user id ${status.uid}), which could point it elsewhere once `
           + 'checked: secrets are written only through links this account or root owns.');
       }
-      real = await realpath(path);
-      await checkRealFolders(real, account);
+      if (++links > MAX_SYMBOLIC_LINKS) {
+        throw new InvalidArgumentError(`'${folder}' leads through more than ${MAX_SYMBOLIC_LINKS} symbolic links (ELOOP).`);
+      }
+      // Followed one hop, and the walk goes on through its target name by name, so a link inside the
+      // target is held to the same rule - realpath would have followed it unchecked (security review R1).
+      const target = await readlink(path);
+      if (isAbsolute(target)) {
+        real = parse(target).root;
+        checkFolderStatus(real, await lstat(real), account);
+      }
+      const targetNames = namesOf(isAbsolute(target) ? target.slice(parse(target).root.length) : target);
+      pending.unshift(...targetNames.map((targetName) => ({ name: targetName, last: false, ofPath: false })));
       continue;
     }
-    if (!status.isDirectory()) throw new InvalidArgumentError(`'${index === names.length - 1 ? folder : given}' isn't a folder.`);
+    if (!status.isDirectory()) throw new InvalidArgumentError(`'${last ? folder : given}' isn't a folder.`);
     checkFolderStatus(given, status, account);
     real = path;
-  }
-}
-
-// Checks every folder of `real` - a path with its links resolved - from the root down, none a link.
-async function checkRealFolders(real: string, account: number): Promise<void> {
-  const { root } = parse(real);
-  let path = root;
-  checkFolderStatus(path, await lstat(path), account);
-  for (const name of real.slice(root.length).split(sep).filter((part) => part !== '')) {
-    path = join(path, name);
-    const status = await lstat(path);
-    if (status.isSymbolicLink() || !status.isDirectory()) throw new InvalidArgumentError(`'${path}' changed while it was checked.`);
-    checkFolderStatus(path, status, account);
   }
 }
 
