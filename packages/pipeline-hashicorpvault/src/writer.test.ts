@@ -187,7 +187,7 @@ describe('HashiCorpVaultSecretPipelineWriter', () => {
     assert.deepEqual(f.vault.unexpectedRequests, []);
   });
 
-  it('reports a deleted latest version, or a body without data, missing', async (t) => {
+  it('reports a deleted latest version, or metadata without data, missing', async (t) => {
     const f = await fixture(t);
     f.vault.deleted.add('gone');
     const writer = f.create(['gone']);
@@ -196,6 +196,20 @@ describe('HashiCorpVaultSecretPipelineWriter', () => {
     f.vault.answer = { status: 200, body: '{"data":{"metadata":{"version":3}}}' };
     await assert.rejects(writer.pullSecrets(), (error: unknown) => error instanceof SecretsNotFoundError && error.message.includes('gone'));
   });
+
+  for (const [kvVersion, body, missing] of [
+    [VaultKvVersion.v2, '{}', 'data.metadata'], [VaultKvVersion.v2, '{"data":null}', 'data.metadata'],
+    [VaultKvVersion.v2, '{"data":{"data":{"value":"proxied"}}}', 'data.metadata'],
+    [VaultKvVersion.v1, '{}', 'data'], [VaultKvVersion.v1, '{"data":null}', 'data'],
+  ] as const) {
+    it(`refuses a KV version ${kvVersion} 200 without Vault's data: ${body}`, async (t) => {
+      const f = await fixture(t);
+      const vault = await FakeVault.start(t, 'secret', kvVersion);
+      vault.answer = { status: 200, body };
+      await assert.rejects(f.create(['item'], { kvVersion }, vault).pullSecrets(), (error: unknown) =>
+        error instanceof InvalidSecretDataError && error.message === `Vault's response has no '${missing}' object.`);
+    });
+  }
 
   it('reads the options\' default key', async (t) => {
     const f = await fixture(t);
@@ -259,7 +273,7 @@ describe('HashiCorpVaultSecretPipelineWriter', () => {
     assert.deepEqual(f.vault.reads, ['item', 'item']);
   });
 
-  for (const body of ['[]', '', '{"data":', '{"data":{"data":{"value":"a\\x"}}}']) {
+  for (const body of ['[]', '', '{"data":', '{"data":{"data":{"value":"a\\x"},"metadata":{}}}']) {
     it(`refuses a success that isn't Vault's JSON: ${JSON.stringify(body)}`, async (t) => {
       const f = await fixture(t);
       f.vault.answer = { status: 200, body };

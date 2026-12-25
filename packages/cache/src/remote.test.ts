@@ -569,6 +569,7 @@ describe('RemoteSecretCache: telemetry', () => {
 
       // The secret's own spelling, not its escaped entry name.
       assert.ok(withEventId(1).some((e) => e.level === 'debug' && e.message === 'hkdfguard.cache.populate completed for prod/Item.'));
+      assert.ok(!withEventId(1).some((e) => e.message.includes('other'))); // a fetch that failed didn't complete
       const failures = withEventId(2);
       assert.equal(failures.length, 1);
       assert.equal(failures[0]!.message, 'hkdfguard.cache.populate failed.');

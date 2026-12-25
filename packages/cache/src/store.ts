@@ -1,7 +1,9 @@
 import {
   aeadMaxPlaintextLength, cacheAad, cacheMatchKey, HkdfGuardError, wipe, type KeyRing, type KeyTrackingValue,
 } from '@runsecure/hkdfguard-abstractions';
-import { AttributeNames, HkdfGuardTelemetry, loggedNames, SpanNames } from '@runsecure/hkdfguard-diagnostics';
+import {
+  AttributeNames, CacheMetrics, HkdfGuardLog, HkdfGuardTelemetry, loggedNames, Results, SpanNames, type Logger,
+} from '@runsecure/hkdfguard-diagnostics';
 
 /** An attempt to cache an empty value: decrypt reports a missing name as 0 bytes, so it would be indistinguishable from none. */
 export class EmptyValueError extends HkdfGuardError {
@@ -39,6 +41,7 @@ export class Store {
   constructor(
     private readonly ring: KeyRing,
     private readonly source?: CacheSource,
+    private readonly logger?: Logger,
   ) {}
 
   /** Encrypts `plaintext` bound to `name` under the current key; `plaintext` is zeroed whatever happens. */
@@ -89,8 +92,24 @@ export class Store {
    * Decrypts `name`'s value into `result`, returning 0 if none is stored. The ciphertext is
    * authenticated against `name`'s AAD, so a value stored under another name fails with
    * AuthenticationFailedError.
+   *
+   * Each call is counted in CacheMetrics.operations as success, not_found or error. A failure to
+   * decrypt a stored entry is logged; a failure to fetch a missing name is its fetch's to log.
    */
-  decrypt(name: string, result: Uint8Array, signal?: AbortSignal): Promise<number> {
+  async decrypt(name: string, result: Uint8Array, signal?: AbortSignal): Promise<number> {
+    let outcome: string = Results.error;
+    try {
+      const written = await this.#decrypt(name, result, signal);
+      outcome = written === 0 ? Results.notFound : Results.success;
+      return written;
+    } finally {
+      try {
+        CacheMetrics.operations.add(1, { [AttributeNames.operationName]: SpanNames.cache.decrypt, [AttributeNames.result]: outcome });
+      } catch { /* the application's meter: it mustn't fail a decrypt that has written its plaintext */ }
+    }
+  }
+
+  #decrypt(name: string, result: Uint8Array, signal: AbortSignal | undefined): Promise<number> {
     const telemetry = HkdfGuardTelemetry.root;
     return telemetry.withSpan(SpanNames.cache.decrypt, async (span) => {
       telemetry.logSensitiveOperation(span, SpanNames.cache.decrypt, { [AttributeNames.name]: name });
@@ -101,7 +120,15 @@ export class Store {
         const entry = await this.lookup(name, signal);
         if (entry === undefined) return 0;
         if (attempt === 0 && this.#expire(cacheMatchKey(name), entry)) continue;
-        return this.ring.get(entry.keyVersion).decrypt(entry.value, result, cacheAad(name));
+        try {
+          return this.ring.get(entry.keyVersion).decrypt(entry.value, result, cacheAad(name));
+        } catch (error) {
+          // Redacted by the Cache component's setting, as its other failures are.
+          try {
+            HkdfGuardLog.operationFailed(this.logger, SpanNames.cache.decrypt, HkdfGuardTelemetry.cache.loggedError(error, ...this.namesIn(name)));
+          } catch { /* the application's logger: the decrypt's own error stands */ }
+          throw error;
+        }
       }
     }, () => this.namesIn(name));
   }

@@ -9,7 +9,7 @@ import { Store, type CacheSource } from './store.js';
 
 /** Options for a {@link ProtectedCache}. */
 export interface ProtectedCacheOptions {
-  /** Receives each failed operation, and - while sensitive logging is enabled - each successful one. */
+  /** Receives each failed operation, and - while sensitive logging is enabled - each value added, once it is stored. */
   logger?: Logger;
   /** Consulted when a name asked for isn't stored yet. */
   source?: CacheSource;
@@ -42,7 +42,7 @@ export class ProtectedCache implements ProtectedCacheContract {
   readonly #onRotated = (): void => this.#reEncryptAfterRotation();
 
   constructor(ring: KeyRing, options: ProtectedCacheOptions = {}) {
-    this.#store = new Store(ring, options.source);
+    this.#store = new Store(ring, options.source, options.logger);
     this.#logger = options.logger;
     ring.addRotationCallback?.(this.#onRotated);
   }
@@ -93,7 +93,6 @@ export class ProtectedCache implements ProtectedCacheContract {
       telemetry.withSpan(operation, (span) => {
         if (telemetry.enableSensitiveLogging) {
           telemetry.logSensitiveOperation(span, operation, { [AttributeNames.name]: name, [AttributeNames.plaintextLength]: plaintext.length });
-          HkdfGuardLog.sensitiveOperationLogged(this.#logger, operation, name);
         }
         put(cacheMatchKey(name), this.#store.encrypt(name, plaintext));
       }, () => [name]);
@@ -105,6 +104,10 @@ export class ProtectedCache implements ProtectedCacheContract {
       // Zeroed on every path, not only once encrypted: a name that isn't one fails before the store sees the plaintext.
       if (plaintext instanceof Uint8Array) wipe(plaintext);
       CacheMetrics.operations.add(1, { [AttributeNames.operationName]: operation, [AttributeNames.result]: result });
+    }
+    // Only now: a record that says "completed" must not precede the outcome.
+    if (telemetry.enableSensitiveLogging) {
+      try { HkdfGuardLog.sensitiveOperationLogged(this.#logger, operation, name); } catch { /* the application's logger: the value is stored */ }
     }
   }
 
@@ -132,8 +135,9 @@ export class ProtectedCache implements ProtectedCacheContract {
 export class ReadOnlyProtectedCache implements ProtectedReadOnlyCache {
   readonly #store: Store;
 
-  constructor(ring: KeyRing, source: CacheSource) {
-    this.#store = new Store(ring, source);
+  /** @param options `logger` receives each failure to decrypt a stored value */
+  constructor(ring: KeyRing, source: CacheSource, options: Pick<ProtectedCacheOptions, 'logger'> = {}) {
+    this.#store = new Store(ring, source, options.logger);
   }
 
   decrypt(name: string, result: Uint8Array, signal?: AbortSignal): Promise<number> {

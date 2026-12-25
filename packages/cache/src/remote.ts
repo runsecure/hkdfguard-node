@@ -92,7 +92,7 @@ export abstract class RemoteSecretCache implements ProtectedReadOnlyCache, NameD
       throw new TypeError('matching must be a SecretNameMatching.');
     }
     this.#store = new RemoteStore(ring, (secretEntryName, signal) => this.#populate(secretEntryName, signal),
-      (entry) => this.#namesIn(entry));
+      (entry) => this.#namesIn(entry), logger);
     this.#matching = matching;
     this.#logger = logger;
   }
@@ -195,13 +195,14 @@ export abstract class RemoteSecretCache implements ProtectedReadOnlyCache, NameD
     return telemetry.withSpan(SpanNames.cache.populate, async (span) => {
       if (telemetry.enableSensitiveLogging) {
         telemetry.logSensitiveOperation(span, SpanNames.cache.populate, { [AttributeNames.name]: name });
-        HkdfGuardLog.sensitiveOperationLogged(this.#logger, SpanNames.cache.populate, name);
       }
 
       const sink = createSink(this.#store, secretEntryName);
       try {
         await this.fetch(name, sink, signal);
         const values = closeSink(sink);
+        // Only once the fetch has returned: a record that says "completed" must not precede the outcome.
+        if (telemetry.enableSensitiveLogging) HkdfGuardLog.sensitiveOperationLogged(this.#logger, SpanNames.cache.populate, name);
         if (values.size === 0) {
           recordOperation(Results.notFound);
           return false;
@@ -241,8 +242,8 @@ class RemoteStore extends Store {
   readonly #run: (secretEntryName: string, signal: AbortSignal | undefined) => Promise<boolean>;
 
   constructor(ring: KeyRing, run: (secretEntryName: string, signal: AbortSignal | undefined) => Promise<boolean>,
-    names: (entry: string) => readonly string[]) {
-    super(ring);
+    names: (entry: string) => readonly string[], logger: Logger | undefined) {
+    super(ring, undefined, logger);
     this.#run = run;
     this.#names = names;
   }

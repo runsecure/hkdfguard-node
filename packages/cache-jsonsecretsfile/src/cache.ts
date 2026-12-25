@@ -224,12 +224,16 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
     return telemetry.withSpan(SpanNames.cache.populate, async (span) => {
       if (telemetry.enableSensitiveLogging) {
         telemetry.logSensitiveOperation(span, SpanNames.cache.populate, { [AttributeNames.name]: this.filePath });
-        HkdfGuardLog.sensitiveOperationLogged(this.#logger, SpanNames.cache.populate, this.filePath);
       }
 
+      // Called only at an outcome that isn't a failure: a record that says "completed" must not precede it.
+      const completed = (): void => {
+        if (telemetry.enableSensitiveLogging) HkdfGuardLog.sensitiveOperationLogged(this.#logger, SpanNames.cache.populate, this.filePath);
+      };
       try {
         const contents = await this.#read();
         if (contents === undefined) {
+          completed();
           recordOperation(Results.notFound);
           return undefined;
         }
@@ -239,6 +243,7 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
           this.#membersRead = [name];
           this.#authenticate(name, value);
         }
+        completed();
         recordOperation(Results.success);
         return this.#values = values;
       } catch (error) {

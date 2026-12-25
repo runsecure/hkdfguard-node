@@ -531,6 +531,7 @@ describe('JsonSecretsFileReadOnlyCache: telemetry', () => {
         assert.equal(points.get(key), count, result);
       }
 
+      assert.equal(withEventId(1).length, 3); // none for the load that failed
       const failures = withEventId(2);
       assert.equal(failures.length, 1);
       assert.equal(failures[0]!.message, 'hkdfguard.cache.populate failed.');

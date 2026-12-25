@@ -27,7 +27,8 @@ import { VaultKvVersion, type HashiCorpVaultSecretCacheOptions } from './options
  * deleted or destroyed, or that has no such key, or whose value there is empty or isn't cached, is
  * reported missing. Any other answer (403 for a token that is invalid or not allowed to read the
  * path, a 404 naming an error such as a mount that doesn't exist, a redirect, Vault sealed) rejects
- * with a {@link VaultRequestError} carrying Vault's status and errors. A request that fails
+ * with a {@link VaultRequestError} carrying Vault's status and errors; a 200 without the data object
+ * Vault always sends (a proxy's JSON, say) with an InvalidSecretDataError. A request that fails
  * transiently - no answer, a connection lost mid-response, a timed-out attempt, 429 or a 5xx other
  * than 501 - is first retried {@link HashiCorpVaultSecretCacheOptions.retryCount} times (3-10),
  * waiting {@link HashiCorpVaultSecretCacheOptions.retryDelayMs} and doubling, up to 10 seconds, plus
@@ -77,6 +78,8 @@ export class HashiCorpVaultSecretCache extends RemoteSecretCache {
   readonly #connector: VaultConnector;
   readonly #readBase: string;
   readonly #dataPath: readonly string[];
+  // The object every success response from Vault holds, for the KV version read.
+  readonly #envelopePath: readonly string[];
   readonly #defaultKey: string;
   readonly #namespace: string | undefined;
   readonly #timeoutMs: number;
@@ -134,9 +137,11 @@ export class HashiCorpVaultSecretCache extends RemoteSecretCache {
     if (settings.kvVersion === VaultKvVersion.v2) {
       this.#readBase = `${api.base}${settings.mountPath}/data/`;
       this.#dataPath = ['data', 'data'];
+      this.#envelopePath = ['data', 'metadata'];
     } else {
       this.#readBase = `${api.base}${settings.mountPath}/`;
       this.#dataPath = ['data'];
+      this.#envelopePath = ['data'];
     }
   }
 
@@ -196,7 +201,10 @@ export class HashiCorpVaultSecretCache extends RemoteSecretCache {
 
   async #readResponse(path: string, status: number, body: AsyncIterable<Uint8Array>, sink: SecretValueSink, signal: AbortSignal): Promise<void> {
     if (status >= 200 && status < 300) {
-      await SecretJsonBody.captureKeysAsync(body, sink, this.#dataPath, signal);
+      // Vault answers 200 only with its envelope: a data object, which for KV version 2 holds the
+      // secret's metadata. A body without it ({}, {"data":null}, a proxy's own JSON) is an error, not a
+      // secret without keys, so a collection doesn't go on to its next source.
+      await SecretJsonBody.captureKeysAsync(body, sink, this.#dataPath, signal, this.#envelopePath);
       return;
     }
 

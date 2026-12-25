@@ -568,6 +568,23 @@ unchanged; the repository's compatibility corpora check it.
   `ComponentTelemetry.loggedError` and `loggedNames` do the same for a cache of your own.
 - **A mismatched answer isn't quoted.** When AWS, Azure or Google answers for another secret, the
   error says so without the name the store sent.
+- **Every decrypt is counted.** `ProtectedCache`, `ReadOnlyProtectedCache` and every remote cache add
+  each `decrypt` to `hkdfguard.cache.operations`, with the operation `hkdfguard.cache.decrypt` and the
+  result `success`, `not_found` or `error`. A stored value that fails to decrypt is also logged as
+  event 2, `OperationFailed`. Dashboards that sum this metric without filtering by
+  `hkdfguard.operation.name` will rise. As in the Go port.
+- **"Completed" is logged only once it is true.** Event 1, `SensitiveOperationLogged`, was written
+  before the operation ran, so a failed one had it too. It now follows a value stored, or a fetch or
+  file read that returned, and never a failure.
+
+### Vault answers
+
+- **A 200 without Vault's data is an error.** `HashiCorpVaultSecretCache` and
+  `HashiCorpVaultSecretPipelineWriter` read such a body (`{}`, `{"data":null}`, a proxy's own JSON) as a
+  missing secret, so a `ProtectedCacheCollection` could answer with a later source's value. They now
+  reject with `InvalidSecretDataError` unless it has a `data` object, holding a `metadata` object for KV
+  version 2. A deleted version is still missing. `SecretJsonBody.captureKeys` and `captureKeysAsync`
+  take the object to require as an optional last argument.
 
 ### Vault tokens
 

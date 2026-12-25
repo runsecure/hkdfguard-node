@@ -83,18 +83,22 @@ export class SecretJsonBody {
    * {"data":{"data":{"username":"...","password":"..."}}}. A path that leads to no object hands
    * nothing over.
    * @param body the whole body; read in place and left as it is
-   * @throws TypeError body or sink is missing, or objectPath isn't an array
-   * @throws InvalidArgumentError a name in objectPath is missing or empty
+   * @param requiredObject the property names leading to an object every success response from the real
+   *   store holds, such as ["data", "metadata"] for Vault's KV version 2: a body without it is refused
+   *   rather than read as a secret with no keys. Omitted, nothing is required.
+   * @throws TypeError body or sink is missing, or objectPath or requiredObject isn't an array
+   * @throws InvalidArgumentError a name in objectPath or requiredObject is missing or empty
    * @throws InvalidSecretDataError body isn't a JSON object, or is {@link MAX_BODY_LENGTH} bytes or
-   *   more; or the object holds a member name more than once
+   *   more; the object holds a member name more than once; or there is no object at requiredObject
    */
-  static captureKeys(body: Uint8Array, sink: SecretValueSink, objectPath: readonly string[]): void {
+  static captureKeys(body: Uint8Array, sink: SecretValueSink, objectPath: readonly string[], requiredObject?: readonly string[]): void {
     const path = checkArguments(body, sink, objectPath);
+    const required = checkRequired(requiredObject);
     if (!(body instanceof Uint8Array)) throw new TypeError('body must be a Uint8Array; use captureKeysAsync for a stream.');
     if (body.length >= SecretJsonBody.MAX_BODY_LENGTH) {
       throw new InvalidSecretDataError(`The response body is ${SecretJsonBody.MAX_BODY_LENGTH} bytes or more.`);
     }
-    parse(body, body.length, path, newTarget(undefined, undefined, sink));
+    parse(body, body.length, path, newTarget(undefined, undefined, sink, required));
   }
 
   /**
@@ -102,9 +106,12 @@ export class SecretJsonBody {
    * not closed - into a buffer of the library's own, which is zeroed before this settles.
    * @throws as for {@link captureKeys}; a stream yielding anything but Uint8Array chunks is a TypeError
    */
-  static async captureKeysAsync(body: ResponseBody, sink: SecretValueSink, objectPath: readonly string[], signal?: AbortSignal): Promise<void> {
+  static async captureKeysAsync(
+    body: ResponseBody, sink: SecretValueSink, objectPath: readonly string[], signal?: AbortSignal, requiredObject?: readonly string[],
+  ): Promise<void> {
     const path = checkArguments(body, sink, objectPath);
-    await readAndParse(body, path, newTarget(undefined, undefined, sink), signal);
+    const required = checkRequired(requiredObject);
+    await readAndParse(body, path, newTarget(undefined, undefined, sink, required), signal);
   }
 }
 
@@ -116,11 +123,14 @@ interface Target {
   readonly sink: SecretValueSink;
   readonly secrets: [start: number, end: number][];
   readonly keys: Set<string>;
+  readonly requiredObject: readonly string[] | undefined;
   handedOver: boolean;
 }
 
-function newTarget(textProperty: string | undefined, base64Property: string | undefined, sink: SecretValueSink): Target {
-  return { textProperty, base64Property, sink, secrets: [], keys: new Set(), handedOver: false };
+function newTarget(
+  textProperty: string | undefined, base64Property: string | undefined, sink: SecretValueSink, requiredObject?: readonly string[],
+): Target {
+  return { textProperty, base64Property, sink, secrets: [], keys: new Set(), requiredObject, handedOver: false };
 }
 
 function textTarget(sink: SecretValueSink, textProperty: string, options: SecretJsonCaptureOptions): Target {
@@ -131,11 +141,19 @@ function textTarget(sink: SecretValueSink, textProperty: string, options: Secret
 function checkArguments(body: unknown, sink: unknown, objectPath: readonly string[]): readonly string[] {
   if (body === undefined || body === null) throw new TypeError('body must not be undefined.');
   if (!(sink instanceof SecretValueSink)) throw new TypeError('sink must be a SecretValueSink.');
-  if (!Array.isArray(objectPath)) throw new TypeError('objectPath must be an array of property names.');
-  for (const name of objectPath) {
+  return checkPath(objectPath, 'objectPath');
+}
+
+function checkRequired(requiredObject: readonly string[] | undefined): readonly string[] | undefined {
+  return requiredObject === undefined ? undefined : checkPath(requiredObject, 'requiredObject');
+}
+
+function checkPath(path: readonly string[], parameter: string): readonly string[] {
+  if (!Array.isArray(path)) throw new TypeError(`${parameter} must be an array of property names.`);
+  for (const name of path) {
     if (typeof name !== 'string' || name.length === 0) throw new InvalidArgumentError('A property name in the path is undefined or empty.');
   }
-  return [...objectPath];
+  return [...path];
 }
 
 async function readAndParse(body: ResponseBody, path: readonly string[], target: Target, signal: AbortSignal | undefined): Promise<Uint8Array> {
@@ -152,6 +170,9 @@ function parse(json: Uint8Array, length: number, path: readonly string[], target
   const reader = new JsonReader(json, length);
   try {
     if (!reader.read() || reader.token() !== JsonToken.StartObject) throw new InvalidSecretDataError("The response body isn't a JSON object.");
+    if (target.requiredObject !== undefined && !hasObject(json, length, target.requiredObject)) {
+      throw new InvalidSecretDataError(`The response body has no '${target.requiredObject.join('.')}' object.`);
+    }
     readObject(reader, path, target);
   } catch (error) {
     // Never chained, and never quoting the byte rejected, which may be in the secret.
@@ -161,6 +182,23 @@ function parse(json: Uint8Array, length: number, path: readonly string[], target
     throw error;
   }
   return target.textProperty === undefined ? new Uint8Array(0) : redact(json.subarray(0, length), target.secrets);
+}
+
+// Whether the JSON object in json[0, length) holds an object at path's property names. Reads no values.
+function hasObject(json: Uint8Array, length: number, path: readonly string[]): boolean {
+  const reader = new JsonReader(json, length);
+  reader.read();
+  for (const name of path) {
+    let found = false;
+    while (!found && reader.read() && reader.token() === JsonToken.PropertyName) {
+      const isNext = reader.valueTextEquals(name);
+      reader.read();
+      if (isNext && reader.token() === JsonToken.StartObject) found = true;
+      else reader.skip();
+    }
+    if (!found) return false;
+  }
+  return true;
 }
 
 // Reads the properties of the object reader is at the start of, descending path; returns with

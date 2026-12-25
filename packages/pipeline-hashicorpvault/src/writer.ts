@@ -28,7 +28,8 @@ const DEFAULT_KEY = 'value';
  * or destroyed, or that has no such key, or whose value there is empty or isn't a value, is missing.
  * Any other answer (403, a 404 naming an error such as a mount that doesn't exist, a redirect, Vault
  * sealed) rejects with a VaultRequestError carrying Vault's status and errors; a response that isn't
- * Vault's JSON, or holds a key twice, with InvalidSecretDataError. A request that fails transiently
+ * Vault's JSON - a 200 without the data object Vault always sends included - or holds a key twice,
+ * with InvalidSecretDataError. A request that fails transiently
  * is retried as {@link HashiCorpVaultPipelineOptions} says, as every HkdfGuard Vault integration
  * retries.
  *
@@ -51,6 +52,8 @@ export class HashiCorpVaultSecretPipelineWriter extends SecretPipelineWriter {
   readonly #connector: VaultConnector;
   readonly #readBase: string;
   readonly #dataPath: readonly string[];
+  // The object every success response from Vault holds, for the KV version read.
+  readonly #envelopePath: readonly string[];
   readonly #namespace: string | undefined;
   readonly #timeoutMs: number;
   readonly #retryCount: number;
@@ -108,9 +111,11 @@ export class HashiCorpVaultSecretPipelineWriter extends SecretPipelineWriter {
     if (kvVersion === VaultKvVersion.v2) {
       this.#readBase = `${api.base}${settings.mountPath}/data/`;
       this.#dataPath = ['data', 'data'];
+      this.#envelopePath = ['data', 'metadata'];
     } else {
       this.#readBase = `${api.base}${settings.mountPath}/`;
       this.#dataPath = ['data'];
+      this.#envelopePath = ['data'];
     }
     // Last: it may build an agent, which nothing would close if a check above failed.
     this.#connector = new VaultConnector(api, options.agent, options.tls);
@@ -200,6 +205,12 @@ export class HashiCorpVaultSecretPipelineWriter extends SecretPipelineWriter {
     const reader = new JsonReader(json, length);
     try {
       if (!SecretPipelineWriter.startsObject(reader)) throw new InvalidSecretDataError("Vault's response isn't a JSON object.");
+      // Without its envelope the body isn't Vault's answer - not a secret without keys.
+      const envelope = new JsonReader(json, length);
+      envelope.read();
+      if (!moveToObject(envelope, this.#envelopePath)) {
+        throw new InvalidSecretDataError(`Vault's response has no '${this.#envelopePath.join('.')}' object.`);
+      }
       if (moveToObject(reader, this.#dataPath)) this.protectKeysAt(reader, requests, values);
       return values;
     } catch (error) {

@@ -1,9 +1,9 @@
 import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
 import { cacheAad, InvalidArgumentError, type ProtectedReadOnlyCache } from '@runsecure/hkdfguard-abstractions';
-import { AttributeNames, HkdfGuardTelemetry, SpanNames } from '@runsecure/hkdfguard-diagnostics';
+import { AttributeNames, HkdfGuardTelemetry, MetricNames, SpanNames } from '@runsecure/hkdfguard-diagnostics';
 import type { KeyRing } from '@runsecure/hkdfguard-dek';
-import { RecordingKey, useSpanRecorder } from '@runsecure/hkdfguard-test-support';
+import { RecordingKey, useMetricRecorder, useSpanRecorder } from '@runsecure/hkdfguard-test-support';
 import { decryptText, FakeRemoteSecretCache, newCache, newRing, PlainSource, SettingsProvider, text } from './cache.test-support.js';
 import {
   ConfigurationItemTokenBase, ConfigurationKeyError, ConfigurationKeyErrorCode, DefaultToken, DestinationTooSmallError,
@@ -33,6 +33,19 @@ describe('ResolvingProtectedCacheCollection', () => {
     // Read and resolved once; every later lookup decrypts the cached result.
     assert.equal(source.decryptCount('conn'), 1);
     assert.equal(source.decryptCount('password'), 1);
+  });
+
+  it('leaves its own lookups out of the cache operations metric', async () => {
+    const metrics = useMetricRecorder();
+    try {
+      const { collection } = create(); // over a source that counts nothing itself
+      assert.equal(await decryptText(collection, 'conn'), CONN);
+      assert.equal(await decryptText(collection, 'conn'), CONN);
+      assert.equal(await collection.decrypt('absent', new Uint8Array(16)), 0);
+      assert.deepEqual([...(await metrics.collect()).keys()].filter((key) => key.includes(MetricNames.cacheOperations)), []);
+    } finally {
+      await metrics.dispose();
+    }
   });
 
   it('resolves a template on a first decrypt, without sizing first', async () => {

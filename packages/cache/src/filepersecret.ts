@@ -180,18 +180,23 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
     return telemetry.withSpan(SpanNames.cache.populate, async (span) => {
       if (telemetry.enableSensitiveLogging) {
         telemetry.logSensitiveOperation(span, SpanNames.cache.populate, { [AttributeNames.name]: name });
-        HkdfGuardLog.sensitiveOperationLogged(this.#logger, SpanNames.cache.populate, name);
       }
 
+      // Called only at an outcome that isn't a failure: a record that says "completed" must not precede it.
+      const completed = (): void => {
+        if (telemetry.enableSensitiveLogging) HkdfGuardLog.sensitiveOperationLogged(this.#logger, SpanNames.cache.populate, name);
+      };
       try {
         const encrypted = await this.#read(name, signal);
         if (encrypted === undefined) {
+          completed();
           recordOperation(Results.notFound);
           return undefined;
         }
 
         const value = this.#formatProvider.parse(encrypted);
         this.#authenticate(name, value);
+        completed();
         recordOperation(Results.success);
         const stored = this.#values.get(name);
         if (stored !== undefined) return stored;

@@ -456,6 +456,7 @@ describe('FilePerSecretCache: telemetry', () => {
         assert.equal(points.get(key), count, result);
       }
 
+      assert.ok(!withEventId(1).some((e) => e.message.includes('failing')));
       const failures = withEventId(2);
       assert.equal(failures.length, 1);
       assert.equal(failures[0]!.message, 'hkdfguard.cache.populate failed.');

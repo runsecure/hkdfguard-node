@@ -330,7 +330,8 @@ describe('telemetry', () => {
       cache.add('item', utf8('value'));
       assert.throws(() => cache.add('item', utf8('duplicate')));
       assert.throws(() => cache.addOrUpdate('empty', new Uint8Array(0)));
-      assert.equal(withEventId(1).length, 3);
+      // Only what succeeded is logged as completed.
+      assert.deepEqual(withEventId(1).map((e) => e.message), ['hkdfguard.cache.add completed for item.']);
       assert.equal(withEventId(2).length, 2);
       assert.equal(withEventId(2)[0]!.message, 'hkdfguard.cache.add failed.');
       assert.equal(await get(cache, 'item'), 'value');
@@ -352,6 +353,36 @@ describe('telemetry', () => {
       assert.equal(count('hkdfguard.cache.add', 'success'), 1);
       assert.equal(count('hkdfguard.cache.add', 'error'), 1);
       assert.equal(count('hkdfguard.cache.add_or_update', 'success'), 1);
+    } finally {
+      await recorder.dispose();
+    }
+  });
+
+  it('counts each decrypt as success, not_found or error, and logs only a stored value that fails', async () => {
+    const recorder = useMetricRecorder();
+    try {
+      const { logger, withEventId } = capturingLogger();
+      const source = new FakeSource({ fetched: 'from the store' });
+      for (const cache of [new ProtectedCache(ringWith(1).ring, { source, logger }), new ReadOnlyProtectedCache(ringWith(1).ring, source, { logger })]) {
+        assert.equal(await get(cache, 'fetched'), 'from the store');
+        assert.equal(await cache.decrypt('missing', new Uint8Array(8)), 0);
+        source.error = new Error('store unreachable');
+        await assert.rejects(cache.decrypt('failing', new Uint8Array(8)), /store unreachable/);
+        source.error = undefined;
+        assert.equal(withEventId(2).length, 0);
+      }
+
+      const cache = new ProtectedCache(ringWith(1).ring, { logger });
+      cache.add('Tampered', utf8('value'));
+      const entries = cacheEntriesForTests(cache);
+      entries.set('OTHER-NAME', entries.get('TAMPERED')!);
+      await assert.rejects(cache.decrypt('other-name', new Uint8Array(64)), AuthenticationFailedError);
+      assert.deepEqual(withEventId(2).map((e) => e.message), ['hkdfguard.cache.decrypt failed.']);
+
+      const points = await recorder.collect();
+      const count = (result: string) => points.get(
+        `HkdfGuard.Cache|${MetricNames.cacheOperations}|{operation}|hkdfguard.operation.name=hkdfguard.cache.decrypt,hkdfguard.result=${result}`);
+      assert.deepEqual(['success', 'not_found', 'error'].map(count), [2, 2, 3]);
     } finally {
       await recorder.dispose();
     }

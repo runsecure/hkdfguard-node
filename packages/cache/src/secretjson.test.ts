@@ -423,6 +423,21 @@ describe('SecretJsonBody', () => {
     });
   }
 
+  for (const [form, make] of bodyForms) {
+    it(`captureKeys refuses a body without the required object: ${form}`, async () => {
+      const read = (json: string, required: string[]) => async (sink: SecretValueSink) =>
+        SecretJsonBody.captureKeysAsync(make(utf8(json)), sink, ['data', 'data'], undefined, required);
+      for (const json of ['{}', '{"data":null}', '{"data":{}}', '{"data":{"data":{"k":"v"}}}', '{"data":{"metadata":null}}', '{"data":{"metadata":[]}}', '{"metadata":{}}']) {
+        await refused(read(json, ['data', 'metadata']));
+      }
+      const cache = new SinkCache();
+      cache.onFetch = (_name, sink) => read('{"data":{"data":{"k":"v"},"metadata":{}}}', ['data', 'metadata'])(sink);
+      assert.equal(await decryptString(cache, 'item#k'), 'v');
+      cache.onFetch = (_name, sink) => read('{"data":{"data":null,"metadata":{}}}', ['data', 'metadata'])(sink);
+      await missing(cache, 'deleted#k');
+    });
+  }
+
   it('checks its arguments', async () => {
     const cache = new SinkCache();
     cache.onFetch = async (_name, sink) => {
@@ -439,6 +454,8 @@ describe('SecretJsonBody', () => {
       assert.throws(() => SecretJsonBody.captureKeys(undefined as unknown as Uint8Array, sink, ['data']), TypeError);
       assert.throws(() => SecretJsonBody.captureKeys(body, undefined as unknown as SecretValueSink, ['data']), TypeError);
       assert.throws(() => SecretJsonBody.captureKeys(body, sink, ['']), /path/);
+      assert.throws(() => SecretJsonBody.captureKeys(body, sink, ['data'], ['']), /path/);
+      assert.throws(() => SecretJsonBody.captureKeys(body, sink, ['data'], 'data' as unknown as string[]), TypeError);
       await assert.rejects(SecretJsonBody.captureAsync(undefined as unknown as Uint8Array, sink, 'value'), TypeError);
       await assert.rejects(SecretJsonBody.captureAsync(42 as unknown as Uint8Array, sink, 'value'), TypeError);
       await assert.rejects(SecretJsonBody.captureAsync(body, sink, ''), /text property/);

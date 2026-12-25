@@ -53,6 +53,19 @@ describe('failures with sensitive logging off', () => {
     assertHidden(/db-password/i, 1);
   });
 
+  it('a stored value that fails to decrypt', async () => {
+    const ring = new KeyRing();
+    ring.add(1, new RecordingKey());
+    const cache = new ProtectedCache(ring, { logger: log.logger });
+    cache.add('Db-Password', utf8('a'));
+    const entry = cacheEntriesForTests(cache).get('DB-PASSWORD')!;
+    // Under a key version the ring never had.
+    cacheEntriesForTests(cache).set('DB-PASSWORD', { ...entry, keyVersion: 9 });
+    await assert.rejects(cache.decrypt('db-password', new Uint8Array(8)));
+    assert.equal(log.withEventId(2).length, 1);
+    assert.doesNotMatch(shown(), /db-password/i);
+  });
+
   it('a value that fails to re-encrypt', () => {
     const ring = new KeyRing();
     const key = new RecordingKey();

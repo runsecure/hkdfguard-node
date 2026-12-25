@@ -850,7 +850,8 @@ describe('HashiCorpVaultSecretCache: what Vault answers', () => {
     }
   });
 
-  for (const body of ['not json', '["value"]', '{"data":{"data":{"value":"a","value":"b"}}}', '{"data":{"data":{"k":"a","k":"b"}}}', '']) {
+  for (const body of ['not json', '["value"]', '{"data":{"data":{"value":"a","value":"b"},"metadata":{}}}',
+    '{"data":{"data":{"k":"a","k":"b"},"metadata":{}}}', '']) {
     it(`refuses a response that can't be trusted (${JSON.stringify(body)}), and doesn't retry it`, async () => {
       const vault = await startVault();
       const cache = create(vault);
@@ -860,6 +861,34 @@ describe('HashiCorpVaultSecretCache: what Vault answers', () => {
       assert.equal(vault.reads.length, 1);
     });
   }
+
+  // Vault answers 200 only with its envelope, so none of these is a missing secret.
+  for (const [kvVersion, body, missing] of [
+    [VaultKvVersion.v2, '{}', 'data.metadata'], [VaultKvVersion.v2, '{"data":null}', 'data.metadata'],
+    [VaultKvVersion.v2, '{"data":{"data":{"value":"proxied"}}}', 'data.metadata'], [VaultKvVersion.v2, '{"message":"ok"}', 'data.metadata'],
+    [VaultKvVersion.v1, '{}', 'data'], [VaultKvVersion.v1, '{"data":null}', 'data'],
+  ] as const) {
+    it(`refuses a KV version ${kvVersion} 200 without Vault's data (${body}), so a collection doesn't go on`, async () => {
+      const vault = await startVault('secret', kvVersion);
+      vault.answer = { status: 200, body };
+      let asked = 0;
+      const later = {
+        async decrypt() { asked++; return 1; },
+        async maxDecryptedLength() { asked++; return 1; },
+      };
+      const collection = new ProtectedCacheCollection(create(vault, { kvVersion }), later);
+      await assert.rejects(decryptOf(collection, 'item'), (e: unknown) =>
+        e instanceof InvalidSecretDataError && e.message.includes(`no '${missing}' object`));
+      assert.equal(asked, 0);
+      assert.equal(vault.reads.length, 1);
+    });
+  }
+
+  it('reports a 200 with metadata and null data missing', async () => {
+    const vault = await startVault();
+    vault.answer = { status: 200, body: '{"data":{"data":null,"metadata":{"version":3}}}' };
+    assert.equal(await decryptOf(create(vault), 'item'), 0);
+  });
 
   const otherAnswers: [Answer, string][] = [
     [{ status: 404, body: '{"errors":["no handler for route \\"nope/data/item\\". route entry not found."]}' }, 'no handler for route'],
