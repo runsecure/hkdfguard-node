@@ -390,7 +390,12 @@ unchanged; the repository's compatibility corpora check it.
   `allowUnencryptedHttp`, `tls.insecureSkipVerify`, `KeyFileTrust`'s lists,
   `allowUnprotectedPrivateKey` and the switches above. The option types listed above now copy the
   caller's own members to an object without a prototype, and take only a plain object, since a
-  class instance's getters are on its prototype. `VaultClient.options` has no prototype.
+  class instance's getters are on its prototype. `VaultClient.options` has no prototype. The Vault
+  secret cache and pipeline writer now connect with that copy too: they checked it, but then read
+  `tls` and `agent` from the caller's object, so a polluted `tls` could still turn off certificate
+  verification.
+- **An invalid Vault address that holds an `@` is never quoted.** For `https://admin:S3cr#tpw@vault`
+  the error showed `https://admin:S3cr`, the start of the password. It now shows nothing of it.
 - **A JSON integer is digits only.** `keyRingOptionsFromJson` took `1e3`, `1.0` and `" 60"` as
   integers, where .NET refuses them.
 - **A Vault token source that finishes late leaves no token behind.** The pipeline writer gave the
@@ -554,6 +559,28 @@ unchanged; the repository's compatibility corpora check it.
   logger to receive them. The refresh-loop events and the key file age events 11 and 12 are gone.
 - The native library writes session refreshes, suspensions and budget warnings to its own audit
   log.
+
+- **Failures don't name secrets while sensitive logging is off.** A failed cache, configuration or
+  pipeline operation is logged, and recorded on its span, with each name it could quote replaced by
+  `[redacted]`: the name looked up, a remote secret's name and key, a template's items, a member of a
+  JSON secrets file. URL and JSON spellings of a name are replaced too. The logged error is a copy
+  with the same name, message, stack and code; the error thrown is unchanged. As in the Go port.
+  `ComponentTelemetry.loggedError` and `loggedNames` do the same for a cache of your own.
+- **A mismatched answer isn't quoted.** When AWS, Azure or Google answers for another secret, the
+  error says so without the name the store sent.
+
+### Vault tokens
+
+- **A `StaticVaultToken` outlives key rotation.** Its protected form was encrypted once, so with
+  ephemeral keys it stopped decrypting when its key retired (about 48 hours with the defaults) and
+  every Vault request then failed. `HashiCorpVaultSecretCache` now has it encrypted again under each
+  new key. A `VaultClient` has no ring, so give the ring to `StaticVaultToken.protect(protector, token,
+  keyRing)` or `VaultClientOptions.fromEnvironment(protector, env, { keyRing })`, or call
+  `keepCurrent(protector, keyRing)` on a login's token.
+- **A token lookup no longer returns the token.** `auth/token/lookup` and `lookup-self` answer with the
+  token as `data.id`; `VaultClient` overwrites it with `*` before reading the response, and does the
+  same in any other response whose `data.id` is the token sent or the client's own. `readRaw` still
+  returns the body as Vault sent it.
 
 ### Upgrading from 0.9.2
 

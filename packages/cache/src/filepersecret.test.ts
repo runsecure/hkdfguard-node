@@ -1,7 +1,8 @@
 import { strict as assert } from 'node:assert';
 import { randomBytes, randomInt } from 'node:crypto';
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { inspect } from 'node:util';
 import { describe, it, type TestContext } from 'node:test';
 import { SpanStatusCode } from '@opentelemetry/api';
 import {
@@ -463,6 +464,25 @@ describe('FilePerSecretCache: telemetry', () => {
       await metrics.dispose();
       await spans.dispose();
       restore();
+    }
+  });
+
+  it("names the file in a failure's error, but in no log entry or span while sensitive logging is off", { skip: isWindows || isRoot }, async (t) => {
+    const f = fixture(t);
+    if (f === undefined) return;
+    f.write('db-password', 'value');
+    chmodSync(join(f.folder, 'db-password'), 0o666); // anyone could have written it
+    const { logger, withEventId } = capturingLogger();
+    const spans = useSpanRecorder();
+    try {
+      const cache = new FilePerSecretCache(f.folder, f.trust, f.ring, new DefaultFormatProvider(), logger);
+      await assert.rejects(cache.decrypt('db-password', new Uint8Array(16)), /db-password/);
+      assert.equal(withEventId(2).length, 1);
+      const shown = inspect([withEventId(2), spans.spans().map((s) => [s.status, s.events])], { depth: 9, showHidden: true });
+      assert.match(shown, /\[redacted\]/);
+      assert.doesNotMatch(shown, /db-password/);
+    } finally {
+      await spans.dispose();
     }
   });
 });

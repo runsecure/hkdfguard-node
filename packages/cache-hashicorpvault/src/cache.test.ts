@@ -1161,6 +1161,18 @@ describe('HashiCorpVaultSecretCache: construction', () => {
     });
   }
 
+  it("reads no option from a polluted Object.prototype: one there can't choose the TLS or the engine", () => {
+    // Each would be refused if it were read: tls isn't an object, and there is no KV version 9.
+    for (const [name, value] of [['tls', 'polluted'], ['agent', 'polluted'], ['kvVersion', 9], ['defaultKey', '']] as const) {
+      Object.defineProperty(Object.prototype, name, { value, configurable: true, writable: true });
+      try {
+        assert.doesNotThrow(() => newCache('https://vault.example.com'), name);
+      } finally {
+        delete (Object.prototype as Record<string, unknown>)[name];
+      }
+    }
+  });
+
   it('rejects a missing argument', async () => {
     const vault = await startVault();
     const ring = makeRing();
@@ -1223,6 +1235,18 @@ describe('HashiCorpVaultSecretCache: construction', () => {
 // --- StaticVaultToken --------------------------------------------------------------------------
 
 describe('StaticVaultToken', () => {
+  it('given to a cache outlives the key it was protected under', async () => {
+    const vault = await startVault();
+    vault.setData('first', { value: 'one' });
+    vault.setData('second', { value: 'two' });
+    const ring = makeRing();
+    const cache = create(vault, { ring });
+    assert.equal(await decryptString(cache, 'first'), 'one');
+    ring.add(2, new RecordingKey());
+    await ring.remove(1);
+    assert.equal(await decryptString(cache, 'second'), 'two');
+  });
+
   for (const token of ['', 'hvs.with space', 'hvs.line\nbreak', 'café', new Uint8Array(0), new Uint8Array([0x68, 0x20, 0x76])]) {
     it(`protect rejects a token that can't be sent (${JSON.stringify(typeof token === 'string' ? token : [...token])})`, () => {
       const protector = makeRing().createProtector(TOKEN_PURPOSE);

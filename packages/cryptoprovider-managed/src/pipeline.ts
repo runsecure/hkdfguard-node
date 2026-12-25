@@ -165,7 +165,7 @@ export class PipelineDataProtector implements PipelineDataProtectorContract {
       } finally {
         wipe(scratch);
       }
-    });
+    }, () => [secretIdentifier]);
   }
 
   /**
@@ -185,7 +185,7 @@ export class PipelineDataProtector implements PipelineDataProtectorContract {
         throw new KeyNotFoundError(`No key is registered for version ${value.keyVersion}.`);
       }
       return openValue(this.#session, value.value, result, aad);
-    });
+    }, () => [secretIdentifier]);
   }
 
   maxDecryptedLength(encrypted: string): number {

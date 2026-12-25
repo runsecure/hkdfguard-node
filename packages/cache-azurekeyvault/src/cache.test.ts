@@ -529,7 +529,7 @@ describe('AzureKeyVaultSecretCache: fetching and caching', () => {
     const cache = create(vault);
     vault.rawBody = `{"value":"s3cret","id":"${VAULT}/secrets/other/0123456789abcdef0123456789abcdef"}`;
     await assert.rejects(cache.decrypt('item', new Uint8Array(16)), (e: unknown) => e instanceof InvalidSecretDataError
-      && e.message === "Key Vault answered a request for secret 'item' with 'other'.");
+      && e.message === "Key Vault answered a request for secret 'item' with another secret.");
 
     // Key Vault's names ignore case: its answer for 'item' may name 'ITEM'.
     vault.rawBody = `{"value":"right","id":"${VAULT}/secrets/ITEM/0123456789abcdef0123456789abcdef"}`;

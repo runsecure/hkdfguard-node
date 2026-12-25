@@ -1,5 +1,6 @@
 import { INVALID_SPAN_CONTEXT, metrics, SpanStatusCode, trace, type Attributes, type Meter, type Span, type Tracer } from '@opentelemetry/api';
 import { AttributeNames, EventNames } from './names.js';
+import { redactedError } from './redact.js';
 
 /** Runs a call into the application's tracer so that an exception from it can't change what the operation being traced does. */
 function quietly(action: () => void): void {
@@ -75,8 +76,22 @@ export class ComponentTelemetry {
    * operation that had already taken effect - a key added to a ring, say - or hide its real error.
    * A tracer that doesn't call back before startActiveSpan returns gets the operation run untraced
    * then; if it calls back later, that span is only ended, and the operation doesn't run again.
+   *
+   * Give `names` when the error could quote a secret's name: called once `operation` has failed, it
+   * returns every such name, and the span records the error as {@link loggedError} gives it. The
+   * caller still gets the error itself.
    */
-  withSpan<T>(spanName: string, operation: (span: Span) => T): T {
+  withSpan<T>(spanName: string, operation: (span: Span) => T, names?: () => readonly string[]): T {
+    const record = (span: Span, error: unknown): void => quietly(() => {
+      let recorded: unknown;
+      try {
+        recorded = names === undefined ? error : this.loggedError(error, ...names());
+      } catch {
+        // The names are unknown (what was looked up wasn't a string, say), so the message can't be shown.
+        recorded = new Error('The failure could not be described.');
+      }
+      recordException(span, recorded);
+    });
     // Held in an object: the compiler can't see a closure's assignment to a local variable.
     const ran: { outcome?: { value: T } | { error: unknown }; abandoned?: boolean } = {};
     const traced = (span: Span): T => {
@@ -91,7 +106,7 @@ export class ComponentTelemetry {
         result = operation(span);
       } catch (error) {
         ran.outcome = { error };
-        quietly(() => recordException(span, error));
+        record(span, error);
         quietly(() => span.end());
         throw error;
       }
@@ -103,7 +118,7 @@ export class ComponentTelemetry {
             return value;
           },
           (error: unknown) => {
-            quietly(() => recordException(span, error));
+            record(span, error);
             quietly(() => span.end());
             throw error;
           },
@@ -133,6 +148,22 @@ export class ComponentTelemetry {
     // The operation ran: its own error (even one the tracer swallowed), or its result, stands.
     if ('error' in outcome) throw outcome.error;
     return outcome.value;
+  }
+
+  /**
+   * `error` as a log entry or span may show it: `error` itself while sensitive logging is enabled;
+   * otherwise a copy with every occurrence of each of `names` replaced by {@link REDACTED_NAME}, so a
+   * failure never names a secret unless sensitive logging is on. Pass every name the failure could
+   * quote: the one looked up, and any it was looked up under (see {@link loggedNames}).
+   *
+   * A name is matched ignoring ASCII case, as written and as a URL, a quoted string or JSON escapes
+   * it, wherever it appears - also inside a longer word, since a service may quote it with something
+   * attached (an AWS ARN ends "name-AbCdEf"). So a message can lose more than the name. Only a name of
+   * one or two bytes is matched as a whole token. The copy keeps the error's name, message, stack and
+   * code; its causes appear in the stack alone. Throw the original: this is for logs and spans.
+   */
+  loggedError(error: unknown, ...names: readonly string[]): unknown {
+    return this.enableSensitiveLogging ? error : redactedError(error, names);
   }
 
   /**

@@ -149,7 +149,7 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
       telemetry.logSensitiveOperation(span, SpanNames.cache.decrypt, { [AttributeNames.name]: name });
       const value = await this.#value(name, signal);
       return value === undefined ? 0 : this.#decryptValue(name, value, result);
-    });
+    }, () => [name]);
   }
 
   /**
@@ -203,11 +203,11 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
         }
         return value;
       } catch (error) {
-        HkdfGuardLog.operationFailed(this.#logger, SpanNames.cache.populate, error);
+        HkdfGuardLog.operationFailed(this.#logger, SpanNames.cache.populate, telemetry.loggedError(error, name));
         recordOperation(Results.error);
         throw error;
       }
-    });
+    }, () => [name]);
   }
 
   // Decrypts value once into a buffer that is zeroed at once, so only a value that authenticates

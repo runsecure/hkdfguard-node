@@ -2,8 +2,8 @@ import type { IncomingMessage } from 'node:http';
 import { ClosedError, InvalidArgumentError, wipe, type PipelineDataProtector } from '@runsecure/hkdfguard-abstractions';
 import { JsonReader, JsonToken, MalformedJsonError } from '@runsecure/hkdfguard-abstractions/internal';
 import {
-  apiBase, checkConnectionOptions, chunksOf, copyTokenWithin, isValidPath, MAX_ERROR_BODY_LENGTH, MAX_TOKEN_LENGTH, putToken, readBody,
-  readKvRefusal, sendAttempt, vaultHeaders, VaultConnector, vaultRefusal, withRetries, type KvReadRefusal, type VaultTokenSource,
+  apiBase, checkConnectionOptions, chunksOf, copyTokenWithin, isValidPath, MAX_ERROR_BODY_LENGTH, MAX_TOKEN_LENGTH,
+  ownConnectionOptions, putToken, readBody, readKvRefusal, sendAttempt, vaultHeaders, VaultConnector, vaultRefusal, withRetries, type KvReadRefusal, type VaultTokenSource,
 } from '@runsecure/hkdfguard-integration-hashicorpvault';
 import { InvalidSecretDataError, PinnedBody, SecretPipelineWriter, type SecretRequest } from '@runsecure/hkdfguard-pipeline';
 import { VaultKvVersion, type HashiCorpVaultPipelineOptions } from './options.js';
@@ -81,6 +81,8 @@ export class HashiCorpVaultSecretPipelineWriter extends SecretPipelineWriter {
     options: HashiCorpVaultPipelineOptions = {},
   ) {
     if (options === null || typeof options !== 'object') throw new TypeError('options must be a HashiCorpVaultPipelineOptions object.');
+    // Every option is read from this copy: the caller's object also inherits from Object.prototype.
+    options = ownConnectionOptions(options, 'HashiCorpVaultPipelineOptions', ['kvVersion', 'defaultKey']);
     const defaultKey = options.defaultKey === undefined ? DEFAULT_KEY : options.defaultKey;
     if (typeof defaultKey !== 'string') throw new InvalidArgumentError('defaultKey must be a string.');
     super(protector, secretNames, HashiCorpVaultSecretPipelineWriter.isValidSecretName, defaultKey);

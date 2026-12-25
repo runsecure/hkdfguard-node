@@ -468,15 +468,15 @@ describe('fetching', () => {
   }
 
   for (const [body, answered] of [
-    ['{"Name":"other","SecretString":"s3cret"}', "'other'"],
-    ['{"Name":"ITEM","SecretString":"s3cret"}', "'ITEM'"],
-    ['{"SecretString":"s3cret"}', 'no name'],
+    ['{"Name":"other","SecretString":"s3cret"}', 'with another secret'],
+    ['{"Name":"ITEM","SecretString":"s3cret"}', 'with another secret'],
+    ['{"SecretString":"s3cret"}', 'without a name'],
   ] as const) {
     it(`refuses a response for another secret, keeping nothing: ${body}`, async (t) => {
       const { aws, cache } = setUp(t);
       aws.rawBody = () => utf8(body);
       await assert.rejects(cache.decrypt('item', new Uint8Array(16)), (e: unknown) => e instanceof InvalidSecretDataError
-        && e.message === `Secrets Manager answered a request for secret 'item' with ${answered}.`);
+        && e.message === `Secrets Manager answered a request for secret 'item' ${answered}.`);
       // Nothing was kept: the next lookup fetches again, and finds the right secret.
       aws.rawBody = undefined;
       aws.setString('item', 'right');

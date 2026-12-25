@@ -3,7 +3,7 @@ import { afterEach, describe, it } from 'node:test';
 import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
 import { VaultClientOptions } from './client-options.js';
 import { VaultClient } from './client.js';
-import { checkConnectionOptions } from './connection.js';
+import { checkConnectionOptions, ownConnectionOptions, type VaultConnectionOptions } from './connection.js';
 import { VaultRetryOptions } from './retry.js';
 import { createSecureContextOptions } from './tls.js';
 import { MAX_TOKEN_LENGTH, StaticVaultToken } from './token.js';
@@ -222,5 +222,7 @@ describe('strict option names (security review L34, H16)', () => {
     assert.throws(() => checkConnectionOptions({ kvVersion: 2 } as never, 'secret', 'HashiCorpVaultPipelineOptions'), refused(/unknown option 'kvVersion'/));
     assert.equal(checkConnectionOptions({ kvVersion: 2 } as never, 'secret', 'HashiCorpVaultPipelineOptions', ['kvVersion' as never]).mountPath, 'secret');
     assert.equal(withPolluted('mountPath', 'evil', () => checkConnectionOptions({}, 'secret').mountPath), 'secret');
+    const own = withPolluted('tls', { insecureSkipVerify: true }, () => ownConnectionOptions<VaultConnectionOptions>({ mountPath: 'kv' }, 'VaultConnectionOptions').tls);
+    assert.equal(own, undefined);
   });
 });

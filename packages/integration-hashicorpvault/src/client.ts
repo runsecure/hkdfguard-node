@@ -24,6 +24,7 @@ import { VaultApis } from './generated/apis.js';
 import { checkProtectedToken, httpsAgentFor, putProtectedToken } from './http.js';
 import { JsonValue, JsonWriter } from './json.js';
 import { INDEX_HEADER, ReplicationForwardingMode, ReplicationStateCache } from './replication.js';
+import { ASTERISK, findDataIds, isTokenLookup, redactIdsEqualTo } from './lookup.js';
 import { reasonPhrase, readResponse, responseError, VaultRawResponse, type VaultResponse } from './response.js';
 import { defaultRetryPolicy, linearJitterBackoff, VaultRetryOptions, type Backoff, type RetryAttempt, type RetryPolicy } from './retry.js';
 import { queryParameters, queryString, SEND, v1Path, type Query } from './sender.js';
@@ -104,6 +105,8 @@ function urlOf(target: Target): string {
 interface Sent {
   readonly request: VaultRequest;
   readonly response: IncomingMessage;
+  // The token the request was sent with, protected.
+  readonly protectedToken: string | undefined;
   // Stops the request's signal destroying the response: for a raw response, whose body outlives it.
   readonly release: () => void;
 }
@@ -345,7 +348,8 @@ export class VaultClient extends VaultApis {
   /**
    * `token`, protected by the client's token protector: for {@link setToken} or
    * {@link VaultRequestOptions.token}. A string can't be erased: keep no other reference to it - or
-   * hand over its bytes, and zero them once this returns.
+   * hand over its bytes, and zero them once this returns. With a ring that retires keys, call
+   * {@link StaticVaultToken.keepCurrent} on the result, or it stops decrypting when its key retires.
    * @throws InvalidArgumentError token is empty, or isn't printable ASCII without spaces
    */
   protectToken(token: string | Uint8Array): StaticVaultToken {
@@ -487,7 +491,8 @@ export class VaultClient extends VaultApis {
   /**
    * Reads `path` (GET /v1/path) and returns Vault's response as it is: not parsed, not checked for
    * an error status, and its body not bound by {@link VaultClientOptions.requestTimeoutMs} - for a
-   * large or streamed body. Close it once read.
+   * large or streamed body. Close it once read. Nothing in it is protected or removed: a token
+   * lookup's body holds the token.
    */
   async readRaw(path: string, options?: VaultRequestOptions): Promise<VaultRawResponse> {
     const v1 = v1Path(path);
@@ -628,6 +633,7 @@ export class VaultClient extends VaultApis {
         }
         // sys/health answers 429, 472, 473, 501 and 503 with the health status itself.
         if (!(status >= 200 && status <= 399) && path !== HEALTH_PATH) throw responseError(status, content.view(), sent.request.method, sent.request.url);
+        await this.#redactTokens(content.view(), sent, modifiers, deadline);
         return readResponse(content.view(), this.#shared.tokenProtector, reader);
       } finally {
         content?.close();
@@ -638,6 +644,27 @@ export class VaultClient extends VaultApis {
       throw this.#failure(deadline, error, method, path);
     } finally {
       deadline.dispose();
+    }
+  }
+
+  // Overwrites with '*', in body and before it is parsed, every data.id string in a token lookup's
+  // response, and in any other response every data.id string equal to the token the request was sent
+  // with or the client's own (an unwrapped lookup's response, or a lookup reached by a path
+  // isTokenLookup doesn't recognise). Every other token a response carries is protected as it's read;
+  // this one comes back as plain data, which would leave a token the caller only holds protected as
+  // a string.
+  async #redactTokens(body: Uint8Array, sent: Sent, modifiers: Modifiers, deadline: Deadline): Promise<void> {
+    const ids = findDataIds(body);
+    if (ids.length === 0) return;
+    if (isTokenLookup(sent.request.url)) {
+      for (const id of ids) body.fill(ASTERISK, id.start, id.end);
+      return;
+    }
+    const own = this.#modifiers.token;
+    const candidates = new Set([sent.protectedToken]);
+    if (own !== undefined && own !== modifiers.token) candidates.add(await this.#getToken(own, deadline));
+    for (const candidate of candidates) {
+      if (candidate !== undefined) redactIdsEqualTo(body, ids, this.#shared.tokenProtector, candidate);
     }
   }
 
@@ -865,7 +892,7 @@ export class VaultClient extends VaultApis {
         response = answer;
         // A body's errors reach the reader through its iterator; this one keeps a late one quiet.
         answer.on('error', () => undefined);
-        resolve({ request, response: answer, release });
+        resolve({ request, response: answer, protectedToken, release });
       });
       // Kept for the request's life: an error after the response must find a listener.
       sent.on('error', (error) => {

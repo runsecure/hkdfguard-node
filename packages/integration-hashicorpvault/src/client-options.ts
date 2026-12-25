@@ -1,6 +1,6 @@
 // How a VaultClient reaches Vault, and what a request may set over the client's settings.
 import type { Agent, IncomingHttpHeaders } from 'node:http';
-import type { DataProtector } from '@runsecure/hkdfguard-abstractions';
+import type { DataProtector, KeyRing } from '@runsecure/hkdfguard-abstractions';
 import { parseGoDuration } from './duration.js';
 import type { ReplicationForwardingMode } from './replication.js';
 import { VaultRateLimiter, type VaultRetryOptions } from './retry.js';
@@ -172,12 +172,14 @@ export const VaultClientOptions = {
    * @param environment the variables; omitted for process.env
    * @param settings `allowInsecureFromEnvironment`: true to let VAULT_SKIP_VERIFY turn TLS
    *   certificate verification off - for development only; each time it takes effect the process is
-   *   warned (HKDFGUARD_VAULT_TLS_UNVERIFIED)
+   *   warned (HKDFGUARD_VAULT_TLS_UNVERIFIED). `keyRing`: the ring tokenProtector is on, to keep
+   *   VAULT_TOKEN encrypted under its current key as it rotates (StaticVaultToken.keepCurrent); give
+   *   it for any ring that retires keys
    * @throws RangeError a variable is set to a value that isn't one, or VAULT_SKIP_VERIFY is true
    *   without allowInsecureFromEnvironment
    */
   fromEnvironment(tokenProtector?: DataProtector, environment: Readonly<Record<string, string | undefined>> = process.env,
-    settings: { readonly allowInsecureFromEnvironment?: boolean } = {}): VaultClientOptions {
+    settings: { readonly allowInsecureFromEnvironment?: boolean; readonly keyRing?: KeyRing } = {}): VaultClientOptions {
     // An unset variable and an empty one are the same, as in vault-client-go.
     const value = (name: string) => (environment[name] === '' ? undefined : environment[name]);
     const allowInsecure = settings?.allowInsecureFromEnvironment === true;
@@ -201,7 +203,7 @@ export const VaultClientOptions = {
     const token = tokenProtector === undefined ? undefined : value('VAULT_TOKEN');
     if (token !== undefined) {
       if (!isValidToken(token)) throw new RangeError("VAULT_TOKEN isn't a token: printable ASCII, with no spaces.");
-      options.token = StaticVaultToken.protect(tokenProtector!, token);
+      options.token = StaticVaultToken.protect(tokenProtector!, token, settings?.keyRing);
     }
 
     const tls: { -readonly [K in keyof VaultTlsOptions]: VaultTlsOptions[K] } = {};

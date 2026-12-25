@@ -50,10 +50,11 @@ export class ProtectedCache implements ProtectedCacheContract {
   #reEncryptAfterRotation(): void {
     const telemetry = HkdfGuardTelemetry.cache;
     const operation = SpanNames.cache.reEncrypt;
-    let failures: unknown[] = [];
+    let failures: { error: unknown; matchKey?: string }[] = [];
     telemetry.withSpan(operation, (span) => {
       failures = this.#store.reEncryptUnderCurrentKey();
-      for (const failure of failures) {
+      for (const { error, matchKey } of failures) {
+        const failure = telemetry.loggedError(error, ...(matchKey === undefined ? [] : [matchKey]));
         try { recordException(span, failure); } catch { /* the application's tracer */ }
         try { HkdfGuardLog.operationFailed(this.#logger, operation, failure); } catch { /* the application's logger */ }
       }
@@ -95,10 +96,10 @@ export class ProtectedCache implements ProtectedCacheContract {
           HkdfGuardLog.sensitiveOperationLogged(this.#logger, operation, name);
         }
         put(cacheMatchKey(name), this.#store.encrypt(name, plaintext));
-      });
+      }, () => [name]);
     } catch (error) {
       result = Results.error;
-      HkdfGuardLog.operationFailed(this.#logger, operation, error);
+      HkdfGuardLog.operationFailed(this.#logger, operation, telemetry.loggedError(error, name));
       throw error;
     } finally {
       // Zeroed on every path, not only once encrypted: a name that isn't one fails before the store sees the plaintext.

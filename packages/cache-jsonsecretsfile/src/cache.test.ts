@@ -2,6 +2,7 @@ import { strict as assert } from 'node:assert';
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { inspect } from 'node:util';
 import { describe, it, mock, type TestContext } from 'node:test';
 import { SpanStatusCode } from '@opentelemetry/api';
 import {
@@ -265,6 +266,24 @@ describe('JsonSecretsFileReadOnlyCache: refusals', () => {
       assert.equal(await get(cache, 'item'), 'fixed');
     });
   }
+
+  it('names a member in the error thrown, but in no log entry or span while sensitive logging is off', async (t) => {
+    const f = fixture(t);
+    if (f === undefined) return;
+    f.writeRaw('{"db-password":1}');
+    const recorder = useSpanRecorder();
+    const log = capturingLogger();
+    try {
+      const cache = f.cache({ logger: log.logger });
+      for (let i = 0; i < 2; i++) await assert.rejects(cache.decrypt('item', new Uint8Array(16)), /no value for 'db-password'/);
+      assert.equal(log.withEventId(2).length, 1);
+      assert.match(String((log.withEventId(2)[0]!.attributes['error'] as Error).message), /no value for '\[redacted\]'/);
+      assert.equal(recorder.spans().filter((s) => s.events.length > 0).length, 3);
+      assert.doesNotMatch(inspect(recorder.spans().map((s) => [s.status, s.events]), { depth: 9 }), /db-password/);
+    } finally {
+      await recorder.dispose();
+    }
+  });
 
   it("never quotes a member name that isn't a secret's, however long: the file isn't the secrets file, so it is anything", async (t) => {
     const f = fixture(t);

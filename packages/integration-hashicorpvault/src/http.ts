@@ -6,7 +6,7 @@ import {
   Agent as HttpAgent, request as httpRequest, type ClientRequest, type IncomingMessage, type OutgoingHttpHeaders,
 } from 'node:http';
 import { Agent as HttpsAgent, request as httpsRequest, type AgentOptions } from 'node:https';
-import { HkdfGuardError, wipe, type DataProtector } from '@runsecure/hkdfguard-abstractions';
+import { HkdfGuardError, KeyNotFoundError, wipe, type DataProtector } from '@runsecure/hkdfguard-abstractions';
 import { delay, untilAborted } from '@runsecure/hkdfguard-abstractions/internal';
 import { checkCallerAgent, checkTlsOptions, connectTo, NAMESPACE_HEADER, REQUEST_HEADER, retryDelay, TOKEN_HEADER, type VaultApiBase } from './connection.js';
 import { VaultRequestError } from './errors.js';
@@ -146,14 +146,24 @@ export function checkProtectedToken(token: unknown): string {
 export function decryptToken(protector: DataProtector, protectedToken: string, whose: string): { buffer: Uint8Array; length: number } {
   let buffer: Uint8Array | undefined;
   let length = -1;
+  let retired = false;
   try {
     const maxLength = protector.maxDecryptedLength(protectedToken);
     if (Number.isSafeInteger(maxLength) && maxLength >= 0) {
       buffer = new Uint8Array(maxLength);
       length = protector.decrypt(protectedToken, buffer);
     }
-  } catch {
+  } catch (error) {
     length = -1;
+    retired = error instanceof KeyNotFoundError;
+  }
+  if (retired) {
+    // Usually a token protected once, under a key the ring has since retired; it can also be a key
+    // version from another ring.
+    wipe(buffer);
+    throw invalidTokenError('The Vault token provider returned a token protected under a key version the key ring no longer holds: retired since '
+      + 'the token was protected, or from another ring. Protect it with StaticVaultToken.protect(tokenProtector, token, keyRing), or call '
+      + 'keepCurrent, so it is encrypted again as the ring rotates.');
   }
   if (buffer === undefined || !Number.isSafeInteger(length) || length < 0 || length > buffer.length) {
     wipe(buffer);

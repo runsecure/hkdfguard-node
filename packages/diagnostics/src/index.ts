@@ -5,5 +5,6 @@
  */
 export { AttributeNames, EventNames, MetricNames, Results, RotationTriggers, SpanNames } from './names.js';
 export { ComponentTelemetry, HkdfGuardTelemetry, recordException } from './telemetry.js';
+export { loggedNames, REDACTED_NAME, type NameDeriver } from './redact.js';
 export { CacheMetrics } from './metrics.js';
 export { HkdfGuardLog, LogKeys, type Logger } from './logging.js';

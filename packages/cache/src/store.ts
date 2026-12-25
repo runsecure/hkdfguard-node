@@ -1,7 +1,7 @@
 import {
   aeadMaxPlaintextLength, cacheAad, cacheMatchKey, HkdfGuardError, wipe, type KeyRing, type KeyTrackingValue,
 } from '@runsecure/hkdfguard-abstractions';
-import { AttributeNames, HkdfGuardTelemetry, SpanNames } from '@runsecure/hkdfguard-diagnostics';
+import { AttributeNames, HkdfGuardTelemetry, loggedNames, SpanNames } from '@runsecure/hkdfguard-diagnostics';
 
 /** An attempt to cache an empty value: decrypt reports a missing name as 0 bytes, so it would be indistinguishable from none. */
 export class EmptyValueError extends HkdfGuardError {
@@ -103,7 +103,15 @@ export class Store {
         if (attempt === 0 && this.#expire(cacheMatchKey(name), entry)) continue;
         return this.ring.get(entry.keyVersion).decrypt(entry.value, result, cacheAad(name));
       }
-    });
+    }, () => this.namesIn(name));
+  }
+
+  /**
+   * Every name a failure looking `name` up could quote, for ComponentTelemetry.loggedError: `name`,
+   * and whatever the source derives from it.
+   */
+  protected namesIn(name: string): readonly string[] {
+    return loggedNames(name, this.source);
   }
 
   /** The entry stored under match key `key`, or undefined - dropping it first if its key has been retired. */
@@ -136,15 +144,16 @@ export class Store {
    * Re-encrypts every entry under a superseded key with the current one, while the old key still
    * decrypts - called when the ring rotates, so entries outlive their key's retirement. An entry is
    * replaced only if it is still the one that was read (a write meanwhile wins). One that fails keeps
-   * its old key, and expires when that key is retired. Returns the failures.
+   * its old key, and expires when that key is retired. Returns the failures, each with the match key of
+   * the entry it is about, if it is about one.
    */
-  reEncryptUnderCurrentKey(): unknown[] {
-    const failures: unknown[] = [];
+  reEncryptUnderCurrentKey(): { error: unknown; matchKey?: string }[] {
+    const failures: { error: unknown; matchKey?: string }[] = [];
     let current: { version: number; key: { encrypt(plaintext: Uint8Array, aad?: Uint8Array): Uint8Array } };
     try {
       current = this.ring.getCurrent();
     } catch (error) {
-      return [error];
+      return [{ error }];
     }
     for (const [matchKey, entry] of [...this.entries]) {
       if (entry.keyVersion === current.version) continue;
@@ -158,7 +167,7 @@ export class Store {
         const value = current.key.encrypt(buffer.subarray(0, written), aad);
         if (this.entries.get(matchKey) === entry) this.entries.set(matchKey, { keyVersion: current.version, value });
       } catch (error) {
-        failures.push(error);
+        failures.push({ error, matchKey });
       } finally {
         wipe(buffer);
       }

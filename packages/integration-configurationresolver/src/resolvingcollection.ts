@@ -1,7 +1,7 @@
 import {
   aeadMaxPlaintextLength, cacheAad, cacheMatchKey, InvalidArgumentError, wipe, type KeyRing, type KeyTrackingValue, type ProtectedReadOnlyCache,
 } from '@runsecure/hkdfguard-abstractions';
-import { AttributeNames, HkdfGuardTelemetry, SpanNames } from '@runsecure/hkdfguard-diagnostics';
+import { AttributeNames, HkdfGuardTelemetry, loggedNames, SpanNames, type NameDeriver } from '@runsecure/hkdfguard-diagnostics';
 import { DestinationTooSmallError, ResolvedValueTooLongError } from './errors.js';
 import { ProtectedCacheValueProvider } from './protectedcachevalueprovider.js';
 import { ConfigurationItemReader } from './reader.js';
@@ -218,16 +218,23 @@ export class ResolvingProtectedCacheCollection implements ProtectedReadOnlyCache
   async decrypt(name: string, result: Uint8Array, signal?: AbortSignal): Promise<number> {
     const key = storeKey(name);
     const telemetry = HkdfGuardTelemetry.cache;
+    // The items name's template named, once read: a failure may be about fetching one of those.
+    const items: string[] = [];
     return telemetry.withSpan(SpanNames.cache.decrypt, async (span) => {
       telemetry.logSensitiveOperation(span, SpanNames.cache.decrypt, { [AttributeNames.name]: name });
       for (;;) {
         const written = this.#resolved.decrypt(key, result);
         if (written > 0) return written;
 
-        const { location, source } = await this.#locate(name, signal);
+        const { location, source } = await this.#locate(name, signal, items);
         if (location !== Location.resolved) return source === undefined ? 0 : source.decrypt(name, result, signal);
       }
-    });
+    }, () => [...new Set([name, ...items].flatMap((named) => this.loggedNames(named)))]);
+  }
+
+  /** `name`, and every name a source derives from it: what a failure looking it up could quote. */
+  loggedNames(name: string): readonly string[] {
+    return loggedNames(name, ...this.#sources);
   }
 
   /**
@@ -252,7 +259,7 @@ export class ResolvingProtectedCacheCollection implements ProtectedReadOnlyCache
    * Finds `name`'s value outside the resolved store, resolving and caching it on the way when it is a
    * template.
    */
-  async #locate(name: string, signal: AbortSignal | undefined): Promise<{ location: Location; source?: ProtectedReadOnlyCache }> {
+  async #locate(name: string, signal: AbortSignal | undefined, items: string[] = []): Promise<{ location: Location; source?: ProtectedReadOnlyCache }> {
     const plain = this.#plain.get(name);
     if (plain !== undefined) return { location: Location.source, source: plain };
 
@@ -277,6 +284,7 @@ export class ResolvingProtectedCacheCollection implements ProtectedReadOnlyCache
         return { location: Location.source, source };
       }
 
+      items.push(...reader.keys());
       let bound = length;
       for (const key of reader.keys()) bound += (await findSource(sources, key, signal)).maxLength;
 

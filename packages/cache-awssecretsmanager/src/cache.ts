@@ -131,8 +131,8 @@ export class AwsSecretsManagerSecretCache extends RemoteSecretCache {
     // only once it returns. Names are exact in Secrets Manager, and this cache asks by name.
     const answered = (output as { Name?: unknown } | undefined)?.Name;
     if (answered !== name) {
-      throw new InvalidSecretDataError(`Secrets Manager answered a request for secret '${name}' with `
-        + `${typeof answered === 'string' ? `'${answered}'` : 'no name'}.`);
+      throw new InvalidSecretDataError(`Secrets Manager answered a request for secret '${name}' `
+        + `${typeof answered === 'string' ? 'with another secret' : 'without a name'}.`);
     }
   }
 }

@@ -1,7 +1,9 @@
 import {
   cacheMatchKey, HkdfGuardError, InvalidArgumentError, wipe, type KeyRing, type KeyTrackingValue, type ProtectedReadOnlyCache,
 } from '@runsecure/hkdfguard-abstractions';
-import { AttributeNames, CacheMetrics, HkdfGuardLog, HkdfGuardTelemetry, Results, SpanNames, type Logger } from '@runsecure/hkdfguard-diagnostics';
+import {
+  AttributeNames, CacheMetrics, HkdfGuardLog, HkdfGuardTelemetry, Results, SpanNames, type Logger, type NameDeriver,
+} from '@runsecure/hkdfguard-diagnostics';
 import { trySetKeys } from './jsonkeys.js';
 import { entryName, isValidKey, KEY_SEPARATOR, MAX_KEY_LENGTH, secretName, UPPER_CASE_MARKER } from './secretnames.js';
 import { Store } from './store.js';
@@ -65,7 +67,7 @@ export type SecretNameMatching = (typeof SecretNameMatching)[keyof typeof Secret
  * counted in CacheMetrics.operations as "success", "not_found" or "error"; with sensitive logging on,
  * the secret's name (never a value) is logged. A failed fetch is logged as an error.
  */
-export abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
+export abstract class RemoteSecretCache implements ProtectedReadOnlyCache, NameDeriver {
   /** Separates a secret's name from a key it holds: "app-config#api-key". */
   static readonly KEY_SEPARATOR = KEY_SEPARATOR;
 
@@ -89,7 +91,8 @@ export abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
     if (matching !== SecretNameMatching.exact && matching !== SecretNameMatching.ignoreAsciiCase) {
       throw new TypeError('matching must be a SecretNameMatching.');
     }
-    this.#store = new RemoteStore(ring, (secretEntryName, signal) => this.#populate(secretEntryName, signal));
+    this.#store = new RemoteStore(ring, (secretEntryName, signal) => this.#populate(secretEntryName, signal),
+      (entry) => this.#namesIn(entry));
     this.#matching = matching;
     this.#logger = logger;
   }
@@ -140,6 +143,30 @@ export abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
     return entry === undefined ? undefined : this.#store.maxDecryptedLength(entry, signal);
   }
 
+  /**
+   * Every name a failure looking `name` up could quote: `name`, its secret and key, and the
+   * case-escaped spellings they are stored under.
+   */
+  loggedNames(name: string): readonly string[] {
+    const separator = name.indexOf(KEY_SEPARATOR);
+    const names = new Set([name, separator < 0 ? name : name.slice(0, separator)]);
+    const key = separator < 0 ? this.defaultKey() : name.slice(separator + 1);
+    if (key !== undefined) names.add(key);
+    const entry = this.#entryNameFor(name);
+    if (entry !== undefined) for (const derived of this.#namesIn(entry)) names.add(derived);
+    return [...names];
+  }
+
+  // Every name a failure looking up entry - a secret's entry name, and possibly '#' and a
+  // case-escaped key - could quote.
+  #namesIn(entry: string): string[] {
+    const separator = entry.indexOf(KEY_SEPARATOR);
+    const secretEntry = separator < 0 ? entry : entry.slice(0, separator);
+    const names = [entry, secretEntry, this.#matching === SecretNameMatching.exact ? secretName(secretEntry) : secretEntry];
+    if (separator >= 0) names.push(entry.slice(separator + 1), secretName(entry.slice(separator + 1)));
+    return names;
+  }
+
   // The entry a name is stored under - its secret's entry name, then '#' and the case-escaped key,
   // if any - or undefined if the name is missing without a fetch.
   #entryNameFor(name: string): string | undefined {
@@ -186,11 +213,11 @@ export abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
         return true;
       } catch (error) {
         closeSink(sink);
-        HkdfGuardLog.operationFailed(this.#logger, SpanNames.cache.populate, error);
+        HkdfGuardLog.operationFailed(this.#logger, SpanNames.cache.populate, telemetry.loggedError(error, ...this.#namesIn(secretEntryName)));
         recordOperation(Results.error);
         throw error;
       }
-    });
+    }, () => this.#namesIn(secretEntryName));
   }
 }
 
@@ -210,11 +237,18 @@ class RemoteStore extends Store {
   // One fetch per uncached secret at a time, whichever of its names was asked for, keyed by the
   // secret's entry name as the Store matches it; removed once it settles, whatever the outcome.
   readonly #fetches = new Map<string, SharedFetch>();
+  readonly #names: (entry: string) => readonly string[];
   readonly #run: (secretEntryName: string, signal: AbortSignal | undefined) => Promise<boolean>;
 
-  constructor(ring: KeyRing, run: (secretEntryName: string, signal: AbortSignal | undefined) => Promise<boolean>) {
+  constructor(ring: KeyRing, run: (secretEntryName: string, signal: AbortSignal | undefined) => Promise<boolean>,
+    names: (entry: string) => readonly string[]) {
     super(ring);
     this.#run = run;
+    this.#names = names;
+  }
+
+  protected override namesIn(entry: string): readonly string[] {
+    return this.#names(entry);
   }
 
   // Runs the fetch of the secret name belongs to, or waits for the one already running; the Store

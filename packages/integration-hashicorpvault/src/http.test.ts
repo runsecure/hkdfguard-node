@@ -49,6 +49,14 @@ async function bodyOf(response: IncomingMessage): Promise<string> {
 }
 
 describe('connection', () => {
+  it('quotes nothing of an address that may hold credentials', () => {
+    for (const address of ['https://admin:S3cr#tpw@vault', 'https://admin:S3cr?tpw@vault', 'https://admin:S3cr/tpw@vault', 'https://admin:1234?x@vault',
+      'https://user:S3crtpw@vault.example.com', 'admin:S3cr@vault']) {
+      assert.throws(() => apiBase(address, 'a token'), (e: Error) => /address \(not shown/.test(e.message) && !/S3cr|1234|admin/.test(e.message), address);
+    }
+    assert.throws(() => apiBase('https://vault.example.com/?token=S3cr', 'a token'), (e: Error) => e.message.includes("'https://vault.example.com/'") && !e.message.includes('S3cr'));
+  });
+
   it("splits Vault's address into its API base", () => {
     assert.deepEqual(apiBase('https://vault.example.com:8200/proxy/', 'a token'),
       { https: true, hostname: 'vault.example.com', port: 8200, prefix: '/proxy', base: '/proxy/v1/' });
@@ -85,7 +93,7 @@ describe('connection', () => {
     for (const address of ['https://svc:Pa55w0rd@vault.example.com:8200', 'https://vault.example.com/?token=Pa55w0rd', 'https://vault.example.com/#Pa55w0rd',
       'http://svc:Pa55w0rd@vault.example.com', 'svc:Pa55w0rd@vault.example.com', 'https://svc:Pa55/w0rd@vault.example.com']) {
       assert.throws(() => apiBase(address, 'a token'), (e: unknown) => e instanceof InvalidArgumentError
-        && !/Pa55|w0rd/.test(e.message) && e.message.includes('vault.example.com'), address);
+        && !/Pa55|w0rd|svc/.test(e.message) && e.message.includes(address.includes('@') ? 'not shown' : 'vault.example.com'), address);
     }
   });
 

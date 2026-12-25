@@ -129,9 +129,8 @@ export class AzureKeyVaultSecretCache extends RemoteSecretCache {
     // only once it returns. Key Vault's names ignore case, so the answer may differ in case only.
     const answered = typeof secret?.name === 'string' && secret.name !== '' ? secret.name : undefined;
     if (answered === undefined || answered.toLowerCase() !== name.toLowerCase()) {
-      const id = typeof secret?.properties?.id === 'string' ? secret.properties.id : undefined;
-      throw new InvalidSecretDataError(`Key Vault answered a request for secret '${name}' with `
-        + `${answered !== undefined ? `'${answered}'` : id === undefined ? 'no id' : `the id '${id}'`}.`);
+      const unnamed = typeof secret?.properties?.id === 'string' ? 'with an id that names no secret' : 'without an id';
+      throw new InvalidSecretDataError(`Key Vault answered a request for secret '${name}' ${answered !== undefined ? 'with another secret' : unnamed}.`);
     }
   }
 }

@@ -322,7 +322,7 @@ function withHeaders(resourceName: string): (options: unknown, nextCall: (option
 function checkResponse(version: AccessedSecretVersion, name: string): void {
   const reported = SECRET_VERSION_NAME.exec(version.name);
   if (reported === null || reported[1] !== name) {
-    throw new InvalidSecretDataError(`Secret Manager answered a request for secret '${name}' with '${version.name}'.`);
+    throw new InvalidSecretDataError(`Secret Manager answered a request for secret '${name}' with another secret.`);
   }
   if (version.dataCrc32c === undefined) {
     if (version.data.length === 0) return;

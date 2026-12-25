@@ -100,6 +100,8 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
   #values: Map<string, KeyTrackingValue> | undefined;
   // The load in flight, shared by every lookup that arrives while it runs.
   #loading: Promise<Map<string, KeyTrackingValue> | undefined> | undefined;
+  // The names a failure of the last load could quote: the member it was reading when it failed.
+  #membersRead: readonly string[] = [];
   // The last load's failure, the file it failed on (signatureOf), and until when it stands.
   #failure: { error: unknown; signature: string; until: number } | undefined;
 
@@ -156,7 +158,7 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
       telemetry.logSensitiveOperation(span, SpanNames.cache.decrypt, { [AttributeNames.name]: name });
       const value = await this.#value(name, signal);
       return value === undefined ? 0 : this.#decryptValue(name, value, result);
-    });
+    }, () => [name, ...this.#membersRead]);
   }
 
   /**
@@ -233,15 +235,18 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
         }
 
         const values = this.#parse(contents);
-        for (const [name, value] of values) this.#authenticate(name, value);
+        for (const [name, value] of values) {
+          this.#membersRead = [name];
+          this.#authenticate(name, value);
+        }
         recordOperation(Results.success);
         return this.#values = values;
       } catch (error) {
-        HkdfGuardLog.operationFailed(this.#logger, SpanNames.cache.populate, error);
+        HkdfGuardLog.operationFailed(this.#logger, SpanNames.cache.populate, telemetry.loggedError(error, ...this.#membersRead));
         recordOperation(Results.error);
         throw error;
       }
-    });
+    }, () => this.#membersRead);
   }
 
   // The file's contents from readTrustedFile; undefined if the file or a folder above it doesn't exist.
@@ -259,6 +264,7 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
   #parse(contents: Uint8Array): Map<string, KeyTrackingValue> {
     if (!isUtf8(contents)) throw this.#invalid("isn't valid JSON: it isn't UTF-8");
 
+    this.#membersRead = [];
     const values = new Map<string, KeyTrackingValue>();
     const reader = new JsonReader(contents);
     try {
@@ -278,6 +284,7 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
           throw this.#invalid(`names, in its member ${member}, a secret by a name of ${name.length} characters that isn't a secret's name`);
         }
 
+        this.#membersRead = [name];
         reader.read();
         const encrypted = reader.token() === JsonToken.String ? reader.getString().trim() : '';
         if (encrypted.length === 0) throw this.#invalid(`holds no value for '${name}': each must be a non-empty string`);

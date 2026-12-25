@@ -1,8 +1,8 @@
 import { ClosedError, InvalidArgumentError, type DataProtector, type KeyRing } from '@runsecure/hkdfguard-abstractions';
 import { RemoteSecretCache, SecretJsonBody, SecretNameMatching, type SecretValueSink } from '@runsecure/hkdfguard-cache';
 import {
-  apiBase, checkConnectionOptions, chunksOf, getTokenWithin, isValidPath, MAX_ERROR_BODY_LENGTH, putProtectedToken, readBody, readKvRefusal,
-  sendAttempt, vaultHeaders, VaultConnector, vaultRefusal, withRetries, type KvReadRefusal, type VaultConnectionSettings, type VaultTokenProvider,
+  apiBase, checkConnectionOptions, chunksOf, getTokenWithin, isValidPath, MAX_ERROR_BODY_LENGTH, ownConnectionOptions, putProtectedToken, readBody, readKvRefusal,
+  sendAttempt, StaticVaultToken, vaultHeaders, VaultConnector, vaultRefusal, withRetries, type KvReadRefusal, type VaultConnectionSettings, type VaultTokenProvider,
 } from '@runsecure/hkdfguard-integration-hashicorpvault';
 import { VaultKvVersion, type HashiCorpVaultSecretCacheOptions } from './options.js';
 
@@ -88,7 +88,9 @@ export class HashiCorpVaultSecretCache extends RemoteSecretCache {
    * @param address Vault's address, e.g. https://vault.example.com:8200 - the same value as
    *   VAULT_ADDR. Must be https, except on a loopback address (a local Vault Agent or dev server). A
    *   path, if any, is kept as a prefix (Vault behind a reverse proxy).
-   * @param tokenProvider supplies the token every read is made with, protected by tokenProtector
+   * @param tokenProvider supplies the token every read is made with, protected by tokenProtector. A
+   *   StaticVaultToken is kept encrypted under keyRing's current key from here on (keepCurrent), so
+   *   it outlives the key it was protected under
    * @param tokenProtector decrypts the token tokenProvider supplies: a protector on the key ring,
    *   `keyRing.createProtector(TOKEN_PURPOSE)`
    * @param keyRing supplies the key every fetched secret is encrypted under; owned by the caller -
@@ -111,6 +113,8 @@ export class HashiCorpVaultSecretCache extends RemoteSecretCache {
     }
     if (tokenProtector === undefined || tokenProtector === null) throw new TypeError('tokenProtector must not be undefined.');
     if (options === null || typeof options !== 'object') throw new TypeError('options must be a HashiCorpVaultSecretCacheOptions object.');
+    // Every option is read from this copy: the caller's object also inherits from Object.prototype.
+    options = ownConnectionOptions(options, 'HashiCorpVaultSecretCacheOptions', ['kvVersion', 'defaultKey', 'logger']);
     super(keyRing, SecretNameMatching.exact, options.logger);
 
     const text = address instanceof URL ? address.href : address;
@@ -119,6 +123,8 @@ export class HashiCorpVaultSecretCache extends RemoteSecretCache {
     const settings = checked(options);
     this.#tokenProvider = tokenProvider;
     this.#tokenProtector = tokenProtector;
+    // Without this, every fetch fails once the key the token was protected under retires.
+    if (tokenProvider instanceof StaticVaultToken) tokenProvider.keepCurrent(tokenProtector, keyRing);
     this.#connector = new VaultConnector(api, options.agent, options.tls);
     this.#defaultKey = settings.defaultKey;
     this.#namespace = settings.namespace;

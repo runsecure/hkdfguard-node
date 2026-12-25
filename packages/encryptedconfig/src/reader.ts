@@ -38,7 +38,7 @@ export class EncryptedConfigurationReader implements ProtectedReadOnlyCache {
       telemetry.logSensitiveOperation(span, SpanNames.encryptedConfiguration.decrypt, { [AttributeNames.name]: name });
       const value = this.lookup(name);
       return value === undefined ? 0 : this.#protectorFor(name).decrypt(value, result);
-    });
+    }, () => [name]);
   }
 
   /** An upper bound on how many bytes decrypt writes for `name`, or undefined if there is no value. */

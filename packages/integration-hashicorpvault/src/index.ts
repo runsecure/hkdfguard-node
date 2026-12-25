@@ -23,7 +23,7 @@ export {
 } from './body.js';
 export {
   apiBase, checkConnectionOptions, checkConnectionSettings, checkTlsOptions, DEFAULT_RETRY_DELAY_MS, DEFAULT_TIMEOUT_MS, isValidPath, isValidSegment,
-  MAX_RETRY_COUNT, MAX_RETRY_DELAY_MS, MAX_TIMEOUT_MS, MIN_RETRY_COUNT, NAMESPACE_HEADER, REQUEST_HEADER, retryDelay, TOKEN_HEADER, type VaultApiBase,
+  MAX_RETRY_COUNT, MAX_RETRY_DELAY_MS, MAX_TIMEOUT_MS, MIN_RETRY_COUNT, NAMESPACE_HEADER, ownConnectionOptions, REQUEST_HEADER, retryDelay, TOKEN_HEADER, type VaultApiBase,
   type VaultConnectionOptions, type VaultConnectionSettings,
 } from './connection.js';
 export { VaultRequestError } from './errors.js';

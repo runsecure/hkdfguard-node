@@ -1,4 +1,4 @@
-import { InvalidArgumentError, wipe, type DataProtector } from '@runsecure/hkdfguard-abstractions';
+import { InvalidArgumentError, wipe, type DataProtector, type KeyRing } from '@runsecure/hkdfguard-abstractions';
 
 /** The longest token a {@link VaultTokenSource} may supply, in bytes (ASCII characters). */
 export const MAX_TOKEN_LENGTH = 2048;
@@ -108,9 +108,17 @@ export interface VaultTokenProvider {
 /**
  * A token issued elsewhere - VAULT_TOKEN, say - held only in protected form. Nothing renews or
  * replaces it, so once it expires or is revoked every request fails with 403.
+ *
+ * The protected form is encrypted under the ring's key of the moment. A ring that rotates and
+ * retires keys (one with an ephemeral key) would leave it undecryptable once that version retires,
+ * failing every request until restart; {@link keepCurrent}, or giving {@link protect} the ring, has
+ * it encrypted again under each new key while the old one still decrypts. HashiCorpVaultSecretCache
+ * does that for a StaticVaultToken it is given; a VaultClient has no ring, so for one, do it yourself.
  */
 export class StaticVaultToken implements VaultTokenProvider {
-  readonly #protectedToken: string;
+  #protectedToken: string;
+  // The ring holds its rotation callback weakly: this keeps it alive exactly as long as the token.
+  #onRotated: (() => void) | undefined;
 
   /**
    * @param protectedToken the token as the integration's token protector protected it
@@ -128,17 +136,54 @@ export class StaticVaultToken implements VaultTokenProvider {
    * Protects `token` with `tokenProtector` - the protector the integration is given - and holds only
    * the result. A string can't be erased: read the token from the environment once, here, and keep
    * no other reference to it - or hand over its bytes, and zero them once this returns.
-   * @throws TypeError tokenProtector or token is missing
+   * @param keyRing the ring tokenProtector is on, to keep the token encrypted under its current key
+   *   as it rotates ({@link keepCurrent}); give it for any ring that retires keys
+   * @throws TypeError tokenProtector or token is missing, or keyRing is null
    * @throws InvalidArgumentError token is empty, longer than MAX_TOKEN_LENGTH, or isn't printable ASCII without spaces
    */
-  static protect(tokenProtector: DataProtector, token: string | Uint8Array): StaticVaultToken {
+  static protect(tokenProtector: DataProtector, token: string | Uint8Array, keyRing?: KeyRing): StaticVaultToken {
     if (tokenProtector === undefined || tokenProtector === null) throw new TypeError('tokenProtector must not be undefined.');
     if (typeof token !== 'string' && !(token instanceof Uint8Array)) throw new TypeError('token must be a string or a Uint8Array.');
     // Capped as every token sent is (copyTokenWithin), so one too long is refused here, not at its first use.
     if (token.length > MAX_TOKEN_LENGTH || !isValidToken(token)) {
       throw new InvalidArgumentError(`A Vault token is 1-${MAX_TOKEN_LENGTH} printable ASCII characters, with no spaces.`);
     }
-    return new StaticVaultToken(tokenProtector.encrypt(token));
+    const result = new StaticVaultToken(tokenProtector.encrypt(token));
+    return keyRing === undefined ? result : result.keepCurrent(tokenProtector, keyRing);
+  }
+
+  /**
+   * Has `keyRing` re-encrypt this token with `tokenProtector`, a protector on that ring, each time a
+   * new key version becomes current - before the version it superseded can retire - so the token keeps
+   * decrypting for as long as the ring does. Call it as soon as the token is protected (for a login's
+   * {@link VaultResponseAuth.clientToken}, on the response): a rotation before the call isn't seen. A
+   * later call replaces an earlier one. A re-encryption that fails (the token isn't protected by
+   * tokenProtector) leaves the token as it was, so the request that uses it fails as it would have. A
+   * ring without addRotationCallback gives no notice, so the token isn't kept current.
+   * @returns this token
+   * @throws TypeError tokenProtector or keyRing is missing
+   */
+  keepCurrent(tokenProtector: DataProtector, keyRing: KeyRing): this {
+    if (tokenProtector === undefined || tokenProtector === null) throw new TypeError('tokenProtector must not be undefined.');
+    if (keyRing === undefined || keyRing === null) throw new TypeError('keyRing must not be undefined.');
+    this.#onRotated = () => this.#reEncrypt(tokenProtector);
+    keyRing.addRotationCallback?.(this.#onRotated);
+    return this;
+  }
+
+  // Decrypts into a buffer, encrypts under the current key, swaps, zeroes. Quietly: a request still
+  // reports a token that won't decrypt.
+  #reEncrypt(tokenProtector: DataProtector): void {
+    let token: Uint8Array | undefined;
+    try {
+      token = new Uint8Array(tokenProtector.maxDecryptedLength(this.#protectedToken));
+      const length = tokenProtector.decrypt(this.#protectedToken, token);
+      this.#protectedToken = tokenProtector.encrypt(token.subarray(0, length));
+    } catch {
+      // Left as it was: see above.
+    } finally {
+      wipe(token);
+    }
   }
 
   getToken(): Promise<string> {

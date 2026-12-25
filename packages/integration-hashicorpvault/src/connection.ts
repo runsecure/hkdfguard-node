@@ -60,8 +60,8 @@ export interface VaultApiBase {
  * @throws InvalidArgumentError ERR_HKDFGUARD_INVALID_VAULT_ADDRESS
  */
 export function apiBase(address: string, carries: string, options?: { allowUnencryptedHttp?: boolean }): VaultApiBase {
-  // The address without any credentials, query or fragment it holds: the message reaches logs.
-  const invalid = (problem: string) => new InvalidArgumentError(`Vault's address '${withoutSecrets(address)}' ${problem}`, 'ERR_HKDFGUARD_INVALID_VAULT_ADDRESS');
+  // The message reaches logs, so quotes nothing of the address that may be a credential.
+  const invalid = (problem: string) => new InvalidArgumentError(`Vault's address ${shownAddress(address)} ${problem}`, 'ERR_HKDFGUARD_INVALID_VAULT_ADDRESS');
   if (/^unix:/i.test(address)) {
     throw invalid("is a unix socket, which can't be connected to here: reach Vault (or its agent) over https, or http on loopback.");
   }
@@ -98,7 +98,14 @@ export function apiBase(address: string, carries: string, options?: { allowUnenc
   };
 }
 
-// `address` as a message may quote it: without a query or fragment, and without whatever precedes
+// A caller's address as a message may quote it. One with an '@' isn't quoted at all: a password's
+// own '#', '?' or '/' ends the authority early, so "https://admin:S3cr#tpw@vault" reads as the host
+// "admin" and any part of it kept could be the start of the password (as .NET's VaultHttp.Redacted).
+function shownAddress(address: string): string {
+  return address.includes('@') ? "(not shown: it holds an '@', so part of it may be credentials)" : `'${withoutSecrets(address)}'`;
+}
+
+// A request's or redirect's URL as an error may keep it: without a query or fragment, and without whatever precedes
 // the last '@' after its scheme - user info, however malformed. A password or a token put in an
 // address by mistake is refused, but never repeated.
 export function withoutSecrets(address: string): string {
@@ -203,6 +210,20 @@ export interface VaultConnectionOptions {
 const CONNECTION_FIELDS: (keyof VaultConnectionOptions)[] = ['mountPath', 'namespace', 'timeoutMs', 'retryCount', 'retryDelayMs', 'agent', 'tls'];
 
 /**
+ * A copy of `given` holding only its own members, refusing any that is neither a
+ * VaultConnectionOptions member nor one `ownFields` names. An integration reads every option from
+ * this copy, never from the caller's object: that one also inherits whatever a polluted
+ * Object.prototype holds, such as a `tls` that turns certificate verification off.
+ * @param where names the options in messages, e.g. "HashiCorpVaultSecretCacheOptions"
+ * @throws InvalidArgumentError `given` isn't a plain object, or a member is unknown
+ */
+export function ownConnectionOptions<T extends VaultConnectionOptions>(
+  given: T, where: string, ownFields: readonly Exclude<keyof T & string, keyof VaultConnectionOptions>[] = [],
+): T {
+  return ownOptions(given, [...CONNECTION_FIELDS, ...ownFields] as (keyof T & string)[], where);
+}
+
+/**
  * `given`'s connection settings, every default applied (the mount path `defaultMountPath`) and
  * checked: the agent and tls ({@link checkTlsOptions}), the types, then the values
  * ({@link checkConnectionSettings}). Only an undefined member takes its default: null is a value of
@@ -215,7 +236,7 @@ export function checkConnectionOptions<T extends VaultConnectionOptions>(
   given: T, defaultMountPath: string, where = 'VaultConnectionOptions', ownFields: readonly Exclude<keyof T & string, keyof VaultConnectionOptions>[] = [],
 ): VaultConnectionSettings {
   // Only the options' own members, and none they don't know (security review L34, H16).
-  const options = ownOptions(given, [...CONNECTION_FIELDS, ...ownFields] as (keyof T & string)[], where);
+  const options = ownConnectionOptions(given, where, ownFields);
   const or = <T>(value: T | undefined, fallback: T): T => (value === undefined ? fallback : value);
   const settings: VaultConnectionSettings = {
     mountPath: or(options.mountPath, defaultMountPath),

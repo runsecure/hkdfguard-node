@@ -330,6 +330,15 @@ describe('HashiCorpVaultSecretPipelineWriter', () => {
     assert.throws(() => create('http://vault.example.com', f.token),
       (error: unknown) => error instanceof InvalidArgumentError && error.code === 'ERR_HKDFGUARD_INVALID_VAULT_ADDRESS');
     assert.throws(() => create(f.vault.address, f.token, { kvVersion: 3 as VaultKvVersion }), InvalidArgumentError);
+    // An option on a polluted Object.prototype isn't read: each would be refused if it were.
+    for (const [name, value] of [['tls', 'polluted'], ['agent', 'polluted'], ['kvVersion', 9], ['defaultKey', '']] as const) {
+      Object.defineProperty(Object.prototype, name, { value, configurable: true, writable: true });
+      try {
+        assert.doesNotThrow(() => create(f.vault.address, f.token, {}), name);
+      } finally {
+        delete (Object.prototype as Record<string, unknown>)[name];
+      }
+    }
     assert.throws(() => create(f.vault.address, f.token, { defaultKey: '' }), InvalidArgumentError);
     assert.throws(() => create(f.vault.address, f.token, { defaultKey: 'a#b' }), InvalidArgumentError);
     assert.throws(() => create(f.vault.address, f.token, { mountPath: '../x' }), InvalidArgumentError);
