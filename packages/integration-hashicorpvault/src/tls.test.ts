@@ -507,8 +507,8 @@ describe('VaultTlsOptions: presenting a client certificate', () => {
     const safe = tlv(0x30, certificateBag(pemDer('client.pem')), bag('2a864886f70d010c0a0101', pkcs8));
     const store = writeStore('plainkey.p12', pfx(tlv(0x30, dataInfo(safe)), PASSWORD));
     assert.throws(() => createVaultAgent({ ...keyStore('client.p12'), clientKeyStoreFile: store }), refused(/holds a private key that isn't encrypted/));
-    // As a trust store, its keys aren't read: only its certificates are.
-    assert.doesNotThrow(() => createVaultAgent({ ...trustStore(), trustStoreFile: store }));
+    // As a trust store too, though its keys aren't read.
+    assert.throws(() => createVaultAgent({ ...trustStore(), trustStoreFile: store }), refused(/holds a private key that isn't encrypted/));
   });
 
   it('refuses a JKS client key store', () => {

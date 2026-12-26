@@ -171,7 +171,12 @@ it is the only thing that ties the file to its password: without one, a file of 
 key and certificate would read under any password. OpenSSL, keytool and Windows always write one
 unless told not to (`-nomac`); a plaintext key (`-keypbe NONE`) is refused as a plaintext PEM key is
 when a password is named. A file read without a password, under `AllowUnprotectedPrivateKey`, needs
-neither, and its key is reported as an unprotected key file.
+neither, and its key is reported as an unprotected key file. Without that setting, a file read for its
+certificate alone (`RequirePrivateKey` off) is held to the same rule, with a password or without.
+
+A certificate file (`File.Path` in PEM format, or `Linux.CertificateFile`) that holds a private key as
+well, encrypted or not, is refused with `InvalidCertificateFileError`. Give the certificate, and its
+chain, alone there, and the key in its own file (`KeyPath`) or provider.
 
 Every file - a PKCS#12, a PEM certificate or key, a Linux provider's certificate and key file - is
 read through `readTrustedFile` (`@runsecure/hkdfguard-securefile`): it is refused, with a

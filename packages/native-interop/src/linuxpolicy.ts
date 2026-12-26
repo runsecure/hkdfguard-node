@@ -1,3 +1,4 @@
+import type { ElfSearchPaths } from './elf.js';
 import { NotInstalledError, UnsupportedPlatformError, UntrustedError } from './errors.js';
 import { PROBE_EXPORT } from './macpolicy.js';
 import { ENOENT, ENOTDIR, FileType, PERM_GROUP_WRITE, PERM_OTHER_WRITE, type FileStatus } from './unixpath.js';
@@ -18,7 +19,9 @@ import { ENOENT, ENOTDIR, FileType, PERM_GROUP_WRITE, PERM_OTHER_WRITE, type Fil
  *     LD_PROFILE and LD_DYNAMIC_WEAK, which change how the linker binds the library's symbols and
  *     have no use in production, must be unset. The environment the process started with is
  *     /proc/self/environ; if that can't be read, the load is refused, since the current environment
- *     may no longer show what the linker read at startup.
+ *     may no longer show what the linker read at startup. The executable's own DT_RPATH, which the
+ *     linker searches first for everything loaded into the process, must pass the same checks; the
+ *     list run in check 4 can't see it, since it runs without the executable.
  *  4. What would be loaded. Before dlopen, the process's own dynamic linker is asked, in list mode
  *     (ld.so --list, the mechanism ldd uses), where it would find every object the library pulls
  *     in, under the LD_LIBRARY_PATH, LD_PRELOAD and GLIBC_TUNABLES the process started with (the
@@ -371,6 +374,38 @@ export function linuxVerifyEnvironment(environment: ReadonlyMap<string, readonly
           throw untrustedVariable(variable, value, `'${entry}', a bare name whose location can't be checked; name the audit module by its full path`);
         }
       }
+    }
+  }
+}
+
+/**
+ * Requires every folder on the executable's DT_RPATH to pass the path checks: the dynamic linker
+ * searches it, before LD_LIBRARY_PATH, for the dependencies of every library loaded into the process,
+ * and list mode, which runs without the executable, doesn't. A DT_RUNPATH is only for the
+ * executable's own dependencies, and makes the linker ignore its DT_RPATH. A folder that doesn't
+ * exist is allowed where only root could create it. `executable` is its real path, whose folder
+ * $ORIGIN stands for.
+ */
+export function linuxVerifyExecutableSearchPath(executable: string, { rpath, runpath }: ElfSearchPaths,
+  resolveTrusted: (path: string, expected: FileType) => void): void {
+  if (runpath !== undefined || rpath === undefined || rpath === '') return;
+  const what = `The executable '${executable}' has a library search path (DT_RPATH '${rpath}')`;
+  const origin = linuxParentOf(executable);
+  for (const raw of rpath.split(':')) {
+    // Replaced through a function: a folder's name may hold what a replacement string gives a meaning.
+    const entry = raw.replaceAll('${ORIGIN}', () => origin).replaceAll('$ORIGIN', () => origin);
+    const problem = entry === '' ? 'an empty entry, which means the working directory'
+      : entry.includes('$') ? `'${raw}', which uses a dynamic string token ($LIB or $PLATFORM) that can't be checked in advance`
+        : !entry.startsWith('/') ? `'${raw}', which is relative to the working directory`
+          : undefined;
+    if (problem !== undefined) {
+      throw new UntrustedError(`${what} with ${problem}; the dynamic linker could load the HkdfGuard native library's dependencies from there. Refusing to load it.`);
+    }
+    try {
+      resolveTrusted(entry, FileType.Directory);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new UntrustedError(`${what} naming '${entry}', which the dynamic linker could load the HkdfGuard native library's dependencies from: ${reason} Make it a location only root can modify.`, { cause: error });
     }
   }
 }

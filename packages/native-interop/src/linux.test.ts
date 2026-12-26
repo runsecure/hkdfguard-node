@@ -15,10 +15,10 @@ import { NotInstalledError, UntrustedError } from './errors.js';
 import { HkdfGuardNative } from './hkdfguardnative.js';
 import { hostLibrary } from './host.js';
 import { WRAPPED_MAX_LENGTH } from './library.js';
-import { linuxListDependencies, linuxQueryPackages, linuxReadLink, linuxStatus, linuxTrustedFile, linuxVerifyBeforeLoading } from './linux.js';
+import { linuxExecutableSearchPaths, linuxListDependencies, linuxQueryPackages, linuxReadLink, linuxStatus, linuxTrustedFile, linuxVerifyBeforeLoading } from './linux.js';
 import {
   ENV_AUDIT, ENV_LIBRARY_PATH, ENV_PRELOAD, linuxParseListing, linuxReadEnvironment, linuxResolveTrusted, linuxVerifyDependencies,
-  linuxVerifyEnvironment, linuxVerifyListing, linuxVerifyLoadedImage,
+  linuxVerifyEnvironment, linuxVerifyExecutableSearchPath, linuxVerifyListing, linuxVerifyLoadedImage,
 } from './linuxpolicy.js';
 import { PROBE_EXPORT } from './macpolicy.js';
 import { nativeAddon } from './native.js';
@@ -161,6 +161,12 @@ describe('the Linux loader against the real system', { skip: process.platform !=
     const block = readFileSync('/proc/self/environ');
     const values = linuxReadEnvironment({}, block);
     assert.deepEqual([...values.keys()].sort(), [ENV_AUDIT, 'LD_DYNAMIC_WEAK', ENV_LIBRARY_PATH, ENV_PRELOAD, 'LD_PROFILE']);
+  });
+
+  it("reads and trusts this process's executable's search path", () => {
+    const { executable, searchPaths } = linuxExecutableSearchPaths();
+    assert.ok(executable.startsWith('/') && existsSync(executable), executable);
+    linuxVerifyExecutableSearchPath(executable, searchPaths, (p, type) => { resolveReal(p, type, true); });
   });
 
   it('probes tell a missing path from a present one', () => {

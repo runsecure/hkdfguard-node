@@ -4,7 +4,7 @@ import { NotInstalledError, UnsupportedPlatformError, UntrustedError } from './e
 import {
   LINUX_MAX_SYMBOLIC_LINKS, linuxCandidatePaths, linuxChoosePath, linuxListingEnvironment, linuxParentOf, linuxParseListing,
   LINUX_DPKG_QUERY, LINUX_MINIMUM_LIBRARY_VERSION, LINUX_RPM, linuxPackagePaths, linuxPackageVersion, linuxParsePackageVersion, linuxRequireMinimumVersion,
-  linuxReadEnvironment, linuxResolveTrusted, linuxStartupEnvironment, linuxVerifyDependencies, linuxVerifyEnvironment, linuxVerifyListing, linuxVerifyPreloaded,
+  linuxReadEnvironment, linuxResolveTrusted, linuxStartupEnvironment, linuxVerifyDependencies, linuxVerifyEnvironment, linuxVerifyExecutableSearchPath, linuxVerifyListing, linuxVerifyPreloaded,
   linuxVerifyLoadedImage,
 } from './linuxpolicy.js';
 import { PROBE_EXPORT } from './macpolicy.js';
@@ -219,6 +219,38 @@ describe('Linux environment', () => {
     const cause = new Error("statx('/srv') failed with errno 13");
     assert.throws(() => linuxVerifyEnvironment(new Map([['LD_LIBRARY_PATH', ['/srv/lib']]]), () => { throw cause; }),
       (e: unknown) => e instanceof UntrustedError && e.message.includes('errno 13') && e.cause === cause);
+  });
+});
+
+describe("Linux executable's DT_RPATH", () => {
+  const verify = (rpath: string | undefined, { runpath, executable = '/usr/bin/node' }: { runpath?: string; executable?: string } = {}) =>
+    linuxVerifyExecutableSearchPath(executable, { rpath, runpath }, (p, type) => { standardHost().resolve(p, type, true); });
+
+  it('passes none, root-controlled folders, and folders only root could create', () => {
+    for (const rpath of [undefined, '', LIB_DIR, `/usr/lib64:${LIB_DIR}`, '/opt/not/installed/yet', '$ORIGIN/../lib', '${ORIGIN}/../lib64', '$ORIGIN']) verify(rpath);
+    verify('$ORIGIN/usr/lib', { executable: '/node' });
+  });
+
+  it('is ignored beside a DT_RUNPATH, as the linker ignores it', () => {
+    verify('/home/dev/lib', { runpath: '/usr/lib' });
+    verify('/home/dev/lib', { runpath: '' });
+  });
+
+  it('refuses folders others can write, $ORIGIN expanded', () => {
+    untrusted(() => verify('/home/dev/lib'), "The executable '/usr/bin/node'", "DT_RPATH '/home/dev/lib'", "naming '/home/dev/lib'", 'Make it a location only root can modify');
+    untrusted(() => verify('/usr/lib:/home/dev/lib/not-yet'));
+    for (const rpath of ['$ORIGIN/lib', '${ORIGIN}/lib']) untrusted(() => verify(rpath, { executable: '/home/dev/node' }), "naming '/home/dev/lib'");
+    // A folder's name is put in as it is, never read as a replacement pattern.
+    const resolved: string[] = [];
+    linuxVerifyExecutableSearchPath("/opt/$&'/node", { rpath: '/usr/lib', runpath: undefined }, (p) => { resolved.push(p); });
+    assert.deepEqual(resolved, ['/usr/lib']);
+    untrusted(() => verify('$ORIGIN/lib', { executable: '/opt/$&/node' }), 'dynamic string token');
+  });
+
+  it('refuses empty, relative and other-token entries', () => {
+    for (const rpath of [':/usr/lib', '/usr/lib:', '/usr/lib::/usr/lib64']) untrusted(() => verify(rpath), 'an empty entry, which means the working directory', 'Refusing to load it');
+    for (const rpath of ['lib', './lib']) untrusted(() => verify(rpath), `'${rpath}', which is relative to the working directory`);
+    for (const rpath of ['/usr/$LIB', '$ORIGIN/${PLATFORM}']) untrusted(() => verify(rpath), `'${rpath}', which uses a dynamic string token`);
   });
 });
 

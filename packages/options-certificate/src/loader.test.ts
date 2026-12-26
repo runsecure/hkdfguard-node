@@ -278,6 +278,25 @@ describe('CertificateOptionsLoader from a file', { skip }, () => {
     await loaded.close();
   });
 
+  it('holds a PKCS#12 file read for its certificate alone to the same protection, with or without a password', async () => {
+    const key = rsaKey(1);
+    const only = { requirePrivateKey: false };
+    const noMac = write('certs.pfx', pkcs12({ keys: [], certificates: [certificate(key)], certificateEncryption: 'none', mac: 'none' }));
+    const plainKey = (password?: Buffer) => write(password ? 'stray.pfx' : 'stray-nopass.pfx',
+      pkcs12({ keys: [key.privateKey], certificates: [certificate(key)], ...(password ? { password } : {}), keyEncryption: 'none', certificateEncryption: 'none', mac: 'sha256' }));
+    const refused = (pattern: RegExp) => (error: Error) => error instanceof InvalidCertificateFileError && pattern.test(error.message);
+    const withPassword = loader({ passwords: new FakePasswords() });
+    await assert.rejects(withPassword.load(pfxOptions(noMac, 'tls-password', only)), refused(/no integrity MAC/));
+    await assert.rejects(withPassword.load(pfxOptions(plainKey(utf8()), 'tls-password', only)), refused(/isn't encrypted/));
+    await assert.rejects(loader().load(pfxOptions(noMac, null, only)), refused(/no integrity MAC.*AllowUnprotectedPrivateKey/));
+    await assert.rejects(loader().load(pfxOptions(plainKey(), null, only)), refused(/isn't encrypted.*AllowUnprotectedPrivateKey/));
+    for (const path of [noMac, plainKey()]) {
+      const loaded = await loader().load(pfxOptions(path, null, { ...only, allowUnprotected: true }));
+      assert.equal(loaded.hasPrivateKey, false);
+      await loaded.close();
+    }
+  });
+
   it('needs a PKCS#12 password even for the certificate alone', async () => {
     const passwords = new FakePasswords();
     const loaded = await loader({ passwords }).load(pfxOptions(fixture('openssl-aes.pfx'), 'tls-password', { requirePrivateKey: false }));
@@ -370,6 +389,24 @@ describe('CertificateOptionsLoader from a file', { skip }, () => {
       const loaded = await loader().load(pemOptions(path, undefined, null, { requirePrivateKey: false }));
       assert.ok(loaded.certificate.raw.equals(der));
       await loaded.close();
+    }
+  });
+
+  it('refuses a certificate file that holds a private key too, of any kind, naming the option', async () => {
+    const key = rsaKey();
+    const crt = pem(certificate(key));
+    const encrypted = key.privateKey.export({ format: 'pem', type: 'pkcs8', cipher: 'aes-256-cbc', passphrase: utf8() });
+    const refused = (setting: string) => (error: Error) => error instanceof InvalidCertificateFileError
+      && error.message === `${setting} holds a private key. Give the certificate alone there, and the key in its own file or provider.`;
+    const keyPath = write('own.key', encrypted);
+    for (const privateKey of [encrypted, ...(['pkcs8', 'pkcs1'] as const).map((type) => key.privateKey.export({ format: 'pem', type })),
+      ecKey().privateKey.export({ format: 'pem', type: 'sec1' })]) {
+      for (const combined of [[crt, Buffer.from(privateKey)], [Buffer.from(privateKey), crt]]) {
+        const path = write('combined.pem', Buffer.concat(combined));
+        await assert.rejects(loader({ passwords: new FakePasswords() }).load(pemOptions(path, keyPath)), refused('File.Path'));
+        await assert.rejects(loader().load(pemOptions(path, undefined, null, { requirePrivateKey: false })), refused('File.Path'));
+        await assert.rejects(loader({ platform: 'linux' }).load({ linux: { certificateFile: path }, requirePrivateKey: false }), refused('Linux.CertificateFile'));
+      }
     }
   });
 

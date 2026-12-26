@@ -118,6 +118,18 @@ describe('winRevocationDecision', () => {
     assert.throws(() => winRevocationDecision(path, 0x800B010C), (e: unknown) => e instanceof UntrustedError && e.message.includes('revoked'));
     // A signed 32-bit HRESULT, as a C LONG may arrive, is the same code.
     assert.throws(() => winRevocationDecision(path, 0x800B010C | 0), UntrustedError);
+    // CRYPT_E_REVOKED, the revocation provider's own code for it.
+    for (const status of [0x80092010, 0x80092010 | 0]) {
+      assert.throws(() => winRevocationDecision(path, status), (e: unknown) => e instanceof UntrustedError
+        && e.message === `'${path}' is signed with a certificate that has been revoked; refusing to load it. Install a current release.`);
+    }
+  });
+
+  it('refuses a certificate this machine explicitly distrusts', () => {
+    for (const status of [0x800B0111, 0x800B0111 | 0]) {
+      assert.throws(() => winRevocationDecision(path, status), (e: unknown) => e instanceof UntrustedError
+        && e.message === `'${path}' is signed with a certificate this machine explicitly distrusts (it is in an Untrusted Certificates store); refusing to load it.`);
+    }
   });
 
   it('lets every other result continue, so an offline host still starts', () => {

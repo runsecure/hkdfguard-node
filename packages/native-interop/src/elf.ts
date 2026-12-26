@@ -3,9 +3,10 @@ import { UntrustedError } from './errors.js';
 
 /*
  * Reads the DT_NEEDED entries - the shared libraries an ELF object asks the dynamic linker to load -
+ * its DT_RPATH and DT_RUNPATH - where that linker searches for them -
  * and the PT_INTERP path - the dynamic linker an executable names - from a 64-bit little-endian ELF
  * file (x64 and arm64 Linux). Only the ELF header, the program headers, the interpreter path, the
- * dynamic segment and its string table are read, each bounded. Anything malformed is
+ * dynamic segment and the strings it names are read, each bounded. Anything malformed is
  * refused: the caller is deciding whether to trust what the file pulled into the process.
  */
 
@@ -14,6 +15,8 @@ const PROGRAM_HEADER_SIZE = 56;
 const DYNAMIC_ENTRY_SIZE = 16;
 const MAX_PROGRAM_HEADERS = 4096;
 const MAX_SEGMENT_BYTES = 1 << 20;
+/** Strings are read from the string table in pieces of this size, up to MAX_SEGMENT_BYTES each. */
+const STRING_CHUNK_BYTES = 4096;
 const PT_LOAD = 1;
 const PT_DYNAMIC = 2;
 const PT_INTERP = 3;
@@ -23,6 +26,8 @@ const DT_NULL = 0n;
 const DT_NEEDED = 1n;
 const DT_STRTAB = 5n;
 const DT_STRSZ = 10n;
+const DT_RPATH = 15n;
+const DT_RUNPATH = 29n;
 
 /** Reads exactly `count` bytes at `offset`, or undefined if the file is shorter. */
 export type ReadAt = (offset: number, count: number) => Uint8Array | undefined;
@@ -90,8 +95,26 @@ export function elfReadInterpreter(path: string, readAt: ReadAt): string | undef
   return undefined;
 }
 
+/** The library search paths an ELF object carries, each undefined if it has none. */
+export interface ElfSearchPaths {
+  readonly rpath: string | undefined;
+  readonly runpath: string | undefined;
+}
+
 /** The DT_NEEDED names of an ELF image read through `readAt`, in file order. `path` names it in errors. */
 export function elfReadNeeded(path: string, readAt: ReadAt): string[] {
+  return readDynamic(path, readAt).needed;
+}
+
+/** The DT_RPATH and DT_RUNPATH of an ELF image read through `readAt`. `path` names it in errors. */
+export function elfReadSearchPaths(path: string, readAt: ReadAt): ElfSearchPaths {
+  const { rpath, runpath } = readDynamic(path, readAt);
+  return { rpath, runpath };
+}
+
+/** The dynamic segment's DT_NEEDED names, in file order, and its DT_RPATH and DT_RUNPATH. */
+function readDynamic(path: string, readAt: ReadAt): ElfSearchPaths & { readonly needed: string[] } {
+  const none = { needed: [], rpath: undefined, runpath: undefined };
   const { headers, size: programHeaderSize, count: programHeaderCount } = readProgramHeaders(path, readAt);
   const loads: { virtualAddress: bigint; fileSize: bigint; offset: number }[] = [];
   let dynamic: { offset: number; size: number } | undefined;
@@ -104,10 +127,12 @@ export function elfReadNeeded(path: string, readAt: ReadAt): string[] {
     if (type === PT_LOAD) loads.push({ virtualAddress, fileSize, offset });
     else if (type === PT_DYNAMIC) dynamic = { offset, size: sizeOf(path, fileSize, 'dynamic segment') };
   }
-  if (dynamic === undefined) return [];
+  if (dynamic === undefined) return none;
 
   const entries = read(path, readAt, dynamic.offset, dynamic.size - (dynamic.size % DYNAMIC_ENTRY_SIZE), 'dynamic segment');
   const neededOffsets: bigint[] = [];
+  let rpathOffset: bigint | undefined;
+  let runpathOffset: bigint | undefined;
   let stringTableAddress: bigint | undefined;
   let stringTableSize: bigint | undefined;
   for (let at = 0; at + DYNAMIC_ENTRY_SIZE <= entries.byteLength; at += DYNAMIC_ENTRY_SIZE) {
@@ -115,12 +140,14 @@ export function elfReadNeeded(path: string, readAt: ReadAt): string[] {
     const value = entries.getBigUint64(at + 8, true);
     if (tag === DT_NULL) break;
     if (tag === DT_NEEDED) neededOffsets.push(value);
+    else if (tag === DT_RPATH) rpathOffset = value;
+    else if (tag === DT_RUNPATH) runpathOffset = value;
     else if (tag === DT_STRTAB) stringTableAddress = value;
     else if (tag === DT_STRSZ) stringTableSize = value;
   }
-  if (neededOffsets.length === 0) return [];
+  if (neededOffsets.length === 0 && rpathOffset === undefined && runpathOffset === undefined) return none;
   if (stringTableAddress === undefined || stringTableSize === undefined) {
-    throw malformed(path, 'it names dependencies but has no string table');
+    throw malformed(path, 'it names dependencies or search paths but has no string table');
   }
 
   // DT_STRTAB is a virtual address; the PT_LOAD segment containing it maps it to the file.
@@ -129,14 +156,35 @@ export function elfReadNeeded(path: string, readAt: ReadAt): string[] {
   if (containing === undefined) throw malformed(path, 'its string table lies outside every loaded segment');
 
   const tableOffset = offsetOf(path, BigInt(containing.offset) + (address - containing.virtualAddress));
-  const table = read(path, readAt, tableOffset, sizeOf(path, stringTableSize, 'string table'), 'string table');
-  const bytes = new Uint8Array(table.buffer, table.byteOffset, table.byteLength);
-  return neededOffsets.map((offset) => {
-    const start = offset < BigInt(bytes.length) ? Number(offset) : -1;
-    const end = start < 0 ? -1 : bytes.indexOf(0, start);
-    if (end < 0) throw malformed(path, 'a dependency name runs past its string table');
-    return new TextDecoder().decode(bytes.subarray(start, end));
-  });
+  const tableSize = offsetOf(path, stringTableSize);
+  // Strictly: a lossy decoding would name some other file or folder than the linker reads.
+  const strict = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  const stringAt = (offset: bigint, what: string): string => {
+    // Only the string is read, never the whole table: node's own executable exports V8's symbols, so
+    // its table is megabytes long.
+    const chunks: Uint8Array[] = [];
+    let length = 0;
+    for (let at = Number(offset); ; at += STRING_CHUNK_BYTES) {
+      if (at >= tableSize) throw malformed(path, `${what} runs past its string table`);
+      if (length >= MAX_SEGMENT_BYTES) throw malformed(path, `${what} is implausibly long`);
+      const piece = read(path, readAt, tableOffset + at, Math.min(STRING_CHUNK_BYTES, tableSize - at), 'string table');
+      const bytes = new Uint8Array(piece.buffer, piece.byteOffset, piece.byteLength);
+      const end = bytes.indexOf(0);
+      chunks.push(end < 0 ? bytes : bytes.subarray(0, end));
+      length += chunks.at(-1)!.length;
+      if (end >= 0) break;
+    }
+    try {
+      return strict.decode(Buffer.concat(chunks, length));
+    } catch {
+      throw malformed(path, `${what} isn't valid UTF-8`);
+    }
+  };
+  return {
+    needed: neededOffsets.map((offset) => stringAt(offset, 'a dependency name')),
+    rpath: rpathOffset === undefined ? undefined : stringAt(rpathOffset, 'its DT_RPATH'),
+    runpath: runpathOffset === undefined ? undefined : stringAt(runpathOffset, 'its DT_RUNPATH'),
+  };
 }
 
 /** Opens `path` and parses it through `parse`, which reads it with a {@link ReadAt}. */
@@ -161,6 +209,11 @@ function withFile<T>(path: string, parse: (path: string, readAt: ReadAt) => T): 
 /** The DT_NEEDED names of the ELF file at `path`. */
 export function elfReadNeededFile(path: string): string[] {
   return withFile(path, elfReadNeeded);
+}
+
+/** The DT_RPATH and DT_RUNPATH of the ELF file at `path`. */
+export function elfReadSearchPathsFile(path: string): ElfSearchPaths {
+  return withFile(path, elfReadSearchPaths);
 }
 
 /** The PT_INTERP path of the ELF file at `path`, or undefined if it has none. */

@@ -197,7 +197,12 @@ The password is a secret in the `ProtectedReadOnlyCache` given to the loader - a
 Windows exports) is refused: re-export it with `openssl pkcs12 -export` from OpenSSL 3, without
 `-legacy`. With a password named, a PKCS#12 must carry its integrity MAC (not `-nomac`) and its key
 must be encrypted (not `-keypbe NONE`): otherwise nothing ties the file to the password, and a
-planted file of anyone's key would load under it.
+planted file of anyone's key would load under it. The same holds for a PKCS#12 read for its certificate
+alone (`RequirePrivateKey` off), with a password or without, unless `AllowUnprotectedPrivateKey` is set.
+
+A PEM `Path`, like a Linux source's `CertificateFile`, holds certificates only: the leaf and its
+chain. A combined certificate-and-key file is refused, whether or not the key is encrypted, even with
+`RequirePrivateKey` off. Move the key to a file of its own, and name it in `KeyPath`.
 
 > **Security:** The password is read into a buffer and zeroed as soon as the key is read; it never
 > becomes a string. The key is held sealed in memory and wiped by `close()`. What can't be wiped from

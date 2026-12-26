@@ -105,7 +105,7 @@ export function winLoadFrom(native: NativeAddon, path: string, expectedPublisher
   winVerifyImageKindOf(path);
   const version = native.fileVersion!(path);
   winRequireMinimumVersion(path, version);
-  // A second, separate pass, now checking revocation (network allowed); only a definite revocation refuses.
+  // A second, separate pass, now checking revocation (network allowed); only a definite revocation or explicit distrust refuses.
   winRevocationDecision(path, native.revocationStatus!(path));
 
   // Absolute path, so no probing for the library itself; its own imports come from System32 only.

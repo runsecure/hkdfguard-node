@@ -60,7 +60,8 @@ Get-AuthenticodeSignature "$env:ProgramFiles\HkdfGuard\v1\HkdfGuard.dll" | Selec
 
 `Status` must be `Valid`. When it loads the library, `@runsecure/hkdfguard-native-interop` also
 checks whether the signing certificate has been revoked, fetching revocation data if the host can reach it. Only a
-definite revocation stops the load; an offline host still starts.
+definite revocation, or a certificate in this machine's Untrusted Certificates store, stops the load;
+an offline host still starts.
 
 **macOS:** install the native package system-wide, to `/Library/Application Support/HkdfGuard/v1`.
 (A per-user install at `~/.hkdfguard/v1` is also loaded, but only when there is no system-wide

@@ -117,15 +117,24 @@ export function winVerifyTrustedOnly(security: WinSecurity, displayPath: string,
 /** The signer policy: the expected publisher, the Code Signing and profile EKUs, and the pinned root. */
 /** CERT_E_REVOKED: WinVerifyTrust's answer when a certificate in the signer's chain has definitely been revoked. */
 export const WIN_CERT_E_REVOKED = 0x800B010C;
+/** CRYPT_E_REVOKED: the same answer, as the revocation provider itself gives it. */
+export const WIN_CRYPT_E_REVOKED = 0x80092010;
+/** TRUST_E_EXPLICIT_DISTRUST: a certificate in the chain is in one of this machine's Untrusted Certificates stores. */
+export const WIN_TRUST_E_EXPLICIT_DISTRUST = 0x800B0111;
 
 /**
- * The rule for the revocation pass: refuse only a definite revocation. Every other result - success,
+ * The rule for the revocation pass: refuse only a definite revocation, or a certificate this machine
+ * explicitly distrusts. Every other result - success,
  * revocation servers offline (CRYPT_E_REVOCATION_OFFLINE), no revocation check possible
  * (CRYPT_E_NO_REVOCATION_CHECK), CERT_E_REVOCATION_FAILURE, or anything else - lets the load continue:
  * the first pass already validated the signature and its pins, and an offline host must still start.
  */
 export function winRevocationDecision(path: string, status: number): void {
-  if ((status >>> 0) === WIN_CERT_E_REVOKED) {
+  const code = status >>> 0;
+  if (code === WIN_TRUST_E_EXPLICIT_DISTRUST) {
+    throw new UntrustedError(`'${path}' is signed with a certificate this machine explicitly distrusts (it is in an Untrusted Certificates store); refusing to load it.`);
+  }
+  if (code === WIN_CERT_E_REVOKED || code === WIN_CRYPT_E_REVOKED) {
     throw new UntrustedError(`'${path}' is signed with a certificate that has been revoked; refusing to load it. Install a current release.`);
   }
 }

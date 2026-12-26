@@ -280,7 +280,10 @@ where `dlopen` will. Those come from `/proc/self/environ`; if the process can't 
 isn't mounted, or the process made itself non-dumpable before first using the library), the load is
 refused, because the current environment may no longer show what the linker read at startup.
 `LD_PROFILE` and `LD_DYNAMIC_WEAK`, which change how symbols are bound and
-have no production use, refuse the load. After loading, each object `LD_PRELOAD` named without a
+have no production use, refuse the load. The Node.js executable's own `DT_RPATH`, which the linker
+searches for every library's dependencies, must also name only folders that pass the ownership
+checks (`$ORIGIN` is expanded; an empty or relative entry, or another token, is refused). It is
+ignored, as the linker ignores it, when the executable has a `DT_RUNPATH`. After loading, each object `LD_PRELOAD` named without a
 path must have been found in a trusted location. The Linux library is not
 content-pinned: the loader enforces where it and its dependencies come from, not what they contain,
 so verifying the packages when you install them is a required production step, not an optional

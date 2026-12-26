@@ -1,12 +1,12 @@
 import { spawnSync } from 'node:child_process';
 import { lstatSync, readFileSync, readlinkSync } from 'node:fs';
 import { errnoOf, unixProbe } from './darwin.js';
-import { elfReadInterpreterFile, elfReadNeededFile } from './elf.js';
+import { elfReadInterpreterFile, elfReadNeededFile, elfReadSearchPathsFile, type ElfSearchPaths } from './elf.js';
 import { UntrustedError } from './errors.js';
 import { BoundNativeLibrary } from './library.js';
 import {
   linuxCandidatePaths, linuxChoosePath, linuxListingEnvironment, linuxParseListing, linuxReadEnvironment, linuxResolveTrusted,
-  linuxVerifyDependencies, linuxVerifyPreloaded, linuxVerifyEnvironment, linuxVerifyListing, linuxVerifyLoadedImage,
+  linuxVerifyDependencies, linuxVerifyPreloaded, linuxVerifyEnvironment, linuxVerifyExecutableSearchPath, linuxVerifyListing, linuxVerifyLoadedImage,
   linuxStartupEnvironment, LINUX_STARTUP_ENVIRONMENT, linuxPackagePaths, linuxPackageVersion, linuxParsePackageVersion, linuxRequireMinimumVersion,
 } from './linuxpolicy.js';
 import { PROBE_EXPORT } from './macpolicy.js';
@@ -126,6 +126,16 @@ export function linuxVerifyBeforeLoading(library: string, initialEnvironment: Ui
   linuxVerifyListing(library, linuxParseListing(library, output), linuxTrustedFile);
 }
 
+/** This process's executable - its real path - and the library search paths it carries. One that can't be read refuses the load. */
+export function linuxExecutableSearchPaths(): { executable: string; searchPaths: ElfSearchPaths } {
+  try {
+    return { executable: readlinkSync('/proc/self/exe'), searchPaths: elfReadSearchPathsFile('/proc/self/exe') };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new UntrustedError(`Could not read this process's executable's library search path: ${reason}`, { cause: error });
+  }
+}
+
 /** Verifies and loads the Linux native library (see linuxpolicy.ts). */
 export function loadLinuxLibrary(): BoundNativeLibrary {
   const native = nativeAddon();
@@ -144,9 +154,12 @@ export function loadLinuxLibrary(): BoundNativeLibrary {
 
   const initial = linuxStartupEnvironment(() => readFileSync(LINUX_STARTUP_ENVIRONMENT));
   const environment = linuxReadEnvironment(process.env, initial);
-  linuxVerifyEnvironment(environment, (p, expected) => {
+  const trustedOrMissing = (p: string, expected: FileType): void => {
     linuxResolveTrusted(p, expected, linuxStatus, linuxReadLink, true);
-  });
+  };
+  linuxVerifyEnvironment(environment, trustedOrMissing);
+  const { executable, searchPaths } = linuxExecutableSearchPaths();
+  linuxVerifyExecutableSearchPath(executable, searchPaths, trustedOrMissing);
   linuxVerifyBeforeLoading(path, initial);
 
   let handle;

@@ -6,7 +6,7 @@ import {
   CertificateError, CertificateNotFoundError, CertificateNotValidNowError, InvalidCertificateFileError, InvalidCertificateOptionsError,
   NoPasswordSourceError, NoPrivateKeyError, PasswordNotFoundError, UnsupportedCertificateError,
 } from './errors.js';
-import { decryptPemKey, parseCertificates, plainPemKey, publicKeyOf, readWholeFile } from './files.js';
+import { decryptPemKey, holdsPrivateKey, parseCertificates, plainPemKey, publicKeyOf, readWholeFile } from './files.js';
 import { FileKeySource, LoadedCertificate, ProviderKeySource, StoreKeySource, type KeySource } from './loaded.js';
 import { readMacKeychain } from './macos.js';
 import {
@@ -100,7 +100,8 @@ export class CertificateOptionsLoader {
    * @throws NoPrivateKeyError the certificate has no private key, or it can't be opened, and one is required
    * @throws NoPasswordSourceError a password is needed and the loader has no password source
    * @throws PasswordNotFoundError the password source holds no secret by the name given
-   * @throws InvalidCertificateFileError a file isn't a certificate or key
+   * @throws InvalidCertificateFileError a file isn't a certificate or key, or a certificate file (File.Path in
+   *   PEM format, Linux.CertificateFile) holds a private key too
    * @throws WrongPasswordError the password doesn't open the key file
    * @throws OpenSslProviderUnavailableError a Linux key's provider isn't loaded into Node's OpenSSL
    * @throws UnsupportedCertificateError what this port can't open
@@ -240,9 +241,14 @@ function passwordNameOf(options: CertificateOptions): string | undefined {
 /** Reads a whole file from a trusted location, as the loader's trust and signal say ({@link readWholeFile}). */
 type ReadFile = (path: string) => Promise<Buffer>;
 
-async function readCertificates(path: string, read: ReadFile): Promise<ParsedCertificate[]> {
+// A certificate file, which holds nothing secret, so one that holds a private key as well is refused:
+// the key belongs in its own file (File.KeyPath) or in the provider. `setting` names the option.
+async function readCertificates(path: string, setting: string, read: ReadFile): Promise<ParsedCertificate[]> {
   const data = await read(path);
   try {
+    if (holdsPrivateKey(data)) {
+      throw new InvalidCertificateFileError(`${setting} holds a private key. Give the certificate alone there, and the key in its own file or provider.`);
+    }
     return parseCertificates(data, path);
   } finally {
     wipe(data);
@@ -250,7 +256,7 @@ async function readCertificates(path: string, read: ReadFile): Promise<ParsedCer
 }
 
 async function fromProvider(linux: LinuxOpenSslProviderOptions, requirePrivateKey: boolean, read: ReadFile): Promise<LoadedCertificate> {
-  const certificates = await readCertificates(linux.certificateFile!, read);
+  const certificates = await readCertificates(linux.certificateFile!, 'Linux.CertificateFile', read);
   if (!requirePrivateKey) return new LoadedCertificate(certificates, undefined);
   const provider = linux.provider ?? DEFAULTS.provider;
   const keyUri = linux.keyUri!;
@@ -286,8 +292,8 @@ async function fromProvider(linux: LinuxOpenSslProviderOptions, requirePrivateKe
 
 async function fromFile(file: CertificateFileOptions, requirePrivateKey: boolean, password: Buffer | undefined, read: ReadFile): Promise<LoadedCertificate> {
   const format = file.format ?? DEFAULTS.format;
-  if (format === CertificateFileFormat.pkcs12) return fromPkcs12(file.path!, password, requirePrivateKey, read);
-  const certificates = await readCertificates(file.path!, read);
+  if (format === CertificateFileFormat.pkcs12) return fromPkcs12(file.path!, password, requirePrivateKey, file.allowUnprotectedPrivateKey !== true, read);
+  const certificates = await readCertificates(file.path!, 'File.Path', read);
   if (!requirePrivateKey) return new LoadedCertificate(certificates, undefined);
   const data = await read(file.keyPath!);
   let privateKeyInfo: Buffer;
@@ -313,10 +319,13 @@ function withKey(certificates: ParsedCertificate[], privateKeyInfo: Buffer, desc
 // Without requirePrivateKey the file's keys are never decrypted, whatever it holds: the certificate is
 // one to trust, as a PEM certificate read without its key is, and a key found with it would make
 // createSecureContext() an identity with the system's roots in place of trusting this certificate alone.
-async function fromPkcs12(path: string, password: Buffer | undefined, requirePrivateKey: boolean, read: ReadFile): Promise<LoadedCertificate> {
+// The file must be protected all the same, as .NET's must, unless requireProtection is off
+// (AllowUnprotectedPrivateKey): without its MAC, whoever can write it can swap the certificate.
+async function fromPkcs12(path: string, password: Buffer | undefined, requirePrivateKey: boolean, requireProtection: boolean,
+  read: ReadFile): Promise<LoadedCertificate> {
   const data = await read(path);
   try {
-    const contents = decodePkcs12(data, password, requirePrivateKey);
+    const contents = decodePkcs12(data, password, requirePrivateKey, requireProtection);
     try {
       if (contents.certificates.length === 0) throw new InvalidCertificateFileError(`The PKCS#12 file '${path}' holds no certificate.`);
       const certificates = contents.certificates.map((der) => parseCertificate(der, `A certificate in '${path}'`));

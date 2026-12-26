@@ -100,7 +100,8 @@ PKCS#12's triple-DES encryption, under an HMAC - including a Java trust store of
 It refuses legacy RC2 and RC4 (`openssl pkcs12 -legacy`, older Java), JKS and JCEKS, and PBMAC1,
 each with how to re-export the store. A store must carry its integrity MAC, though RFC 7292 makes it
 optional: without one, nothing ties the store to its password, and a trust store of anyone's CA in
-plain contents would read under any password. A client key must be encrypted (not `-keypbe NONE`).
+plain contents would read under any password. A private key in
+either store must be encrypted (not `-keypbe NONE`).
 The client key reaches OpenSSL as PEM from a buffer zeroed once the secure context holds it.
 
 The test fixtures - throwaway keys and stores trusted nowhere else - are made by

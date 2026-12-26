@@ -221,6 +221,22 @@ unchanged; the repository's compatibility corpora check it.
   started with them, were decoded lossily, so a path that wasn't UTF-8 was checked as a different
   path, which usually didn't exist and so passed. Such a value is now refused with
   `UntrustedError`, naming the variable without quoting it. Other variables are never decoded.
+- **Linux: the executable's `DT_RPATH` is checked** before the native library loads, as
+  `LD_LIBRARY_PATH` is. The dynamic linker searches it for the library's dependencies, but the
+  dependency listing can't show it. A folder on it that others could write, an empty or relative
+  entry, or a token other than `$ORIGIN` refuses the load with `UntrustedError`. An executable with a
+  `DT_RUNPATH` isn't affected. As in the .NET port.
+- **Windows: more revocation answers refuse the native library.** The revocation pass refused only
+  `CERT_E_REVOKED`. It now also refuses `CRYPT_E_REVOKED`, and `TRUST_E_EXPLICIT_DISTRUST`, a signing
+  certificate in the machine's Untrusted Certificates store. An offline host still loads it.
+- **A certificate file that also holds a private key is refused (breaking).** `File.Path` in PEM format
+  and `Linux.CertificateFile` are for certificates alone. A combined certificate-and-key PEM used to
+  load, its key ignored; it now fails with `InvalidCertificateFileError`. Move the key to its own file
+  (`File.KeyPath`) or provider. As in the .NET port.
+- **A PKCS#12 file is held to its protection even when its key isn't read (breaking).** A Vault trust
+  store, or a certificate file read with `RequirePrivateKey` off, that holds a private key in the clear
+  used to load, the key ignored; it is now refused. So is a certificate file read with no password that
+  has no integrity MAC, unless `AllowUnprotectedPrivateKey` is set. As in the .NET port.
 - **On macOS, an extended ACL counts as permissions in the native loader.** The loader checked only
   owners and mode bits, so `chmod +a "everyone allow write"` on the library or a folder above it
   went unseen. An ACL entry that lets anyone but the install's owners change a component (write,
@@ -573,6 +589,11 @@ unchanged; the repository's compatibility corpora check it.
   result `success`, `not_found` or `error`. A stored value that fails to decrypt is also logged as
   event 2, `OperationFailed`. Dashboards that sum this metric without filtering by
   `hkdfguard.operation.name` will rise. As in the Go port.
+- **A `CacheSource`'s fetches are recorded.** Each fetch by a `ProtectedCache` with a `source`, or by a
+  `ReadOnlyProtectedCache`, is now an `hkdfguard.cache.populate` span and is counted in
+  `hkdfguard.cache.operations` as `success`, `not_found` or `error`, as a remote cache's already was.
+  A failed fetch is logged as event 2, `OperationFailed`, once and with the name redacted; with
+  sensitive logging on, a fetch that returned is logged as event 1. As in the Go port.
 - **"Completed" is logged only once it is true.** Event 1, `SensitiveOperationLogged`, was written
   before the operation ran, so a failed one had it too. It now follows a value stored, or a fetch or
   file read that returned, and never a failure.

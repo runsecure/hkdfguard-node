@@ -58,7 +58,7 @@ export type Pkcs12ErrorKind =
   | 'unsupported'
   /** With requireIntegrity: there is no MAC. */
   | 'noMac'
-  /** With requireIntegrity: a key the caller reads isn't encrypted. */
+  /** With requireIntegrity: a key isn't encrypted, whether or not the caller reads keys. */
   | 'unencryptedKey';
 
 /** A file refused. `message` is a predicate: put the file's description before it. */
@@ -91,12 +91,12 @@ export class Pkcs12Contents {
 /** How {@link readPkcs12} reads a file. */
 export interface Pkcs12ReadOptions {
   /**
-   * Requires the integrity MAC, and refuses a key in a plaintext key bag outside encrypted contents:
-   * for a file whose password is meant to protect it. Without it, a file with no MAC is read, and a
+   * Requires the integrity MAC, and refuses a key in a plaintext key bag outside encrypted contents,
+   * whatever readKeys says: for a file whose password is meant to protect it. Without it, a file with no MAC is read, and a
    * plaintext key given as it is.
    */
   readonly requireIntegrity: boolean;
-  /** Whether keys are read at all; false for a trust store, whose keys are neither decrypted nor checked. True by default. */
+  /** Whether keys are read at all; false for a trust store, whose encrypted keys are passed over, never decrypted. True by default. */
   readonly readKeys?: boolean;
   /** What the messages call the file: "file" (the default) or "store". */
   readonly noun?: string;
@@ -508,10 +508,10 @@ function readSafeContents(contents: Pkcs12Contents, safe: Buffer, password: Uint
       const certificate = certificateOf(value);
       if (certificate !== undefined) contents.certificates.push({ der: certificate, ...attributesOf(items[2]) });
     } else if (type === KEY_BAG) {
-      if (!options.readKeys) continue;
       if (refusePlaintextKeys) {
         throw new Pkcs12Error('unencryptedKey', "holds a private key that isn't encrypted: export it with the key encrypted (not -keypbe NONE).");
       }
+      if (!options.readKeys) continue;
       // Attributes first: one that is malformed throws before there is a key to leave unwiped.
       const attributes = attributesOf(items[2]);
       const key = Buffer.alloc(value.encoding.length);

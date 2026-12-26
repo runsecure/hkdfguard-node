@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { elfReadInterpreter, elfReadInterpreterFile, elfReadNeeded, elfReadNeededFile } from './elf.js';
+import { elfReadInterpreter, elfReadInterpreterFile, elfReadNeeded, elfReadNeededFile, elfReadSearchPaths, elfReadSearchPathsFile } from './elf.js';
 import { UntrustedError } from './errors.js';
 
 const LOAD_ADDRESS = 0x40_0000n;
@@ -15,6 +15,9 @@ interface Options {
   stringTableAddress?: bigint;
   neededOffset?: bigint;
   stringTableSizeAdjustment?: number;
+  /** Raw bytes, so one can be invalid UTF-8. */
+  rpath?: string | Uint8Array;
+  runpath?: string | Uint8Array;
 }
 
 /** A minimal 64-bit little-endian ELF image: one PT_LOAD over the whole file, one PT_DYNAMIC, and a string table. */
@@ -24,10 +27,16 @@ function syntheticElf(needed: string[], o: Options = {}): Uint8Array {
   const offsets: bigint[] = [];
   for (const name of needed) {
     offsets.push(o.neededOffset ?? BigInt(strings.length));
-    strings.push(...new TextEncoder().encode(name), 0);
+    for (const byte of new TextEncoder().encode(name)) strings.push(byte); // not spread: a name may be megabytes long
+    strings.push(0);
   }
   const dynamic: [bigint, bigint][] = offsets.map((offset) => [1n, offset]);
-  const stringTableOffset = header + phdrs + (needed.length + 3) * 16;
+  for (const [tag, value] of [[15n, o.rpath], [29n, o.runpath]] as const) {
+    if (value === undefined) continue;
+    dynamic.push([tag, BigInt(strings.length)]);
+    strings.push(...(typeof value === 'string' ? new TextEncoder().encode(value) : value), 0);
+  }
+  const stringTableOffset = header + phdrs + (dynamic.length + 3) * 16;
   if (!o.withoutStringTable) {
     dynamic.push([5n, o.stringTableAddress ?? LOAD_ADDRESS + BigInt(stringTableOffset)]);
     if (!o.withoutStringTableSize) dynamic.push([10n, BigInt(strings.length + (o.stringTableSizeAdjustment ?? 0))]);
@@ -100,6 +109,48 @@ describe('ELF DT_NEEDED', () => {
     assert.deepEqual(elfReadNeededFile(path), ['libc.so.6']);
     writeFileSync(path, syntheticElf(['libc.so.6']).slice(0, 100));
     assert.throws(() => elfReadNeededFile(path), UntrustedError);
+  });
+});
+
+describe('ELF DT_RPATH and DT_RUNPATH', () => {
+  const searchPaths = (image: Uint8Array) => elfReadSearchPaths('test.so', (offset, count) => (offset + count <= image.length ? image.slice(offset, offset + count) : undefined));
+
+  it('reads each, or none', () => {
+    assert.deepEqual(searchPaths(syntheticElf(['libc.so.6'], { rpath: '$ORIGIN/../lib:/opt/é' })), { rpath: '$ORIGIN/../lib:/opt/é', runpath: undefined });
+    assert.deepEqual(searchPaths(syntheticElf([], { rpath: '/a', runpath: '/b' })), { rpath: '/a', runpath: '/b' });
+    assert.deepEqual(searchPaths(syntheticElf([], { rpath: '' })), { rpath: '', runpath: undefined });
+    for (const image of [syntheticElf(['libc.so.6']), syntheticElf([], { withoutStringTable: true }), syntheticElf([], { withoutDynamic: true, rpath: '/a' })]) {
+      assert.deepEqual(searchPaths(image), { rpath: undefined, runpath: undefined });
+    }
+    assert.deepEqual(parse(syntheticElf(['libc.so.6'], { rpath: '/a' })), ['libc.so.6']);
+  });
+
+  it('reads a string of any plausible length from a string table of any size', () => {
+    // As node's own executable, whose table holds every V8 symbol it exports.
+    const names = Array.from({ length: 30 }, (_, i) => `${i}`.padEnd(100_000, 'x'));
+    const image = syntheticElf(names, { rpath: `/${'é'.repeat(4096)}` });
+    assert.deepEqual(parse(image), names);
+    assert.equal(searchPaths(image).rpath, `/${'é'.repeat(4096)}`);
+    assert.throws(() => parse(syntheticElf(['x'.repeat(2 << 20)])), (e: unknown) => e instanceof UntrustedError && e.message.includes('a dependency name is implausibly long'));
+  });
+
+  it('refuses malformed ones', () => {
+    const invalid = Uint8Array.of(0x2f, 0xff);
+    for (const [reason, image] of [
+      ['no string table', syntheticElf([], { rpath: '/a', withoutStringTable: true })],
+      ['its DT_RPATH runs past its string table', syntheticElf([], { rpath: '/a', stringTableSizeAdjustment: -1 })],
+      ['its DT_RUNPATH runs past its string table', syntheticElf([], { runpath: '/a', stringTableSizeAdjustment: -1 })],
+      ["its DT_RPATH isn't valid UTF-8", syntheticElf([], { rpath: invalid })],
+      ["its DT_RUNPATH isn't valid UTF-8", syntheticElf([], { runpath: invalid })],
+    ] as const) {
+      assert.throws(() => searchPaths(image), (e: unknown) => e instanceof UntrustedError && e.message.includes(reason), reason);
+    }
+  });
+
+  it('reads from a file', () => {
+    const path = join(mkdtempSync(join(tmpdir(), 'hkdfguard-elf-')), 'exe');
+    writeFileSync(path, syntheticElf(['libc.so.6'], { rpath: '$ORIGIN' }));
+    assert.deepEqual(elfReadSearchPathsFile(path), { rpath: '$ORIGIN', runpath: undefined });
   });
 });
 

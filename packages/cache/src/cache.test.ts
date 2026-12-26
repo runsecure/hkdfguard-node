@@ -6,7 +6,7 @@ import {
 } from '@runsecure/hkdfguard-abstractions';
 import { HkdfGuardTelemetry, MetricNames } from '@runsecure/hkdfguard-diagnostics';
 import { KeyRing } from '@runsecure/hkdfguard-dek';
-import { capturingLogger, RecordingFactory, RecordingKey, useMetricRecorder } from '@runsecure/hkdfguard-test-support';
+import { capturingLogger, RecordingFactory, RecordingKey, useMetricRecorder, useSpanRecorder } from '@runsecure/hkdfguard-test-support';
 import { cacheEntriesForTests, ProtectedCache, ReadOnlyProtectedCache } from './cache.js';
 import { ProtectedCacheCollection } from './collection.js';
 import { EmptyValueError, type CacheSource } from './store.js';
@@ -358,7 +358,7 @@ describe('telemetry', () => {
     }
   });
 
-  it('counts each decrypt as success, not_found or error, and logs only a stored value that fails', async () => {
+  it('counts each decrypt as success, not_found or error, and logs a stored value that fails', async () => {
     const recorder = useMetricRecorder();
     try {
       const { logger, withEventId } = capturingLogger();
@@ -369,15 +369,16 @@ describe('telemetry', () => {
         source.error = new Error('store unreachable');
         await assert.rejects(cache.decrypt('failing', new Uint8Array(8)), /store unreachable/);
         source.error = undefined;
-        assert.equal(withEventId(2).length, 0);
       }
+      // Each failed fetch is logged once, as the fetch's: not as the decrypt's too.
+      assert.deepEqual(withEventId(2).map((e) => e.message), Array(2).fill('hkdfguard.cache.populate failed.'));
 
       const cache = new ProtectedCache(ringWith(1).ring, { logger });
       cache.add('Tampered', utf8('value'));
       const entries = cacheEntriesForTests(cache);
       entries.set('OTHER-NAME', entries.get('TAMPERED')!);
       await assert.rejects(cache.decrypt('other-name', new Uint8Array(64)), AuthenticationFailedError);
-      assert.deepEqual(withEventId(2).map((e) => e.message), ['hkdfguard.cache.decrypt failed.']);
+      assert.deepEqual(withEventId(2).slice(2).map((e) => e.message), ['hkdfguard.cache.decrypt failed.']);
 
       const points = await recorder.collect();
       const count = (result: string) => points.get(
@@ -385,6 +386,77 @@ describe('telemetry', () => {
       assert.deepEqual(['success', 'not_found', 'error'].map(count), [2, 2, 3]);
     } finally {
       await recorder.dispose();
+    }
+  });
+});
+
+describe("a source's fetches", () => {
+  it('are each a populate span, counted as success, not_found or error, and failures logged', async () => {
+    const recorder = useMetricRecorder();
+    const spans = useSpanRecorder();
+    try {
+      const { logger, withEventId } = capturingLogger();
+      const source = new FakeSource({ item: 'from the store', empty: '' });
+      for (const cache of [new ProtectedCache(ringWith(1).ring, { source, logger }), new ReadOnlyProtectedCache(ringWith(1).ring, source, { logger })]) {
+        assert.equal(await get(cache, 'item'), 'from the store'); // one fetch, then served from the cache
+        assert.equal(await cache.maxDecryptedLength('missing'), undefined);
+        await assert.rejects(cache.decrypt('empty', new Uint8Array(8)), EmptyValueError);
+        source.error = new Error('store unreachable');
+        await assert.rejects(cache.maxDecryptedLength('failing'), /store unreachable/);
+        source.error = undefined;
+      }
+
+      const points = await recorder.collect();
+      const count = (result: string) => points.get(
+        `HkdfGuard.Cache|${MetricNames.cacheOperations}|{operation}|hkdfguard.operation.name=hkdfguard.cache.populate,hkdfguard.result=${result}`);
+      assert.deepEqual(['success', 'not_found', 'error'].map(count), [2, 2, 4]);
+      assert.deepEqual(withEventId(2).map((e) => e.message), Array(4).fill('hkdfguard.cache.populate failed.'));
+      assert.equal(withEventId(1).length, 0);
+      const populates = spans.spans().filter((s) => s.name === 'hkdfguard.cache.populate');
+      assert.equal(populates.length, 8);
+      assert.equal(populates.filter((s) => s.events.some((e) => e.name === 'exception')).length, 4);
+    } finally {
+      await spans.dispose();
+      await recorder.dispose();
+    }
+  });
+
+  it('are logged by name with sensitive logging on, once each has returned and never when it failed', async () => {
+    const telemetry = HkdfGuardTelemetry.cache;
+    telemetry.enableSensitiveLogging = true;
+    try {
+      const { logger, withEventId } = capturingLogger();
+      const source = new FakeSource({ item: 'value' });
+      const fetch = source.fetch.bind(source);
+      source.fetch = (name) => {
+        assert.equal(withEventId(1).filter((e) => e.message.includes(name)).length, 0);
+        return fetch(name);
+      };
+      const cache = new ReadOnlyProtectedCache(ringWith(1).ring, source, { logger });
+      assert.equal(await get(cache, 'item'), 'value');
+      assert.equal(await cache.maxDecryptedLength('missing'), undefined);
+      source.error = new Error('store unreachable');
+      await assert.rejects(cache.maxDecryptedLength('failing'), /store unreachable/);
+      assert.deepEqual(withEventId(1).map((e) => e.message), ['item', 'missing'].map((name) => `hkdfguard.cache.populate completed for ${name}.`));
+      assert.equal(withEventId(2).length, 1);
+    } finally {
+      telemetry.enableSensitiveLogging = false;
+    }
+  });
+
+  it("keep their outcome when the application's logger throws", async () => {
+    const telemetry = HkdfGuardTelemetry.cache;
+    telemetry.enableSensitiveLogging = true;
+    try {
+      const failing = () => { throw new Error('logger failed'); };
+      const logger = new Proxy({}, { get: () => failing }) as never;
+      const source = new FakeSource({ item: 'value' });
+      const cache = new ReadOnlyProtectedCache(ringWith(1).ring, source, { logger });
+      assert.equal(await get(cache, 'item'), 'value');
+      source.error = new Error('store unreachable');
+      await assert.rejects(cache.decrypt('failing', new Uint8Array(8)), /store unreachable/);
+    } finally {
+      telemetry.enableSensitiveLogging = false;
     }
   });
 });

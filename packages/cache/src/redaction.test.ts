@@ -79,9 +79,9 @@ describe('failures with sensitive logging off', () => {
   });
 
   it("a source's failure", async () => {
-    const cache = new ReadOnlyProtectedCache(ringWithKey(), { fetch: async (name) => { throw new Error(`no ${name}`); } });
+    const cache = new ReadOnlyProtectedCache(ringWithKey(), { fetch: async (name) => { throw new Error(`no ${name}`); } }, { logger: log.logger });
     await assert.rejects(cache.decrypt('db-password', new Uint8Array(8)), /no db-password/);
-    assertHidden(/db-password/i, 0);
+    assertHidden(/db-password/i, 1);
   });
 
   for (const [how, quote] of [

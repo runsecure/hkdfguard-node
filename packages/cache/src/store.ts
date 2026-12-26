@@ -73,10 +73,41 @@ export class Store {
   protected async populate(name: string, signal?: AbortSignal): Promise<boolean> {
     if (this.source === undefined) return false;
     signal?.throwIfAborted();
-    const plaintext = await this.source.fetch(name, signal);
-    if (plaintext === undefined) return false;
-    this.putIfAbsent(name, this.encrypt(name, plaintext));
-    return true;
+    return this.#fetchFrom(this.source, name, signal);
+  }
+
+  /**
+   * Fetches `name` from `source` and stores what it returns, reporting whether it returned anything.
+   * Each fetch is a SpanNames.cache.populate span, counted in CacheMetrics.operations; with sensitive
+   * logging on, the name is logged once the fetch has returned. A failure - the source's error, or an
+   * empty value - is logged and rethrown, and nothing is stored.
+   */
+  #fetchFrom(source: CacheSource, name: string, signal: AbortSignal | undefined): Promise<boolean> {
+    const telemetry = HkdfGuardTelemetry.cache;
+    const operation = SpanNames.cache.populate;
+    return telemetry.withSpan(operation, async (span) => {
+      telemetry.logSensitiveOperation(span, operation, { [AttributeNames.name]: name });
+      let outcome: string = Results.error;
+      try {
+        const plaintext = await source.fetch(name, signal);
+        if (plaintext !== undefined) this.putIfAbsent(name, this.encrypt(name, plaintext));
+        outcome = plaintext === undefined ? Results.notFound : Results.success;
+      } catch (error) {
+        try {
+          HkdfGuardLog.operationFailed(this.logger, operation, telemetry.loggedError(error, ...this.namesIn(name)));
+        } catch { /* the application's logger: the fetch's own error stands */ }
+        throw error;
+      } finally {
+        try {
+          CacheMetrics.operations.add(1, { [AttributeNames.operationName]: operation, [AttributeNames.result]: outcome });
+        } catch { /* the application's meter: it mustn't change the fetch's outcome */ }
+      }
+      // Only now: a record that says "completed" must not precede the outcome.
+      if (telemetry.enableSensitiveLogging) {
+        try { HkdfGuardLog.sensitiveOperationLogged(this.logger, operation, name); } catch { /* the application's logger: the value is stored */ }
+      }
+      return outcome === Results.success;
+    }, () => this.namesIn(name));
   }
 
   /**

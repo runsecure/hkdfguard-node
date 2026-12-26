@@ -1516,7 +1516,7 @@ close:
 /* revocationStatus(path): a second, separate WinVerifyTrust pass, run once every other check has
  * passed: the same generic Authenticode policy, checking revocation across the whole chain except
  * the root, with network retrieval of revocation data allowed (not cache-only) and no state kept.
- * Returns WinVerifyTrust's HRESULT; the caller refuses only CERT_E_REVOKED. Lifetime signing is
+ * Returns WinVerifyTrust's HRESULT; the caller (windowspolicy.ts) decides which refuse. Lifetime signing is
  * deliberately not requested: Artifact Signing certificates live about three days, and it would make
  * every timestamped signature expire with them. */
 static napi_value revocation_status(napi_env env, napi_callback_info info) {

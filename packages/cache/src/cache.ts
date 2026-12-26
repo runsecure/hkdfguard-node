@@ -9,7 +9,7 @@ import { Store, type CacheSource } from './store.js';
 
 /** Options for a {@link ProtectedCache}. */
 export interface ProtectedCacheOptions {
-  /** Receives each failed operation, and - while sensitive logging is enabled - each value added, once it is stored. */
+  /** Receives each failed operation, and - while sensitive logging is enabled - each value added, once it is stored, and each name fetched from the source. */
   logger?: Logger;
   /** Consulted when a name asked for isn't stored yet. */
   source?: CacheSource;
@@ -135,7 +135,8 @@ export class ProtectedCache implements ProtectedCacheContract {
 export class ReadOnlyProtectedCache implements ProtectedReadOnlyCache {
   readonly #store: Store;
 
-  /** @param options `logger` receives each failure to decrypt a stored value */
+  /** @param options `logger` receives each failed fetch and each failure to decrypt a stored value, and - while
+   *   sensitive logging is enabled - each name fetched */
   constructor(ring: KeyRing, source: CacheSource, options: Pick<ProtectedCacheOptions, 'logger'> = {}) {
     this.#store = new Store(ring, source, options.logger);
   }
