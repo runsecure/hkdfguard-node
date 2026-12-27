@@ -464,7 +464,7 @@ unchanged; the repository's compatibility corpora check it.
   retried every request, as vault-client-go does, so a write whose answer was lost was sent again:
   `auth.tokenCreate` could make three tokens, and a lost unwrap's replay failed as if the wrapping
   token had been stolen. A write (PUT, POST, DELETE) is now retried only when the connection was
-  never made or Vault answered 412, 429 or 503, and `sys/wrapping/unwrap` is never retried. Reads
+  never made or Vault answered 412 or 429, and `sys/wrapping/unwrap` is never retried. Reads
   are retried as before. `RetryPolicy` takes a third argument, the attempt's `method`, `path` and
   `mayHaveReachedVault`; a policy of your own that calls `defaultRetryPolicy` should pass it along,
   since without it every request is treated as a write.

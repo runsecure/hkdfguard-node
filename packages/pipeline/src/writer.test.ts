@@ -352,7 +352,7 @@ describe('SecretPipelineWriter writing files', () => {
     assert.deepEqual(await readdir(real), []);
   });
 
-  it('refuses a folder every account can write, unless it is sticky', { skip: process.platform === 'win32' && 'Windows has no modes.' }, async (t) => {
+  it('refuses a folder every account can write, sticky or not', { skip: process.platform === 'win32' && 'Windows has no modes.' }, async (t) => {
     const { parent, writer } = await setUp(t);
     const open = join(parent, 'open');
     await mkdir(open, { mode: 0o700 });
@@ -362,8 +362,10 @@ describe('SecretPipelineWriter writing files', () => {
     assert.deepEqual(await readdir(open), []);
 
     await chmod(open, 0o1777);
-    await writer.writeProtectedSecretFiles(open);
-    assert.deepEqual(await readdir(open), ['item']);
+    await assert.rejects(writer.writeProtectedSecretFiles(open), InvalidArgumentError);
+    // Above the folder written to, only root's own sticky folder (/tmp) is accepted.
+    await assert.rejects(writer.writeProtectedSecretFiles(join(open, 'below')), InvalidArgumentError);
+    assert.deepEqual(await readdir(open), []);
   });
 
   it('refuses a folder its group can write, or under a folder another account could write', { skip: process.platform === 'win32' && 'Windows has no modes.' }, async (t) => {

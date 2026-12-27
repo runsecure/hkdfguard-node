@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { randomBytes, randomInt } from 'node:crypto';
-import { chmodSync, copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { inspect } from 'node:util';
 import { describe, it, type TestContext } from 'node:test';
@@ -10,7 +10,7 @@ import {
 } from '@runsecure/hkdfguard-abstractions';
 import { AttributeNames, HkdfGuardTelemetry, MetricNames, SpanNames } from '@runsecure/hkdfguard-diagnostics';
 import { DefaultFormatProvider, KeyRing } from '@runsecure/hkdfguard-dek';
-import { FILE_TOO_LARGE, KeyFileError, KeyFileTrust } from '@runsecure/hkdfguard-securefile';
+import { FILE_TOO_LARGE, INVALID_KEY_FILE, KeyFileError, KeyFileTrust } from '@runsecure/hkdfguard-securefile';
 import {
   capturingLogger, keyFileDirectory, RecordingKey, useMetricRecorder, useSpanRecorder, windowsCurrentUserSid,
 } from '@runsecure/hkdfguard-test-support';
@@ -191,18 +191,36 @@ describe('FilePerSecretCache: loading', () => {
     assert.equal(await get(cache, 'item'), 'value');
   });
 
+  it('refuses files whose names differ only in case, without naming them', async (t) => {
+    const f = fixture(t);
+    if (f === undefined) return;
+    f.write('db-password', 'one');
+    if (existsSync(join(f.folder, 'DB-Password'))) return t.skip("this folder's filesystem ignores case");
+    f.write('DB-Password', 'two');
+    f.write('other', 'v');
+    const cache = f.cache();
+    for (const name of ['db-password', 'DB-Password', 'DB-PASSWORD']) {
+      await assert.rejects(get(cache, name), (error: KeyFileError) => error.code === INVALID_KEY_FILE && !/db-password/i.test(error.message));
+    }
+    assert.equal(await get(cache, 'other'), 'v');
+    rmSync(join(f.folder, 'DB-Password'));
+    assert.equal(await get(cache, 'db-password'), 'one');
+  });
+
   it('caches only so many spellings of one name, however many are looked up', async (t) => {
     const f = fixture(t);
     if (f === undefined) return;
-    // Ten spellings differing only in case: one file where the filesystem ignores case, ten where it
-    // doesn't - each holding a value bound to the name whatever its case.
+    // Ten spellings differing only in case, each file's value bound to the name whatever its case.
     const spellings = Array.from({ length: 10 }, (_, i) => 'secretname'.slice(0, i) + 'secretname'[i]!.toUpperCase() + 'secretname'.slice(i + 1));
-    for (const spelling of spellings) f.write(spelling, 'value');
     const cache = f.cache();
-    for (const spelling of spellings) assert.equal(await get(cache, spelling), 'value', spelling);
+    // One file at a time, as two whose names differ only in case are refused.
+    for (const spelling of spellings) {
+      f.write(spelling, 'value');
+      assert.equal(await get(cache, spelling), 'value', spelling);
+      rmSync(join(f.folder, spelling));
+    }
 
     // With the files gone, what was cached still answers; a spelling past the limit never was.
-    for (const spelling of spellings) rmSync(join(f.folder, spelling), { force: true });
     const cached = spellings.slice(0, FilePerSecretCache.MAX_CACHED_SPELLINGS);
     for (const spelling of cached) assert.equal(await get(cache, spelling), 'value', spelling);
     for (const spelling of spellings.slice(FilePerSecretCache.MAX_CACHED_SPELLINGS)) await assertMissing(cache, spelling);

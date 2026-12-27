@@ -201,8 +201,9 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
    * created mode 0644 and the folder 0755, as the tar archive's entries are, and never wider
    * whatever the umask (Windows ignores the modes: the files inherit the folder's access list). A
    * folder that is itself a symbolic link is refused, and on Linux and macOS so is one another
-   * account owns (root aside), or its group or every account can write (unless it is sticky, as
-   * /tmp is). The folders above it are held to the same rule, walked from the root down: a symbolic
+   * account owns (root aside), or its group or every account can write. The folders
+   * above it are held to the same rule, but for a sticky one root owns, such as /tmp, and walked
+   * from the root down: a symbolic
    * link among them must belong to root or this account, and the folders it leads to are checked too.
    * A missing folder is created only once the one above it has passed.
    *
@@ -542,10 +543,11 @@ function asciiLower(s: string): string {
 // the files go only where the path itself says, never where a link someone planted points.
 //
 // On Linux and macOS it also refuses a folder another account owns (root aside), or that another
-// account's group or every account can write (unless sticky) - one made in advance under a shared
+// account's group or every account can write - one made in advance under a shared
 // temporary folder, say - since whoever holds it could remove or replace each file as it lands. The
-// folders above it are held to the same rule: whoever could write one of them could rename the
-// folder away and put another in its place. They are walked from the root down without following
+// folders above it are held to the same rule, but for a sticky one root owns (/tmp), where nobody else
+// can rename what this account owns: whoever could write one of them could rename the folder away and
+// put another in its place. They are walked from the root down without following
 // links (security review L22): a symbolic link on the path must belong to root or this account -
 // another account's could be re-pointed once checked, even in a sticky folder such as /tmp, where it
 // can always change its own entries - and it is followed one hop at a time, the walk going on through
@@ -611,7 +613,7 @@ async function prepareFolder(folder: string): Promise<void> {
       continue;
     }
     if (!status.isDirectory()) throw new InvalidArgumentError(`'${last ? folder : given}' isn't a folder.`);
-    checkFolderStatus(given, status, account);
+    checkFolderStatus(given, status, account, last);
     real = path;
   }
 }
@@ -625,13 +627,15 @@ async function lstatIfAny(path: string): Promise<Stats | undefined> {
   }
 }
 
-function checkFolderStatus(folder: string, status: Stats, account: number): void {
+function checkFolderStatus(folder: string, status: Stats, account: number, last = false): void {
   if (status.uid !== account && status.uid !== 0) {
     throw new InvalidArgumentError(`'${folder}' belongs to another account (user id ${status.uid}), which could replace what is written there: `
       + 'secrets are written only to a folder this account or root owns, under folders that are too.');
   }
-  // A sticky folder (/tmp) lets an account remove or rename only its own files, so isn't refused.
-  if ((status.mode & 0o1000) !== 0) return;
+  // A sticky folder (/tmp) lets an account remove or rename only its own files, so one root owns is
+  // accepted above the folder written to - never as that folder, where another account could put a
+  // file at a secret's name first.
+  if (!last && status.uid === 0 && (status.mode & 0o1000) !== 0) return;
   if ((status.mode & 0o002) !== 0) {
     throw new InvalidArgumentError(`'${folder}' can be written by every account, any of which could replace what is written there: `
       + 'secrets are written only to a folder that is not (chmod o-w).');

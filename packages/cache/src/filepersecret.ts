@@ -1,10 +1,11 @@
 import { statSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import {
   aeadMaxPlaintextLength, cacheMatchKey, configurationAad, InvalidArgumentError, wipe, type EncryptedFormatProvider, type KeyRing, type KeyTrackingValue, type ProtectedReadOnlyCache,
 } from '@runsecure/hkdfguard-abstractions';
 import { AttributeNames, CacheMetrics, HkdfGuardLog, HkdfGuardTelemetry, Results, SpanNames, type Logger } from '@runsecure/hkdfguard-diagnostics';
-import { KeyFileError, KeyFileTrust, readTrustedFile, verifyTrustedLocationSync } from '@runsecure/hkdfguard-securefile';
+import { INVALID_KEY_FILE, KeyFileError, KeyFileTrust, readTrustedFile, verifyTrustedLocationSync } from '@runsecure/hkdfguard-securefile';
 
 const MAX_NAME_LENGTH = 255;
 
@@ -44,7 +45,9 @@ const decoder = new TextDecoder();
  * resolves to 0 - so the cache can sit in a ProtectedCacheCollection beside sources with other
  * naming rules. A missing secret isn't remembered: its file is looked for again on the next lookup.
  * Names are matched exactly, and files are found as the filesystem finds them: exactly on Linux,
- * ignoring case on Windows and, by default, macOS. Of the spellings of one name that differ only in
+ * ignoring case on Windows and, by default, macOS. A value's binding ignores ASCII case, so a folder
+ * holding two files whose names differ only in case - possible on Linux - is refused for that name
+ * with a KeyFileError ERR_HKDFGUARD_INVALID_KEY_FILE: either would read as the other. Of the spellings of one name that differ only in
  * ASCII case, {@link MAX_CACHED_SPELLINGS} are cached; any other is read from its file each time. A file longer than {@link MAX_FILE_LENGTH} bytes
  * is refused with a KeyFileError ERR_HKDFGUARD_FILE_TOO_LARGE, reading no more than one byte past
  * that; any other failure to read it propagates, and nothing is cached. A file is read as
@@ -188,6 +191,8 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
       };
       try {
         const encrypted = await this.#read(name, signal);
+        // Checked on a miss too: a spelling with no file of its own still matches the others.
+        await this.#refuseCaseTwins(name);
         if (encrypted === undefined) {
           completed();
           recordOperation(Results.notFound);
@@ -223,6 +228,23 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
       this.#decryptValue(name, value, plaintext);
     } finally {
       wipe(plaintext);
+    }
+  }
+
+  // Refuses name while the folder holds more than one entry with it, ignoring ASCII case. Only names
+  // are listed, after the trusted read. A missing folder holds none.
+  async #refuseCaseTwins(name: string): Promise<void> {
+    let entries: string[];
+    try {
+      entries = await readdir(this.folderPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    const folded = cacheMatchKey(name);
+    if (entries.filter((entry) => entry.length === name.length && cacheMatchKey(entry) === folded).length > 1) {
+      throw new KeyFileError(INVALID_KEY_FILE, this.folderPath, 'The secrets folder holds more than one file with this name in different cases. '
+        + 'A value is bound to its name ignoring case, so either would read as the other; remove all but one.');
     }
   }
 

@@ -116,15 +116,16 @@ describe('VaultClient retries', () => {
     const reset = Object.assign(new Error('reset'), { code: 'ECONNRESET' });
     for (const method of ['POST', 'PUT', 'DELETE', 'PATCH']) {
       const write = { method, path: '/v1/auth/token/create', mayHaveReachedVault: true };
-      for (const status of [412, 429, 503]) assert.equal(defaultRetryPolicy(status, undefined, write), true, `${method} ${status}`);
-      for (const status of [0, 400, 500, 502, 504]) assert.equal(defaultRetryPolicy(status, undefined, write), false, `${method} ${status}`);
+      for (const status of [412, 429]) assert.equal(defaultRetryPolicy(status, undefined, write), true, `${method} ${status}`);
+      for (const status of [0, 400, 500, 502, 503, 504]) assert.equal(defaultRetryPolicy(status, undefined, write), false, `${method} ${status}`);
       assert.equal(defaultRetryPolicy(0, reset, write), false, method);
       assert.equal(defaultRetryPolicy(0, reset, { ...write, mayHaveReachedVault: false }), true, method);
     }
     // A policy of its own that drops the attempt: every request is a write.
     assert.equal(defaultRetryPolicy(500, undefined), false);
     assert.equal(defaultRetryPolicy(0, reset), false);
-    assert.equal(defaultRetryPolicy(503, undefined), true);
+    assert.equal(defaultRetryPolicy(503, undefined), false);
+    assert.equal(defaultRetryPolicy(429, undefined), true);
   });
 
   it('never retries an unwrap or rewrap, however its path is spelled, in any namespace', () => {
@@ -140,7 +141,7 @@ describe('VaultClient retries', () => {
     }
     // Wrapping's other paths, and a path that only contains the words, are writes like any other.
     for (const path of ['/v1/sys/wrapping/lookup', '/v1/sys/wrapping/wrap', '/v1/secret/data/sys/wrapping/unwrapped', '/v1/sys/wrapping/unwrap/x']) {
-      assert.equal(defaultRetryPolicy(503, undefined, { method: 'PUT', path, mayHaveReachedVault: true }), true, path);
+      assert.equal(defaultRetryPolicy(429, undefined, { method: 'PUT', path, mayHaveReachedVault: true }), true, path);
     }
   });
 
@@ -155,10 +156,10 @@ describe('VaultClient retries', () => {
       '/v1/gcp/key/my-rs', '/v1/gcp/token/my-rs', '/v1/team-gcp/key/my-rs/', '/v1/ns1/gcp/%74oken/my-rs',
     ]) {
       const get = { method: 'GET', path, mayHaveReachedVault: true };
-      for (const status of [0, 500, 502, 504]) assert.equal(defaultRetryPolicy(status, undefined, get), false, `${path} ${status}`);
+      for (const status of [0, 500, 502, 503, 504]) assert.equal(defaultRetryPolicy(status, undefined, get), false, `${path} ${status}`);
       assert.equal(defaultRetryPolicy(0, reset, get), false, path);
       // Still retried when Vault provably didn't act on it, as a write is.
-      for (const status of [412, 429, 503]) assert.equal(defaultRetryPolicy(status, undefined, get), true, `${path} ${status}`);
+      for (const status of [412, 429]) assert.equal(defaultRetryPolicy(status, undefined, get), true, `${path} ${status}`);
       assert.equal(defaultRetryPolicy(0, reset, { ...get, mayHaveReachedVault: false }), true, path);
     }
     // Reads that issue nothing are retried as before - static credentials included.
@@ -209,13 +210,16 @@ describe('VaultClient retries', () => {
     assert.equal(h.vault.requests.length, 1);
   });
 
-  it('sends a write answered 500 once, and one answered 503 until the retries run out', async () => {
+  it('sends a write answered 500 or 503 once, and one answered 429 until the retries run out', async () => {
     h.vault.respond = () => ({ status: 500 });
     await assert.rejects(h.client().write('secret/a', { x: 1 }), { statusCode: 500 });
     assert.equal(h.vault.requests.length, 1);
     h.vault.respond = () => ({ status: 503 });
     await assert.rejects(h.client().write('secret/a', { x: 1 }), { statusCode: 503 });
-    assert.equal(h.vault.requests.length, 4);
+    assert.equal(h.vault.requests.length, 2);
+    h.vault.respond = () => ({ status: 429 });
+    await assert.rejects(h.client().write('secret/a', { x: 1 }), { statusCode: 429 });
+    assert.equal(h.vault.requests.length, 5);
   });
 
   it('sends an unwrap once, even when Vault answers 503', async () => {

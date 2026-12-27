@@ -66,9 +66,9 @@ const CERTIFICATE_FAILURE = /^(ERR_TLS_CERT_ALTNAME_INVALID|DEPTH_ZERO_SELF_SIGN
  *    secret whose path has a `creds` segment is retried as a write too. A dynamic-secret engine with
  *    other paths isn't recognised: pass a {@link RetryPolicy} of your own that treats them as writes.
  *  - Any other request (a write: PUT, POST, DELETE...) only when Vault provably didn't act on it:
- *    the attempt failed before a connection was made, or Vault answered 412, 429 or 503 (sealed, or
- *    a standby). A write whose answer was lost, or answered 500, 502 or 504, may have been made: a
- *    replay could create a second token or secret ID, or rotate a key twice.
+ *    the attempt failed before a connection was made, or Vault answered 412 or 429. A write whose
+ *    answer was lost, or answered any 5xx - a proxy answers 502, 503 or 504 when it loses Vault's
+ *    answer - may have been made: a replay could create a second token or secret ID, or rotate a key twice.
  *  - `sys/wrapping/unwrap`, `sys/wrapping/rewrap` and the legacy `cubbyhole/response` are never
  *    retried, under any namespace path: a wrapping token can be used once.
  *
@@ -80,7 +80,7 @@ export function defaultRetryPolicy(statusCode: number, failure: unknown, attempt
   if (attempt !== undefined && isUnwrap(attempt.path)) return false;
   const read = attempt !== undefined && typeof attempt.method === 'string' && READ_METHODS.has(attempt.method.toUpperCase()) && !isIssuingRead(attempt.path);
   if (failure !== undefined) return read || attempt?.mayHaveReachedVault === false;
-  if (statusCode === 412 || statusCode === 429 || statusCode === 503) return true;
+  if (statusCode === 412 || statusCode === 429) return true;
   return read && (statusCode === 0 || (statusCode >= 500 && statusCode !== 501));
 }
 

@@ -184,8 +184,8 @@ on the method:
 - A read (GET, HEAD, LIST) is retried as vault-client-go retries it: no answer (unless Vault's
   certificate was refused), 412, 429, and any 5xx but 501.
 - A write (PUT, POST, DELETE) is retried only when Vault provably didn't act on it: the connection
-  was never made, or Vault answered 412, 429 or 503. A write whose answer was lost, or answered
-  500, 502 or 504, may have been made, and a replay could create a second token or secret ID, write
+  was never made, or Vault answered 412 or 429. A write whose answer was lost, or answered any 5xx
+  (a proxy answers 502, 503 or 504 when it loses Vault's answer), may have been made, and a replay could create a second token or secret ID, write
   a second KV version, or rotate a key twice. This differs from vault-client-go, which replays it.
 - `sys/wrapping/unwrap` and `sys/wrapping/rewrap` are never retried, under a namespace or a path
   prefix too: a wrapping token can be used once, and a replay after a lost answer fails as if the
