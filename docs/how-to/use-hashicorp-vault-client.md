@@ -204,7 +204,7 @@ changing the object you passed (turning `followRedirects` on, say) changes nothi
 With `enforceReadYourWritesConsistency`, the client records the `X-Vault-Index` of a 2xx answer from
 its own address, and only if it's a replication state. An error's, or a redirect target's, is
 ignored. A request still answered 412 after its retries drops the states recorded (logged as event
-3, `VaultReplicationStatesDropped`), so a state no node reaches can't fail every later request.
+4, `VaultReplicationStatesDropped`), so a state no node reaches can't fail every later request.
 
 ## 9. Regenerate the typed API
 

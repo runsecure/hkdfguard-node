@@ -434,8 +434,17 @@ describe('fetching', () => {
     assert.deepEqual(aws.gets, ['prod/Db', 'prod/db', 'PROD/DB']);
   });
 
-  it('reports a missing secret as 0 and looks it up again until it exists', async (t) => {
+  it('reports a missing secret as 0 and remembers it for a while', async (t) => {
     const { aws, cache } = setUp(t);
+    await missing(cache, 'later');
+    aws.setString('later', 'now here');
+    await missing(cache, 'later');
+    assert.equal(aws.gets.length, 1);
+  });
+
+  it('looks a missing secret up again until it exists when misses are not remembered', async (t) => {
+    const { aws, client, ring } = setUp(t);
+    const cache = new AwsSecretsManagerSecretCache(client, ring, undefined, { missLifetimeMs: 0 });
     await missing(cache, 'later');
     assert.equal(await cache.maxDecryptedLength('later'), undefined);
 
@@ -703,7 +712,7 @@ describe('failures', () => {
     const controller = new AbortController();
 
     await missing(cache, 'item');
-    assert.equal(await cache.decrypt('item', new Uint8Array(16), controller.signal), 0);
+    assert.equal(await cache.decrypt('other', new Uint8Array(16), controller.signal), 0);
 
     assert.deepEqual(options, [{}, { abortSignal: controller.signal }]);
   });

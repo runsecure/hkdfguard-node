@@ -391,9 +391,19 @@ describe('AzureKeyVaultSecretCache: fetching and caching', () => {
     assert.deepEqual(vault.gets, ['db-password']);
   });
 
-  it('reports a missing secret as 0, and looks it up again until it exists', async (t) => {
+  it('reports a missing secret as 0, and remembers it for a while', async (t) => {
     const vault = await FakeKeyVault.start(t);
     const cache = create(vault);
+
+    await missing(cache, 'later');
+    vault.set('later', 'now here');
+    await missing(cache, 'later');
+    assert.equal(vault.gets.length, 1);
+  });
+
+  it('looks a missing secret up again until it exists when misses are not remembered', async (t) => {
+    const vault = await FakeKeyVault.start(t);
+    const cache = new AzureKeyVaultSecretCache(VAULT, credential(), newRing(), undefined, { clientOptions: vault.clientOptions(), missLifetimeMs: 0 });
 
     await missing(cache, 'later');
     assert.equal(await cache.maxDecryptedLength('later'), undefined);

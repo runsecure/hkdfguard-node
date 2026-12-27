@@ -88,7 +88,7 @@ describe('VaultClient retries', () => {
     const client = new VaultClient(h.protector, { address: h.vault.address, retry: { retryWaitMinMs: 1, retryWaitMaxMs: 1 } }, logger);
     await client.read('secret/a', { queryParameters: [['secret', 'value']] });
     client.close();
-    const retry = entries.find((e) => e.attributes['event.id'] === 1);
+    const retry = entries.find((e) => e.attributes['event.id'] === 1 && e.attributes['event.name'] === 'Retrying');
     assert.ok(retry);
     assert.match(retry.message, /GET \/v1\/secret\/a failed \(503 Service Unavailable\); retry 1 of 2/);
     assert.ok(!retry.message.includes('value'));
@@ -479,7 +479,7 @@ describe('VaultClient read-your-writes', () => {
       await client.read('a');
       assert.deepEqual(h.vault.requests.map((r) => r.header('X-Vault-Index')),
         [undefined, state(999_999_999), state(999_999_999), state(999_999_999), undefined]);
-      const dropped = entries.find((e) => e.attributes['event.id'] === 3);
+      const dropped = entries.find((e) => e.attributes['event.name'] === 'VaultReplicationStatesDropped' && e.attributes['event.id'] === 4);
       assert.ok(dropped);
       assert.match(dropped.message, /GET \/v1\/a 412 after every retry/);
     } finally {

@@ -318,8 +318,16 @@ describe('GoogleSecretManagerSecretCache: fetching', () => {
     assert.deepEqual(google.gets(), ['Db', 'db', 'DB']);
   });
 
-  it('reports a missing secret (NOT_FOUND) missing, and looks it up again until it exists', async (t) => {
+  it('reports a missing secret (NOT_FOUND) missing, and remembers it for a while', async (t) => {
     const { google, cache } = await fixture(t);
+    await missing(cache, 'later');
+    google.set('later', 'now here');
+    await missing(cache, 'later');
+    assert.equal(google.accesses.length, 1);
+  });
+
+  it('looks a missing secret up again until it exists when misses are not remembered', async (t) => {
+    const { google, cache } = await fixture(t, { missLifetimeMs: 0 });
     await missing(cache, 'later');
     assert.equal(await cache.maxDecryptedLength('later'), undefined);
 

@@ -1,6 +1,6 @@
 import { GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
 import { HkdfGuardError, wipe, type KeyRing } from '@runsecure/hkdfguard-abstractions';
-import { InvalidSecretDataError, RemoteSecretCache, SecretNameMatching, type SecretValueSink } from '@runsecure/hkdfguard-cache';
+import { InvalidSecretDataError, RemoteSecretCache, SecretNameMatching, type RemoteSecretCacheOptions, type SecretValueSink } from '@runsecure/hkdfguard-cache';
 import type { Logger } from '@runsecure/hkdfguard-diagnostics';
 import { SecretCapture } from './capture.js';
 
@@ -71,13 +71,15 @@ export class AwsSecretsManagerSecretCache extends RemoteSecretCache {
    * @param ring supplies the key every fetched secret is encrypted under; owned by the caller - the
    *   cache never closes keys
    * @param logger see RemoteSecretCache
-   * @throws TypeError client has no `send`, or ring is missing
+   * @param options how long a missing secret is remembered; see RemoteSecretCacheOptions
+   * @throws TypeError client has no `send`, ring is missing, or options isn't an object
+   * @throws InvalidArgumentError missLifetimeMs isn't from 0 to an hour
    */
-  constructor(client: GetSecretValueClient, ring: KeyRing, logger?: Logger) {
+  constructor(client: GetSecretValueClient, ring: KeyRing, logger?: Logger, options: RemoteSecretCacheOptions = {}) {
     if (typeof client !== 'object' || client === null || typeof client.send !== 'function') {
       throw new TypeError('client must be a Secrets Manager client (a SecretsManagerClient from @aws-sdk/client-secrets-manager).');
     }
-    super(ring, SecretNameMatching.exact, logger);
+    super(ring, SecretNameMatching.exact, logger, options);
     this.#client = client;
   }
 

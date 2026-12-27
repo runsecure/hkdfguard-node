@@ -1,6 +1,6 @@
 import { SecretClient, type SecretClientOptions } from '@azure/keyvault-secrets';
 import { HkdfGuardError, InvalidArgumentError, type KeyRing } from '@runsecure/hkdfguard-abstractions';
-import { InvalidSecretDataError, RemoteSecretCache, SecretNameMatching, type SecretValueSink } from '@runsecure/hkdfguard-cache';
+import { InvalidSecretDataError, RemoteSecretCache, SecretNameMatching, type RemoteSecretCacheOptions, type SecretValueSink } from '@runsecure/hkdfguard-cache';
 import type { Logger } from '@runsecure/hkdfguard-diagnostics';
 import { Capture, captureWithin, secretCapturePolicy } from './capture.js';
 
@@ -11,7 +11,7 @@ import { Capture, captureWithin, secretCapturePolicy } from './capture.js';
 export type KeyVaultCredential = ConstructorParameters<typeof SecretClient>[1];
 
 /** The options of an {@link AzureKeyVaultSecretCache}. */
-export interface AzureKeyVaultSecretCacheOptions {
+export interface AzureKeyVaultSecretCacheOptions extends RemoteSecretCacheOptions {
   /**
    * Options for the cache's SecretClient - `serviceVersion`, `retryOptions`, `httpClient`,
    * `additionalPolicies`, proxy and telemetry options; copied at construction, so the caller's object
@@ -85,17 +85,17 @@ export class AzureKeyVaultSecretCache extends RemoteSecretCache {
    * @param logger optional; see RemoteSecretCache
    * @throws TypeError vaultUrl isn't a string, credential has no `getToken`, keyRing is missing, or
    *   options, clientOptions or its additionalPolicies isn't an object (an array)
-   * @throws InvalidArgumentError vaultUrl isn't an https origin alone (no credentials, path, query or fragment), or clientOptions sets an option
-   *   the cache refuses
+   * @throws InvalidArgumentError vaultUrl isn't an https origin alone (no credentials, path, query or fragment), clientOptions sets an option
+   *   the cache refuses, or missLifetimeMs isn't from 0 to an hour
    */
   constructor(vaultUrl: string, credential: KeyVaultCredential, keyRing: KeyRing, logger?: Logger, options: AzureKeyVaultSecretCacheOptions = {}) {
-    super(keyRing, SecretNameMatching.ignoreAsciiCase, logger);
+    if (typeof options !== 'object' || options === null) throw new TypeError('AzureKeyVaultSecretCache options must be an object.');
+    super(keyRing, SecretNameMatching.ignoreAsciiCase, logger, options);
     if (typeof vaultUrl !== 'string') throw new TypeError('vaultUrl must be a string.');
     checkVaultUrl(vaultUrl);
     if (typeof credential !== 'object' || credential === null || typeof credential.getToken !== 'function') {
       throw new TypeError('credential must be an Azure TokenCredential (from @azure/identity, for example).');
     }
-    if (typeof options !== 'object' || options === null) throw new TypeError('AzureKeyVaultSecretCache options must be an object.');
     this.#client = new SecretClient(vaultUrl, credential, clientOptionsWithCapture(options.clientOptions ?? {}));
   }
 

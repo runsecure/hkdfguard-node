@@ -570,7 +570,9 @@ name, and from then on holds only the ciphertext. Nothing is listed or fetched u
 secret's name, optionally followed by `#` and a key: `app-config#api-key` is the `api-key` member of
 the JSON object the secret `app-config` holds, and `app-config` is the whole value. One fetch caches
 the whole value and every key, and concurrent lookups of one secret share that fetch. A missing
-secret reads as 0 bytes and isn't remembered. Aborting a lookup's `signal` stops that lookup; the
+secret reads as 0 bytes, and is remembered as missing for `missLifetimeMs` (5 seconds by default, 0 to
+turn it off, at most 1,024 names at once), so repeated lookups of it don't each call the store and a
+secret just created can take that long to appear; a fetch that fails is never remembered. Aborting a lookup's `signal` stops that lookup; the
 fetch is aborted only when it was that lookup's own.
 
 The response body is taken out of the SDK's response before the SDK parses it, so the secret never

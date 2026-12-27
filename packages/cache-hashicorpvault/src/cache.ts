@@ -6,6 +6,9 @@ import {
 } from '@runsecure/hkdfguard-integration-hashicorpvault';
 import { VaultKvVersion, type HashiCorpVaultSecretCacheOptions } from './options.js';
 
+// What HashiCorpVaultSecretCacheOptions adds to the options every Vault integration takes.
+const OWN_OPTIONS = ['kvVersion', 'defaultKey', 'logger', 'missLifetimeMs', 'clock'] as const;
+
 /**
  * A ProtectedReadOnlyCache over the secrets in one HashiCorp Vault KV secrets engine. The first
  * lookup of a name that isn't cached yet reads that one secret (GET on its path; for KV version 2,
@@ -104,7 +107,8 @@ export class HashiCorpVaultSecretCache extends RemoteSecretCache {
    * @throws InvalidArgumentError address isn't https (or http on loopback), or holds credentials, a
    *   query or a fragment (ERR_HKDFGUARD_INVALID_VAULT_ADDRESS); an option is of the wrong type; or
    *   the mount path, default key or namespace isn't one, the KV version isn't, the timeout isn't
-   *   positive, the retry count isn't 3-10 or the retry delay isn't zero to 10 seconds
+   *   positive, the retry count isn't 3-10, the retry delay isn't zero to 10 seconds or missLifetimeMs isn't
+   *   from 0 to an hour
    */
   constructor(
     address: string | URL, tokenProvider: VaultTokenProvider, tokenProtector: DataProtector, keyRing: KeyRing,
@@ -117,8 +121,8 @@ export class HashiCorpVaultSecretCache extends RemoteSecretCache {
     if (tokenProtector === undefined || tokenProtector === null) throw new TypeError('tokenProtector must not be undefined.');
     if (options === null || typeof options !== 'object') throw new TypeError('options must be a HashiCorpVaultSecretCacheOptions object.');
     // Every option is read from this copy: the caller's object also inherits from Object.prototype.
-    options = ownConnectionOptions(options, 'HashiCorpVaultSecretCacheOptions', ['kvVersion', 'defaultKey', 'logger']);
-    super(keyRing, SecretNameMatching.exact, options.logger);
+    options = ownConnectionOptions(options, 'HashiCorpVaultSecretCacheOptions', OWN_OPTIONS);
+    super(keyRing, SecretNameMatching.exact, options.logger, options);
 
     const text = address instanceof URL ? address.href : address;
     if (typeof text !== 'string') throw new TypeError('address must be a string or a URL.');
@@ -235,7 +239,7 @@ function checked(options: HashiCorpVaultSecretCacheOptions): Settings {
   // Only an undefined member takes its default: null is a value of the wrong type.
   const or = <T>(value: T | undefined, fallback: T): T => (value === undefined ? fallback : value);
   const settings: Settings = {
-    ...checkConnectionOptions(options, 'secret', 'HashiCorpVaultSecretCacheOptions', ['kvVersion', 'defaultKey', 'logger']),
+    ...checkConnectionOptions(options, 'secret', 'HashiCorpVaultSecretCacheOptions', OWN_OPTIONS),
     kvVersion: or(options.kvVersion, VaultKvVersion.v2),
     defaultKey: or(options.defaultKey, 'value'),
   };

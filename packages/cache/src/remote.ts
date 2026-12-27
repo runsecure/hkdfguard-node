@@ -23,6 +23,21 @@ export const SecretNameMatching = {
 /** A {@link SecretNameMatching} value. */
 export type SecretNameMatching = (typeof SecretNameMatching)[keyof typeof SecretNameMatching];
 
+/** The options every {@link RemoteSecretCache} takes. */
+export interface RemoteSecretCacheOptions {
+  /**
+   * How long, in milliseconds, a name the store had no value for is remembered as missing, so lookups
+   * of it in that time don't call the store again: {@link RemoteSecretCache.DEFAULT_MISS_LIFETIME_MS}
+   * unless set, from 0 (never remembered) to {@link RemoteSecretCache.MAX_MISS_LIFETIME_MS}. A secret
+   * created in the meantime is found once the lifetime runs out. A fetch that fails, rather than
+   * finding nothing, is never remembered.
+   */
+  readonly missLifetimeMs?: number;
+
+  /** The clock misses are timed by, in milliseconds, never going back; `performance.now` unless a test replaces it. */
+  readonly clock?: () => number;
+}
+
 /**
  * The shared plumbing of a ProtectedReadOnlyCache over a remote secret store: nothing is fetched up
  * front; the first decrypt/maxDecryptedLength for a name that isn't cached yet calls {@link fetch}
@@ -42,9 +57,12 @@ export type SecretNameMatching = (typeof SecretNameMatching)[keyof typeof Secret
  * A name whose secret isValidName rejects, or whose key isn't one, is reported missing without a
  * fetch, so a cache can sit in a ProtectedCacheCollection beside sources with other naming rules (as
  * is a name that isn't well-formed UTF-16, which no store can hold). A name the fetch hands no value
- * for, or an empty one, is reported missing - decrypt resolves to 0 - and isn't remembered, so it is
- * fetched again on the next request (a key a cached secret doesn't hold costs a fetch every time).
- * An error from fetch propagates to the caller unchanged, and nothing that fetch handed over is
+ * for, or an empty one, is reported missing - decrypt resolves to 0 - and that is remembered for
+ * {@link RemoteSecretCacheOptions.missLifetimeMs} (5 seconds unless set): lookups of it in that time
+ * are answered missing without a fetch, so a name that doesn't exist - or a key a cached secret
+ * doesn't hold - costs one call to the store per lifetime rather than one per lookup. At most
+ * {@link MAX_REMEMBERED_MISSES} misses are remembered at once, so names a caller chooses can't grow
+ * memory without bound; past that, a miss is simply fetched again. An error from fetch propagates to the caller unchanged, and nothing that fetch handed over is
  * cached. Concurrent lookups of the same uncached secret - of any of its keys or spellings - share
  * one fetch. A cached value is kept for the life of the instance: a later fetch of the same secret
  * adds keys that weren't cached yet, but never replaces one that was.
@@ -74,6 +92,15 @@ export abstract class RemoteSecretCache implements ProtectedReadOnlyCache, NameD
   /** The longest key a name can hold. */
   static readonly MAX_KEY_LENGTH = MAX_KEY_LENGTH;
 
+  /** How long a missing name is remembered, unless configured otherwise: 5 seconds. */
+  static readonly DEFAULT_MISS_LIFETIME_MS = 5_000;
+
+  /** The longest `missLifetimeMs` accepted: 1 hour. */
+  static readonly MAX_MISS_LIFETIME_MS = 3_600_000;
+
+  /** The most missing names remembered at once. */
+  static readonly MAX_REMEMBERED_MISSES = 1024;
+
   readonly #store: RemoteStore;
   readonly #matching: SecretNameMatching;
   readonly #logger: Logger | undefined;
@@ -84,15 +111,18 @@ export abstract class RemoteSecretCache implements ProtectedReadOnlyCache, NameD
    * @param matching how the secret store matches names
    * @param logger receives a debug entry per fetched name while sensitive logging is enabled, and an
    *   error entry per failed fetch
-   * @throws TypeError ring is missing, or matching isn't a SecretNameMatching
+   * @param options how long a missing name is remembered
+   * @throws TypeError ring is missing, matching isn't a SecretNameMatching, or options isn't an object
+   * @throws InvalidArgumentError missLifetimeMs isn't a number from 0 to {@link MAX_MISS_LIFETIME_MS},
+   *   or clock isn't a function
    */
-  constructor(ring: KeyRing, matching: SecretNameMatching, logger?: Logger) {
+  constructor(ring: KeyRing, matching: SecretNameMatching, logger?: Logger, options: RemoteSecretCacheOptions = {}) {
     if (ring === undefined || ring === null) throw new TypeError('ring must not be undefined.');
     if (matching !== SecretNameMatching.exact && matching !== SecretNameMatching.ignoreAsciiCase) {
       throw new TypeError('matching must be a SecretNameMatching.');
     }
     this.#store = new RemoteStore(ring, (secretEntryName, signal) => this.#populate(secretEntryName, signal),
-      (entry) => this.#namesIn(entry), logger);
+      (entry) => this.#namesIn(entry), logger, new Misses(options));
     this.#matching = matching;
     this.#logger = logger;
   }
@@ -209,7 +239,7 @@ export abstract class RemoteSecretCache implements ProtectedReadOnlyCache, NameD
         }
 
         // A fetch that began just after another finished may find values already stored; keep those.
-        for (const [entry, value] of values) this.#store.putIfAbsent(entry, value);
+        for (const [entry, value] of values) this.#store.add(entry, value);
         recordOperation(Results.success);
         return true;
       } catch (error) {
@@ -233,6 +263,49 @@ interface SharedFetch {
   cancelled: boolean;
 }
 
+/** The names completed fetches found nothing for, by match key, with when each completed. */
+class Misses {
+  readonly #lifetimeMs: number;
+  readonly #clock: () => number;
+  readonly #at = new Map<string, number>();
+
+  constructor(options: RemoteSecretCacheOptions) {
+    if (typeof options !== 'object' || options === null) throw new TypeError('options must be an object.');
+    const lifetime: unknown = options.missLifetimeMs ?? RemoteSecretCache.DEFAULT_MISS_LIFETIME_MS;
+    if (typeof lifetime !== 'number' || !(lifetime >= 0 && lifetime <= RemoteSecretCache.MAX_MISS_LIFETIME_MS)) {
+      throw new InvalidArgumentError(`missLifetimeMs must be from 0 to ${RemoteSecretCache.MAX_MISS_LIFETIME_MS} milliseconds; got ${String(lifetime)}.`);
+    }
+    const clock: unknown = options.clock ?? (() => performance.now());
+    if (typeof clock !== 'function') throw new InvalidArgumentError('clock must be a function.');
+    this.#lifetimeMs = lifetime;
+    this.#clock = clock as () => number;
+  }
+
+  /** Whether `key` was found missing within the lifetime. */
+  has(key: string): boolean {
+    const at = this.#at.get(key);
+    if (at === undefined) return false;
+    if (this.#clock() - at < this.#lifetimeMs) return true;
+    this.#at.delete(key);
+    return false;
+  }
+
+  /** Records that a fetch that just completed left `key` without a value, unless full of live misses. */
+  add(key: string): void {
+    if (this.#lifetimeMs === 0) return;
+    const now = this.#clock();
+    if (this.#at.size >= RemoteSecretCache.MAX_REMEMBERED_MISSES) {
+      for (const [missed, at] of this.#at) if (now - at >= this.#lifetimeMs) this.#at.delete(missed);
+      if (this.#at.size >= RemoteSecretCache.MAX_REMEMBERED_MISSES) return;
+    }
+    this.#at.set(key, now);
+  }
+
+  delete(key: string): void {
+    this.#at.delete(key);
+  }
+}
+
 /** The entries, keyed by entry name, and the fetches filling them. */
 class RemoteStore extends Store {
   // One fetch per uncached secret at a time, whichever of its names was asked for, keyed by the
@@ -241,9 +314,12 @@ class RemoteStore extends Store {
   readonly #names: (entry: string) => readonly string[];
   readonly #run: (secretEntryName: string, signal: AbortSignal | undefined) => Promise<boolean>;
 
+  readonly #misses: Misses;
+
   constructor(ring: KeyRing, run: (secretEntryName: string, signal: AbortSignal | undefined) => Promise<boolean>,
-    names: (entry: string) => readonly string[], logger: Logger | undefined) {
+    names: (entry: string) => readonly string[], logger: Logger | undefined, misses: Misses) {
     super(ring, undefined, logger);
+    this.#misses = misses;
     this.#run = run;
     this.#names = names;
   }
@@ -252,9 +328,24 @@ class RemoteStore extends Store {
     return this.#names(entry);
   }
 
-  // Runs the fetch of the secret name belongs to, or waits for the one already running; the Store
-  // then looks name up again.
+  /** Stores a fetched value, unless one is there already. */
+  add(entry: string, value: KeyTrackingValue): void {
+    this.putIfAbsent(entry, value);
+    this.#misses.delete(cacheMatchKey(entry));
+  }
+
+  // Fetches the secret name belongs to, unless name was found missing within the miss lifetime; the
+  // Store then looks name up again.
   protected override async populate(name: string, signal?: AbortSignal): Promise<boolean> {
+    const key = cacheMatchKey(name);
+    if (this.#misses.has(key)) return false;
+    const populated = await this.#populateShared(name, signal);
+    if (this.cached(key) === undefined) this.#misses.add(key);
+    return populated;
+  }
+
+  // Runs the fetch of the secret name belongs to, or waits for the one already running.
+  async #populateShared(name: string, signal: AbortSignal | undefined): Promise<boolean> {
     const separator = name.indexOf(KEY_SEPARATOR);
     const secretEntryName = separator < 0 ? name : name.slice(0, separator);
     const key = cacheMatchKey(secretEntryName);

@@ -355,7 +355,7 @@ describe('HashiCorpVaultSecretCache: reading', () => {
     assert.equal(await decryptString(cache, 'myapp/db'), 'default');
     assert.equal(await decryptOf(cache, 'missing'), 0);
     assert.equal(await cache.maxDecryptedLength('missing'), undefined);
-    assert.deepEqual(vault.reads, ['myapp/db', 'missing', 'missing']);
+    assert.deepEqual(vault.reads, ['myapp/db', 'missing']);
   });
 
   it('aborts the provider\'s signal when the lookup waiting for the token is aborted', async () => {
@@ -818,9 +818,19 @@ describe('HashiCorpVaultSecretCache: what Vault answers', () => {
     assert.deepEqual(vault.reads, ['myapp/Db', 'myapp/db', 'MYAPP/DB']);
   });
 
-  it('reports a missing secret as 0, and looks it up again until it exists', async () => {
+  it('reports a missing secret as 0, and remembers it for a while', async () => {
     const vault = await startVault();
     const cache = create(vault);
+
+    assert.equal(await decryptOf(cache, 'later'), 0);
+    vault.set('later', 'now here');
+    assert.equal(await decryptOf(cache, 'later'), 0);
+    assert.equal(vault.reads.length, 1);
+  });
+
+  it('looks a missing secret up again until it exists when misses are not remembered', async () => {
+    const vault = await startVault();
+    const cache = create(vault, { missLifetimeMs: 0 });
 
     assert.equal(await decryptOf(cache, 'later'), 0);
     assert.equal(await cache.maxDecryptedLength('later'), undefined);

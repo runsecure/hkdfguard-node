@@ -706,7 +706,7 @@ export class VaultClient extends VaultApis {
         throw error;
       }
       shared.logger?.info?.(`Vault redirected ${method} ${withoutQuery(path)} to ${withoutQuery(urlOf(location))}; following it.`,
-        { [LogKeys.eventId]: 2, [LogKeys.eventName]: 'VaultRedirectFollowed' });
+        { [LogKeys.eventId]: 2, [LogKeys.eventName]: 'FollowingRedirect' });
       discard(sent);
       target = location;
     }
@@ -723,7 +723,7 @@ export class VaultClient extends VaultApis {
     if (status === 412) {
       if (states.clear()) {
         this.#shared.logger?.warn?.(`Vault answered ${method} ${withoutQuery(path)} 412 after every retry; the replication states seen were dropped.`,
-          { [LogKeys.eventId]: 3, [LogKeys.eventName]: 'VaultReplicationStatesDropped' });
+          { [LogKeys.eventId]: 4, [LogKeys.eventName]: 'VaultReplicationStatesDropped' });
       }
       return;
     }
@@ -830,7 +830,7 @@ export class VaultClient extends VaultApis {
 
       const cause = failure === undefined ? `${status}${reasonPhrase(status)}` : String((failure as Error)?.message ?? failure);
       shared.logger?.warn?.(`Vault request ${method} ${withoutQuery(path)} failed (${cause}); retry ${attempt + 1} of ${shared.retryMax} in ${delayMs} ms.`,
-        { [LogKeys.eventId]: 1, [LogKeys.eventName]: 'VaultRequestRetried' });
+        { [LogKeys.eventId]: 1, [LogKeys.eventName]: 'Retrying' });
       if (shared.closed) throw closed();
       try {
         await delay(delayMs, waitSignal);

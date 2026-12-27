@@ -130,6 +130,12 @@ unchanged; the repository's compatibility corpora check it.
   nothing. Windows refusing throws `WorkingSetError` and changes nothing. The -118 error on Windows
   now points to it. Python has the same; .NET's guide raises `Process.MinWorkingSet` instead.
 
+- **The secret-store caches remember a missing secret for 5 seconds.** Every lookup of a name the
+  store doesn't hold, or of a key its secret lacks, used to call the store again. Now one call
+  answers for `missLifetimeMs`, an option of every remote cache: 5,000 by default, at most an hour,
+  and 0 for the old behaviour. So a secret created after a lookup missed it can take up to 5 seconds
+  to appear. A failed fetch is never remembered, and at most 1,024 names are. As in every port.
+
 ### Fixes
 
 - **A `pkcs11:` key URI holding the token's PIN is refused.** A Linux `KeyUri` with a `pin-value`
@@ -567,6 +573,9 @@ unchanged; the repository's compatibility corpora check it.
   and `.decrypt` (were `hkdfguard.crypto_provider_aes_gcm256.*`). The `HkdfGuard.KeyWrapping.V1`
   source and the `background_refresh` span are gone. Update any
   dashboards or filters that name them.
+- The Vault client's log events have .NET's names and ids: event 1 is `Retrying` (was
+  `VaultRequestRetried`) and event 2 `FollowingRedirect` (was `VaultRedirectFollowed`).
+  `VaultReplicationStatesDropped` is event 4 (was 3, which .NET uses for a skipped certificate check).
 - Each key's encrypt and decrypt carry an `hkdfguard.algorithm` attribute. Ephemeral rotation
   carries `hkdfguard.trigger` (`schedule` or `limit`).
 - Log event 14 is `EphemeralKeyRotationStarted`. `NativeCryptoProvider` logs events 15-19: key
