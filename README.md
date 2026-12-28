@@ -523,7 +523,9 @@ A name is a file name: 1-255 ASCII letters, digits, `-`, `_` and `.`, not starti
 can't reach outside the folder. Any other name (for example `ConnectionStrings:Admin`), a missing
 or empty file and a missing folder all resolve to 0, so the cache can sit in a
 `ProtectedCacheCollection` beside other sources (before any remote one: a source that fails fails
-the lookup); a missing secret isn't remembered, so a file added later is found. A file over 64 KiB
+the lookup); a missing secret isn't remembered, so a file added later is found. Names match ignoring
+ASCII case on every platform, as values are bound: `DB-PASSWORD` finds the file `db-password`, on
+Linux too, and a folder holding both is refused for that name. A file over 64 KiB
 is refused with a `KeyFileError` whose `code` is `ERR_HKDFGUARD_FILE_TOO_LARGE`, read no more than
 one byte past that; any other read failure rejects with the `KeyFileError` `readTrustedFile` reports.
 A file is read as `readTrustedFile` reads it: on the calling thread, except on Windows, where the

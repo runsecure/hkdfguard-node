@@ -44,15 +44,14 @@ const decoder = new TextDecoder();
  * name, a missing file, a missing folder and an empty file are all reported missing - decrypt
  * resolves to 0 - so the cache can sit in a ProtectedCacheCollection beside sources with other
  * naming rules. A missing secret isn't remembered: its file is looked for again on the next lookup.
- * Names are matched exactly, and files are found as the filesystem finds them: exactly on Linux,
- * ignoring case on Windows and, by default, macOS. A value's binding ignores ASCII case, so a folder
+ * Names match ignoring ASCII case on every platform, as a value's binding does: "DB-PASSWORD" finds
+ * the file db-password, on Linux too, and every spelling shares one cached value. So a folder
  * holding two files whose names differ only in case - possible on Linux - is refused for that name
- * with a KeyFileError ERR_HKDFGUARD_INVALID_KEY_FILE: either would read as the other. Of the spellings of one name that differ only in
- * ASCII case, {@link MAX_CACHED_SPELLINGS} are cached; any other is read from its file each time. A file longer than {@link MAX_FILE_LENGTH} bytes
- * is refused with a KeyFileError ERR_HKDFGUARD_FILE_TOO_LARGE, reading no more than one byte past
- * that; any other failure to read it propagates, and nothing is cached. A file is read as
- * readTrustedFile reads (the Windows open on a worker thread); concurrent lookups of a name not yet cached may each
- * read its file, and the first value stored is the one kept.
+ * with a KeyFileError ERR_HKDFGUARD_INVALID_KEY_FILE: either would read as the other. A file longer
+ * than {@link MAX_FILE_LENGTH} bytes is refused with a KeyFileError ERR_HKDFGUARD_FILE_TOO_LARGE,
+ * reading no more than one byte past that; any other failure to read it propagates, and nothing is
+ * cached. A file is read as readTrustedFile reads (the Windows open on a worker thread); concurrent
+ * lookups of a name not yet cached may each read its file, and the first value stored is the one kept.
  *
  * A cached value is kept for the life of the instance: a file changed after its secret was loaded
  * is picked up by a new cache instance. Each value decrypts with the key version it names, so it
@@ -70,12 +69,6 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
   /** The longest file, in bytes, that is read: room for a formatted secret of about 48 KB. */
   static readonly MAX_FILE_LENGTH = MAX_FILE_LENGTH;
 
-  /**
-   * How many spellings of one name, differing only in ASCII case, are cached; one past that is read
-   * from its file on every lookup.
-   */
-  static readonly MAX_CACHED_SPELLINGS = 8;
-
   /** The full path of the folder the secrets' files are read from. */
   readonly folderPath: string;
 
@@ -84,16 +77,10 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
   readonly #formatProvider: EncryptedFormatProvider;
   readonly #logger: Logger | undefined;
 
-  // Each loaded secret's value as its file held it: encrypted, bound to its name. By exact name, since
-  // a filesystem that tells spellings apart holds a file for each - though all of a name's spellings,
-  // differing only in ASCII case, share one binding (configurationAad ignores it), and on a
-  // filesystem that ignores case share one file too.
+  // Each loaded secret's value as its file held it: encrypted, bound to its name. By
+  // cacheMatchKey(name), which ignores ASCII case as the binding does: one entry for a file, however
+  // its name is spelled.
   readonly #values = new Map<string, KeyTrackingValue>();
-
-  // How many spellings of each name are cached, by the name ignoring ASCII case: at most
-  // MAX_CACHED_SPELLINGS, or whoever chooses the names looked up could have one file cached once for
-  // every way of writing its name. A spelling past that is read from its file each time.
-  readonly #spellings = new Map<string, number>();
 
   /**
    * @param folderPath the folder holding one file per secret, absolute or relative to the working directory
@@ -173,7 +160,8 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
   // file name or there is no value. Concurrent misses may each load the file; the first stored is kept.
   async #value(name: string, signal: AbortSignal | undefined): Promise<KeyTrackingValue | undefined> {
     if (typeof name !== 'string') throw new TypeError('name must be a string.');
-    const cached = this.#values.get(name);
+    const key = cacheMatchKey(name);
+    const cached = this.#values.get(key);
     if (cached !== undefined) return cached;
 
     signal?.throwIfAborted();
@@ -191,8 +179,6 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
       };
       try {
         const encrypted = await this.#read(name, signal);
-        // Checked on a miss too: a spelling with no file of its own still matches the others.
-        await this.#refuseCaseTwins(name);
         if (encrypted === undefined) {
           completed();
           recordOperation(Results.notFound);
@@ -203,14 +189,9 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
         this.#authenticate(name, value);
         completed();
         recordOperation(Results.success);
-        const stored = this.#values.get(name);
+        const stored = this.#values.get(key);
         if (stored !== undefined) return stored;
-        const key = cacheMatchKey(name);
-        const spellings = this.#spellings.get(key) ?? 0;
-        if (spellings < FilePerSecretCache.MAX_CACHED_SPELLINGS) {
-          this.#spellings.set(key, spellings + 1);
-          this.#values.set(name, value);
-        }
+        this.#values.set(key, value);
         return value;
       } catch (error) {
         HkdfGuardLog.operationFailed(this.#logger, SpanNames.cache.populate, telemetry.loggedError(error, name));
@@ -231,29 +212,35 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
     }
   }
 
-  // Refuses name while the folder holds more than one entry with it, ignoring ASCII case. Only names
-  // are listed, after the trusted read. A missing folder holds none.
-  async #refuseCaseTwins(name: string): Promise<void> {
+  // The name, as the folder spells it, of the one entry whose name is name ignoring ASCII case;
+  // undefined if there is none, or no folder. Two, which a filesystem that matches names exactly can
+  // hold, are refused. Only names are listed here; whether the file is trusted is for the read to decide.
+  async #fileFor(name: string): Promise<string | undefined> {
     let entries: string[];
     try {
       entries = await readdir(this.folderPath);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
       throw error;
     }
-    const folded = cacheMatchKey(name);
-    if (entries.filter((entry) => entry.length === name.length && cacheMatchKey(entry) === folded).length > 1) {
+    const key = cacheMatchKey(name);
+    const matches = entries.filter((entry) => entry.length === name.length && cacheMatchKey(entry) === key);
+    if (matches.length > 1) {
       throw new KeyFileError(INVALID_KEY_FILE, this.folderPath, 'The secrets folder holds more than one file with this name in different cases. '
         + 'A value is bound to its name ignoring case, so either would read as the other; remove all but one.');
     }
+    return matches[0];
   }
 
   // The secret's formatted value from its trusted file, trimmed; undefined if the file or folder
   // doesn't exist, or the file is empty.
   async #read(name: string, signal: AbortSignal | undefined): Promise<string | undefined> {
+    const file = await this.#fileFor(name);
+    if (file === undefined) return undefined;
+
     let contents: Uint8Array;
     try {
-      contents = await readTrustedFile(join(this.folderPath, name), this.#trust, MAX_FILE_LENGTH, signal);
+      contents = await readTrustedFile(join(this.folderPath, file), this.#trust, MAX_FILE_LENGTH, signal);
     } catch (error) {
       if (error instanceof KeyFileError && error.code === 'ENOENT') return undefined;
       throw error;

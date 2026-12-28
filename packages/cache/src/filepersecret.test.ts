@@ -207,23 +207,30 @@ describe('FilePerSecretCache: loading', () => {
     assert.equal(await get(cache, 'db-password'), 'one');
   });
 
-  it('caches only so many spellings of one name, however many are looked up', async (t) => {
+  it('finds a file by every spelling of its name, all sharing one cached value', async (t) => {
     const f = fixture(t);
     if (f === undefined) return;
-    // Ten spellings differing only in case, each file's value bound to the name whatever its case.
-    const spellings = Array.from({ length: 10 }, (_, i) => 'secretname'.slice(0, i) + 'secretname'[i]!.toUpperCase() + 'secretname'.slice(i + 1));
+    f.write('Db-Password', 'one');
     const cache = f.cache();
-    // One file at a time, as two whose names differ only in case are refused.
-    for (const spelling of spellings) {
-      f.write(spelling, 'value');
-      assert.equal(await get(cache, spelling), 'value', spelling);
-      rmSync(join(f.folder, spelling));
-    }
+    // First by a spelling the folder doesn't hold, so it is found whatever the filesystem.
+    assert.equal(await get(cache, 'DB-PASSWORD'), 'one');
 
-    // With the files gone, what was cached still answers; a spelling past the limit never was.
-    const cached = spellings.slice(0, FilePerSecretCache.MAX_CACHED_SPELLINGS);
-    for (const spelling of cached) assert.equal(await get(cache, spelling), 'value', spelling);
-    for (const spelling of spellings.slice(FilePerSecretCache.MAX_CACHED_SPELLINGS)) await assertMissing(cache, spelling);
+    // Another spelling that read the file again would see the change, or nothing.
+    f.write('Db-Password', 'two');
+    assert.equal(await get(cache, 'db-password'), 'one');
+    rmSync(join(f.folder, 'Db-Password'));
+    for (const name of ['Db-Password', 'dB-pAsSwOrD']) assert.equal(await get(cache, name), 'one', name);
+    await assertMissing(f.cache(), 'Db-Password');
+  });
+
+  it('ignores ASCII case alone', async (t) => {
+    const f = fixture(t);
+    if (f === undefined) return;
+    f.write('key', 'value');
+    const cache = f.cache();
+    assert.equal(await get(cache, 'KEY'), 'value');
+    // The Kelvin sign lower-cases to 'k', but isn't one to the binding.
+    await assertMissing(cache, '\u212aey');
   });
 
   it('reports a missing or empty file as missing', async (t) => {
@@ -495,11 +502,12 @@ describe('FilePerSecretCache: telemetry', () => {
     const spans = useSpanRecorder();
     try {
       const cache = new FilePerSecretCache(f.folder, f.trust, f.ring, new DefaultFormatProvider(), logger);
-      await assert.rejects(cache.decrypt('db-password', new Uint8Array(16)), /db-password/);
+      // Looked up by another spelling: the error quotes the file's own.
+      await assert.rejects(cache.decrypt('DB-PASSWORD', new Uint8Array(16)), /db-password/);
       assert.equal(withEventId(2).length, 1);
       const shown = inspect([withEventId(2), spans.spans().map((s) => [s.status, s.events])], { depth: 9, showHidden: true });
       assert.match(shown, /\[redacted\]/);
-      assert.doesNotMatch(shown, /db-password/);
+      assert.doesNotMatch(shown, /db-password/i);
     } finally {
       await spans.dispose();
     }

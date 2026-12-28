@@ -542,6 +542,9 @@ unchanged; the repository's compatibility corpora check it.
   folder is created only once the one above it has passed.
 - **Google Secret Manager payloads must carry their CRC32C.** A payload without one was taken
   unchecked; it is now refused. A version added by a client that sent no checksum must be added again.
+- **`FilePerSecretCache` matches names ignoring ASCII case on every platform**, as values are bound
+  and as .NET does: `DB-PASSWORD` finds the file `db-password` on Linux too. Every spelling shares one
+  cached value.
 - **`COM0`, `LPT0` and the superscript `COM¹`-`LPT³` are refused** as `FilePerSecretCache` names.
 - **The add-ons check the type of every handle they are given** (N-API type tags), so another
   add-on's external, or one of another kind, is refused instead of being cast.
