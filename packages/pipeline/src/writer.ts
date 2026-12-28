@@ -11,6 +11,7 @@ import {
 } from '@runsecure/hkdfguard-abstractions';
 import { isWritable, JsonReader, JsonToken, MalformedJsonError, writeChunks } from '@runsecure/hkdfguard-abstractions/internal';
 import { FilePerSecretCache, InvalidSecretDataError } from '@runsecure/hkdfguard-cache';
+import { preparePrivateWindowsFolder } from '@runsecure/hkdfguard-securefile/internal';
 import { SecretsNotFoundError } from './errors.js';
 import { tarArchive } from './tar.js';
 
@@ -205,7 +206,11 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
    * above it are held to the same rule, but for a sticky one root owns, such as /tmp, and walked
    * from the root down: a symbolic
    * link among them must belong to root or this account, and the folders it leads to are checked too.
-   * A missing folder is created only once the one above it has passed.
+   * On Windows the folder, and every folder above it, must be owned by this user, SYSTEM,
+   * Administrators or TrustedInstaller, and be no link or junction; the folder may let no one else
+   * change it, what is in it or what is created in it, and one above it may let no one else delete or
+   * rename what is in it. One made directly under a drive's root usually lets every signed-in user
+   * modify it, and is refused. A missing folder is created only once the one above it has passed.
    *
    * Only encrypted values are written, but FilePerSecretCache refuses a folder or file anyone but
    * administrators and the principals it trusts can modify: write them where the deployment can set
@@ -215,7 +220,8 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
    *   (true, the default) or refused
    * @throws TypeError (rejecting) folderPath isn't a string, or options isn't an object or its
    *   replaceExisting isn't a boolean
-   * @throws InvalidArgumentError (rejecting) folderPath is empty, or names a symbolic link or something that isn't a folder
+   * @throws InvalidArgumentError (rejecting) folderPath is empty, names a symbolic link or something that isn't a folder,
+   *   or someone other than this user and administrators could change it or a folder above it
    * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed
    * @throws Error (rejecting; code EEXIST) replaceExisting is false and a file is already there:
    *   nothing was written if it was there before the call, and nothing more once it appeared
@@ -265,7 +271,8 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
    * (@runsecure/hkdfguard-cache-jsonsecretsfile) reads it.
    * @param filePath the file to write, absolute or relative to the working directory
    * @throws TypeError (rejecting) filePath isn't a string
-   * @throws InvalidArgumentError (rejecting) filePath is empty, or its folder is a symbolic link or isn't a folder
+   * @throws InvalidArgumentError (rejecting) filePath is empty, or its folder is one
+   *   {@link writeProtectedSecretFiles} would refuse
    * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed
    */
   async writeJsonSecrets(filePath: string): Promise<void> {
@@ -553,8 +560,15 @@ function asciiLower(s: string): string {
 // can always change its own entries - and it is followed one hop at a time, the walk going on through
 // its target name by name, so the folders and links it leads to are checked in turn (at most
 // MAX_SYMBOLIC_LINKS links). A missing folder is created only once the one above it has passed.
+//
+// On Windows the same is asked of each folder's owner and access control list, and no link is followed
+// (preparePrivateWindowsFolder).
 async function prepareFolder(folder: string): Promise<void> {
-  const account = process.platform === 'win32' ? undefined : process.geteuid?.();
+  if (process.platform === 'win32') {
+    await preparePrivateWindowsFolder(folder, createFolder);
+    return;
+  }
+  const account = process.geteuid?.();
   if (account === undefined) {
     await mkdir(folder, { recursive: true, mode: SECRET_FOLDER_MODE });
     const status = await lstat(folder);
@@ -587,9 +601,7 @@ async function prepareFolder(folder: string): Promise<void> {
     const given = ofPath ? spelled : path;
     let status = await lstatIfAny(path);
     if (status === undefined) {
-      await mkdir(path, { mode: SECRET_FOLDER_MODE }).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== 'EEXIST') throw error;
-      });
+      await createFolder(path);
       status = await lstat(path);
     }
     if (status.isSymbolicLink()) {
@@ -616,6 +628,13 @@ async function prepareFolder(folder: string): Promise<void> {
     checkFolderStatus(given, status, account, last);
     real = path;
   }
+}
+
+// One folder, whose parent exists; one made there meanwhile is left for the caller to check.
+async function createFolder(path: string): Promise<void> {
+  await mkdir(path, { mode: SECRET_FOLDER_MODE }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EEXIST') throw error;
+  });
 }
 
 async function lstatIfAny(path: string): Promise<Stats | undefined> {

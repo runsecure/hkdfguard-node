@@ -16,6 +16,7 @@
  *   - namedSecurity: a folder's owner and DACL, by path (GetNamedSecurityInfoW).
  *   - sddlSecurity: a descriptor written in SDDL, parsed exactly as the others are - for the tests.
  *   - canonicalSid / accountName: a SID string's canonical form; the account a SID names.
+ *   - currentUserSid: the user this process runs as (OpenProcessToken, GetTokenInformation).
  *
  * Only kernel32 and advapi32 are called, both linked at build time, never loaded by name at run time;
  * the linker's /DEPENDENTLOADFLAG (binding.gyp) makes the loader resolve them from System32 only,
@@ -309,6 +310,30 @@ static napi_value canonical_sid(napi_env env, napi_callback_info info) {
   napi_value result = sid_value(env, sid);
   LocalFree(sid);
   return result;
+}
+
+/* currentUserSid(): the SID of the user this process runs as, from its token. */
+static napi_value current_user_sid(napi_env env, napi_callback_info info) {
+  (void)info;
+  HANDLE token = NULL;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    throw_win32(env, "OpenProcessToken", GetLastError());
+    return NULL;
+  }
+  /* TOKEN_USER and the longest SID it can point to, which Windows writes after it. */
+  union {
+    TOKEN_USER user;
+    BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+  } buffer;
+  DWORD length = 0;
+  BOOL read = GetTokenInformation(token, TokenUser, &buffer, sizeof buffer, &length);
+  DWORD error = read ? ERROR_SUCCESS : GetLastError();
+  CloseHandle(token);
+  if (!read) {
+    throw_win32(env, "GetTokenInformation", error);
+    return NULL;
+  }
+  return sid_value(env, buffer.user.User.Sid);
 }
 
 /* accountName(sid): the account a SID string names, as DOMAIN\name (or name alone), or null if it
@@ -1239,6 +1264,7 @@ NAPI_MODULE_INIT() {
     { "sddlSecurity", NULL, sddl_security, NULL, NULL, NULL, napi_enumerable, NULL },
     { "canonicalSid", NULL, canonical_sid, NULL, NULL, NULL, napi_enumerable, NULL },
     { "accountName", NULL, account_name, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "currentUserSid", NULL, current_user_sid, NULL, NULL, NULL, napi_enumerable, NULL },
   };
   if (napi_define_properties(env, exports, sizeof properties / sizeof properties[0], properties) != napi_ok) {
     return NULL;

@@ -663,7 +663,10 @@ it, so no value becomes a JavaScript string, and every buffer that held one is z
 `writeProtectedSecretFiles` and `writeJsonSecrets` write each file whole to a temporary name in its
 folder and rename it into place, mode 0644 in a 0755 folder (never wider, whatever the umask), so a
 reader never sees a partial file and a symbolic link planted at a secret's path is replaced rather
-than written through; a folder that is itself a symbolic link is refused.
+than written through; a folder that is itself a symbolic link is refused. So is one that anyone but
+this user and administrators could change, or swap for another through a folder above it. On Windows
+that is read from the owner and access control list of the folder and every folder above it, and
+includes most folders made directly under a drive's root.
 
 ```ts
 import { AeadAlgorithm } from '@runsecure/hkdfguard-abstractions';

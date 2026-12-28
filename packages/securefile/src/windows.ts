@@ -151,6 +151,21 @@ export const GUARDED_RIGHTS = Rights.writeData | Rights.appendData | Rights.writ
 /** On the drive root, only what lets a principal rename or delete an entry directly beneath it. */
 export const GUARDED_ROOT_RIGHTS = Rights.deleteSubdirectoriesAndFiles | Rights.changePermissions | Rights.takeOwnership | Rights.genericAll;
 
+/**
+ * On a folder above one being written into, what lets a principal rename or delete that folder or
+ * another entry in it: the root's rights, and Delete, which a drive root - never deleted or renamed -
+ * may grant.
+ */
+export const GUARDED_PARENT_RIGHTS = GUARDED_ROOT_RIGHTS | Rights.delete;
+
+/** OWNER RIGHTS: whoever owns the item at the time. */
+export const OWNER_RIGHTS = 'S-1-3-4';
+/**
+ * CREATOR OWNER: in an inherit-only entry, replaced by whoever creates the file. (CREATOR GROUP
+ * becomes that user's primary group, which can be every user of a domain, so it isn't trusted.)
+ */
+export const CREATOR_OWNER = 'S-1-3-0';
+
 /** ACE types (winnt.h). */
 export const AceType = {
   allowed: 0x00,
@@ -169,6 +184,7 @@ export const INHERIT_ONLY_ACE = 0x08;
 /** INVALID_FILE_ATTRIBUTES, which has every bit set - the reparse-point bit included. */
 export const INVALID_FILE_ATTRIBUTES = 0xffff_ffff;
 export const FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+export const FILE_ATTRIBUTE_DIRECTORY = 0x10;
 
 /** One DACL entry: its type, flags (inheritance), the access mask it allows or denies, and its trustee's SID - null for a type with no plain SID. */
 export interface WinAce {
@@ -267,11 +283,16 @@ export function verifyNotReparsePoint(attributes: number, fullPath: string, fold
  */
 export function verifyTrustedOnly(security: WinSecurity, fullPath: string, item: string, guardedRights: number, trusted: readonly string[],
   accountName: AccountName): void {
+  const why = whyUntrusted(security, item, guardedRights, trusted, 'SYSTEM, Administrators, TrustedInstaller or a trusted deployer', accountName);
+  if (why !== undefined) throw untrusted(fullPath, why);
+}
+
+/** Why `item` fails {@link verifyTrustedOnly}'s rules, or undefined if it passes; `owners` names who may own it. */
+function whyUntrusted(security: WinSecurity, item: string, guardedRights: number, trusted: readonly string[], owners: string,
+  accountName: AccountName): string | undefined {
   const owner = security.owner;
-  if (owner === null || !trusted.includes(owner)) {
-    throw untrusted(fullPath, `'${item}' is owned by ${describe(owner, accountName)}, not SYSTEM, Administrators, TrustedInstaller or a trusted deployer`);
-  }
-  if (security.daclAbsent) throw untrusted(fullPath, `'${item}' has no DACL, which grants every user full control`);
+  if (owner === null || !trusted.includes(owner)) return `'${item}' is owned by ${describe(owner, accountName)}, not ${owners}`;
+  if (security.daclAbsent) return `'${item}' has no DACL, which grants every user full control`;
 
   for (const ace of security.aces) {
     if ((ace.flags & INHERIT_ONLY_ACE) !== 0) continue;
@@ -284,13 +305,43 @@ export function verifyTrustedOnly(security: WinSecurity, fullPath: string, item:
       case AceType.allowed:
       case AceType.allowedCallback:
         if ((ace.mask & guardedRights) !== 0 && (ace.sid === null || !trusted.includes(ace.sid))) {
-          throw untrusted(fullPath, `'${item}' grants ${describeRights(ace.mask)} to ${describe(ace.sid, accountName)}`);
+          return `'${item}' grants ${describeRights(ace.mask)} to ${describe(ace.sid, accountName)}`;
         }
         continue;
       default:
-        throw untrusted(fullPath, `'${item}' has an access control entry of type 0x${hex(ace.type, 2)}, which this check can't evaluate`);
+        return `'${item}' has an access control entry of type 0x${hex(ace.type, 2)}, which this check can't evaluate`;
     }
   }
+  return undefined;
+}
+
+/** Where a folder is on the path to the one being written into. */
+export type FolderPlace = 'root' | 'above' | 'last';
+
+/**
+ * Why `folder` - the one files are to be written into ('last'), one above it, or their drive's root -
+ * could be changed by someone other than `user` and the administrators, or undefined if it couldn't.
+ *
+ * - It is owned by SYSTEM, Administrators, TrustedInstaller or `user`.
+ * - The last folder grants no one else any right to create, change or delete what is in it, or to
+ *   change the folder itself; nor any of those rights on what is created in it, through an
+ *   inherit-only entry, since each file written there would take it. That holds for a drive's root
+ *   when it is the last folder, too.
+ * - A folder above grants no one else the right to delete or rename what is in it, or to take it over.
+ *   Creating new entries there is allowed: it can't affect a folder that already exists. On the
+ *   drive root, Delete is ignored: a root can't be deleted, and a data drive's grants it to
+ *   Authenticated Users.
+ */
+export function whyNotPrivateFolder(security: WinSecurity, folder: string, place: FolderPlace, user: string, accountName: AccountName): string | undefined {
+  const trusted = [...ALWAYS_TRUSTED, user, OWNER_RIGHTS]; // whoever owns it is one of the trusted
+  const owners = 'this user, SYSTEM, Administrators or TrustedInstaller';
+  const guarded = place === 'last' ? GUARDED_RIGHTS : place === 'root' ? GUARDED_ROOT_RIGHTS : GUARDED_PARENT_RIGHTS;
+  const why = whyUntrusted(security, folder, guarded, trusted, owners, accountName);
+  if (why !== undefined || place !== 'last') return why;
+
+  const inherited = security.aces.filter((ace) => (ace.flags & INHERIT_ONLY_ACE) !== 0).map((ace) => ({ ...ace, flags: ace.flags & ~INHERIT_ONLY_ACE }));
+  const whyCreated = whyUntrusted({ ...security, aces: inherited }, folder, guarded, [...trusted, CREATOR_OWNER], owners, accountName);
+  return whyCreated === undefined ? undefined : `${whyCreated}, on what is created in it`;
 }
 
 // How describeRights names an access mask's bits: .NET's FileSystemRights names, then the generic bits.

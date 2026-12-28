@@ -9,7 +9,7 @@ import {
 } from '@runsecure/hkdfguard-abstractions';
 import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
-import { decryptPipelineValue, PIPELINE_FORMAT_LIMIT, secretPipelineWriterContract } from '@runsecure/hkdfguard-test-support';
+import { decryptPipelineValue, icacls, PIPELINE_FORMAT_LIMIT, secretPipelineWriterContract } from '@runsecure/hkdfguard-test-support';
 import { InvalidSecretDataError, PinnedBody, SecretPipelineWriter, SecretsNotFoundError, type SecretRequest } from './index.js';
 import { writeFileInto } from './writer.js';
 
@@ -349,6 +349,31 @@ describe('SecretPipelineWriter writing files', () => {
     await assert.rejects(writer.writeProtectedSecretFiles(link), InvalidArgumentError);
     await assert.rejects(writer.writeJsonSecrets(join(link, 'secrets.json')), InvalidArgumentError);
 
+    assert.deepEqual(await readdir(real), []);
+  });
+
+  it('refuses a folder someone else can change, or whose new files they could', { skip: process.platform !== 'win32' && 'Windows only: access control lists.' }, async (t) => {
+    const { parent, writer } = await setUp(t);
+    for (const [name, entry] of [['modify', '(OI)(CI)M'], ['new-files', '(OI)(IO)M']] as const) {
+      const folder = join(parent, name);
+      await mkdir(folder);
+      icacls(folder, '/grant', `*S-1-1-0:${entry}`);
+      const refusal = (e: unknown) => e instanceof InvalidArgumentError && /only this user and administrators can change: .* grants .*\(S-1-1-0\)/.test(e.message);
+      await assert.rejects(writer.writeProtectedSecretFiles(folder), refusal);
+      await assert.rejects(writer.writeJsonSecrets(join(folder, 'secrets.json')), refusal);
+      assert.deepEqual(await readdir(folder), []);
+    }
+  });
+
+  it('refuses a folder that is a junction, or beneath one', { skip: process.platform !== 'win32' && 'Windows only: junctions.' }, async (t) => {
+    const { parent, writer } = await setUp(t);
+    const real = join(parent, 'real');
+    await mkdir(real);
+    const junction = join(parent, 'junction');
+    await symlink(real, junction, 'junction');
+    for (const folder of [junction, join(junction, 'secrets')]) {
+      await assert.rejects(writer.writeProtectedSecretFiles(folder), (e: unknown) => e instanceof InvalidArgumentError && /junction' is a symbolic link, junction/.test(e.message));
+    }
     assert.deepEqual(await readdir(real), []);
   });
 

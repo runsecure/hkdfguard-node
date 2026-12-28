@@ -43,6 +43,8 @@ export interface WindowsAddon {
   canonicalSid(sid: string): string | null;
   /** The account a SID string names (DOMAIN\name), or null. */
   accountName(sid: string): string | null;
+  /** The SID of the user this process runs as, or null if it can't be read. Missing from an add-on built before the folder check. @throws Error when Windows refuses. */
+  currentUserSid?(): string | null;
 }
 
 /** One entry of a macOS extended ACL, as native/hkdfguard_securefile.c reads it. */

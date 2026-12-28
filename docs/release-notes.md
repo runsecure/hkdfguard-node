@@ -540,6 +540,14 @@ unchanged; the repository's compatibility corpora check it.
   must belong to root or the writing account, which another account's, planted under `/tmp` say,
   could re-point after the check; and the folders a link leads to are checked as well. A missing
   folder is created only once the one above it has passed.
+- **Windows: the pipeline writers check who can change the output folder.** They looked only for a
+  symbolic link there. They now also read the owner and access control list of the folder and of every
+  folder above it, as they already checked owners and modes on Linux and macOS, and refuse, with
+  `InvalidArgumentError`, one that anyone but the account writing and administrators could change, or
+  swap for another, and any path through a link or junction. That includes most folders made directly
+  under a drive's root, and a folder whose permissions let anyone else change only the files created
+  in it. The check needs the `@runsecure/hkdfguard-securefile` add-on built by this version. See
+  [Name the secrets](how-to/deliver-a-dek.md#name-the-secrets).
 - **Google Secret Manager payloads must carry their CRC32C.** A payload without one was taken
   unchecked; it is now refused. A version added by a client that sent no checksum must be added again.
 - **`FilePerSecretCache` matches names ignoring ASCII case on every platform**, as values are bound
