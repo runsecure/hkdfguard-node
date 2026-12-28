@@ -31,6 +31,7 @@ export interface FileStatus {
 
 export const PERM_GROUP_WRITE = 0o020;
 export const PERM_OTHER_WRITE = 0o002;
+export const PERM_STICKY = 0o1000;
 
 /** errno values the policies distinguish; identical on Linux and macOS. */
 export const ENOENT = 2;

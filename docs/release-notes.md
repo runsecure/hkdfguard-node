@@ -201,6 +201,13 @@ unchanged; the repository's compatibility corpora check it.
   throws `InvalidArgumentError`, without quoting it. `clientOptions.disableChallengeResourceVerification`
   set to anything but `false` is refused: without that check, a URL that isn't Key Vault's is sent
   the bearer token.
+- **macOS: the native loader no longer trusts a folder administrators can rearrange.** `/`, `/Library`,
+  `/Library/Application Support` and `/Users` could be writable by `wheel` or `admin`, so a process
+  of an administrator's could, with no password, rename the install's folder aside between its
+  verification and its loading. **Group write is now accepted there only if the folder is also
+  sticky, and an extended ACL entry for a group is refused on every folder.** The folders macOS
+  27.3 ships pass as they are. If one is refused, run `sudo chmod g-w` on it, or `chmod -a` for an
+  ACL entry.
 - **macOS: an ACL entry granting only a generic right is seen.** The securefile checks and the native
   loader read each extended-ACL entry's rights through libc, which has no names for the generic
   rights. An entry granting only `GENERIC_WRITE` or `GENERIC_ALL`, which the kernel honours and
@@ -247,8 +254,7 @@ unchanged; the repository's compatibility corpora check it.
   owners and mode bits, so `chmod +a "everyone allow write"` on the library or a folder above it
   went unseen. An ACL entry that lets anyone but the install's owners change a component (write,
   append, add or delete entries, write attributes or the ACL, change the owner) now refuses it, as
-  the same grant in the mode bits would; administrators may hold one only on the system
-  directories above an install. Entries that deny, that only grant reading, or that only pass to
+  the same grant in the mode bits would. Entries that deny, that only grant reading, or that only pass to
   new children are ignored.
 - **The macOS native loader checks revocation.** After the code-signature check, a second pass asks
   Apple's servers whether the signing certificate, or the notarization, has been revoked, and

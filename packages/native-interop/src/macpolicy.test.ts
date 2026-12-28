@@ -18,7 +18,7 @@ const file = (uid: number, gid: number, perm: number): FileStatus => ({ uid, gid
 const systemInstall = () => new Map<string, FileStatus>([
   ['/', dir(ROOT, WHEEL, 0o755)],
   ['/Library', dir(ROOT, WHEEL, 0o755)],
-  ['/Library/Application Support', dir(ROOT, ADMIN, 0o775)],
+  ['/Library/Application Support', dir(ROOT, ADMIN, 0o755)],
   ['/Library/Application Support/HkdfGuard', dir(ROOT, WHEEL, 0o755)],
   [MAC_SYSTEM_DIRECTORY, dir(ROOT, WHEEL, 0o755)],
   [MAC_SYSTEM_PATH, file(ROOT, WHEEL, 0o644)],
@@ -161,41 +161,51 @@ describe('macOS path integrity', () => {
     }
     // The current user is no owner of a system install.
     untrusted(() => verify(withGrant(systemInstall(), MAC_SYSTEM_PATH, { kind: 'user', id: USER }), MAC_SYSTEM_PATH, SYSTEM_OWNERS), 'uid 501');
-    // Administrators only on the system directories above an install, as for group-write.
+    // Nor may an administrative group, even on a sticky system directory: the entry can grant deleting what is in it.
+    for (const directory of ['/', '/Library', '/Library/Application Support']) {
+      for (const group of [WHEEL, ADMIN]) {
+        const fs = systemInstall();
+        fs.set(directory, dir(ROOT, ADMIN, 0o1775));
+        untrusted(() => verify(withGrant(fs, directory, { kind: 'group', id: group }), MAC_SYSTEM_PATH, SYSTEM_OWNERS), `'${directory}'`, `group ${group}`, 'chmod -a');
+      }
+    }
     untrusted(() => verify(withGrant(systemInstall(), MAC_SYSTEM_DIRECTORY, { kind: 'group', id: ADMIN }), MAC_SYSTEM_PATH, SYSTEM_OWNERS), 'group 80');
     untrusted(() => verify(withGrant(userInstall(), `${HOME}/.hkdfguard`, { kind: 'user', id: OTHER_USER }), macUserPath(HOME), USER_OWNERS), 'uid 502');
   });
 
-  it('accepts an ACL grant to an owner, or to administrators on the system directories above an install', () => {
+  it('accepts an ACL grant to an owner', () => {
     const fs = systemInstall();
     fs.set(MAC_SYSTEM_PATH, { ...fs.get(MAC_SYSTEM_PATH)!, aclWriteGrants: [{ kind: 'user', id: ROOT }] });
-    for (const directory of ['/', '/Library', '/Library/Application Support']) {
-      fs.set(directory, { ...fs.get(directory)!, aclWriteGrants: [{ kind: 'group', id: ADMIN }, { kind: 'group', id: WHEEL }] });
-    }
     verify(fs, MAC_SYSTEM_PATH, SYSTEM_OWNERS);
     const users = userInstall();
     users.set(`${HOME}/.hkdfguard/v1`, { ...users.get(`${HOME}/.hkdfguard/v1`)!, aclWriteGrants: [{ kind: 'user', id: USER }] });
-    users.set('/Users', { ...users.get('/Users')!, aclWriteGrants: [{ kind: 'group', id: ADMIN }] });
     verify(users, macUserPath(HOME), USER_OWNERS);
   });
 
-  it('lets only the system directories above an install be wheel- or admin-writable', () => {
+  it('lets only the system directories above an install be wheel- or admin-writable, and only if sticky', () => {
     const staffWritable = systemInstall();
-    staffWritable.set('/Library/Application Support', dir(ROOT, STAFF, 0o775));
+    staffWritable.set('/Library/Application Support', dir(ROOT, STAFF, 0o1775));
     untrusted(() => verify(staffWritable, MAC_SYSTEM_PATH, SYSTEM_OWNERS));
     for (const directory of ['/', '/Library', '/Library/Application Support']) {
       const fs = systemInstall();
-      fs.set(directory, dir(ROOT, ADMIN, 0o775));
+      fs.set(directory, dir(ROOT, ADMIN, 0o1775));
       verify(fs, MAC_SYSTEM_PATH, SYSTEM_OWNERS);
+      // Without the sticky bit an administrator could rename the install's folder aside with no password.
+      for (const group of [WHEEL, ADMIN]) {
+        fs.set(directory, dir(ROOT, group, 0o775));
+        untrusted(() => verify(fs, MAC_SYSTEM_PATH, SYSTEM_OWNERS), `'${directory}' is writable by group ${group}`, 'only if sticky', 'chmod g-w');
+      }
     }
     const users = userInstall();
-    users.set('/Users', dir(ROOT, ADMIN, 0o775));
+    users.set('/Users', dir(ROOT, ADMIN, 0o1775));
     verify(users, macUserPath(HOME), USER_OWNERS);
+    users.set('/Users', dir(ROOT, ADMIN, 0o775));
+    untrusted(() => verify(users, macUserPath(HOME), USER_OWNERS), "'/Users' is writable by group 80");
 
     for (const directory of ['/Library/Application Support/HkdfGuard', MAC_SYSTEM_DIRECTORY]) {
       for (const group of [WHEEL, ADMIN]) {
         const fs = systemInstall();
-        fs.set(directory, dir(ROOT, group, 0o775));
+        fs.set(directory, dir(ROOT, group, 0o1775));
         untrusted(() => verify(fs, MAC_SYSTEM_PATH, SYSTEM_OWNERS), `'${directory}' is writable by group ${group}`);
       }
     }
@@ -203,7 +213,7 @@ describe('macOS path integrity', () => {
     library.set(MAC_SYSTEM_PATH, file(ROOT, ADMIN, 0o664));
     untrusted(() => verify(library, MAC_SYSTEM_PATH, SYSTEM_OWNERS));
     const home = userInstall();
-    home.set(HOME, dir(ROOT, ADMIN, 0o775));
+    home.set(HOME, dir(ROOT, ADMIN, 0o1775));
     untrusted(() => verify(home, macUserPath(HOME), USER_OWNERS));
   });
 
