@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
+import { HkdfGuardTelemetry } from '@runsecure/hkdfguard-diagnostics';
 import { KeyFileTrust } from '@runsecure/hkdfguard-securefile';
 import { capturingLogger, trustedFixtureCopy, windowsCurrentUserSid } from '@runsecure/hkdfguard-test-support';
 import { VaultRedirectError, VaultResponseError } from './client-errors.js';
@@ -82,6 +83,35 @@ describe('VaultClient retries', () => {
     assert.deepEqual(seen, [[0, 409], [1, 409]]);
   });
 
+  // P-2: a KV path ends in the secret's name.
+  it('logs the paths of retries and redirects only while sensitive logging is on', async () => {
+    const { logger, entries } = capturingLogger();
+    const run = async (): Promise<string[]> => {
+      entries.length = 0;
+      h.vault.answer(503).answer(307, '', { Location: '/v1/secret/data/moved?x=value' });
+      const client = new VaultClient(h.protector, { address: h.vault.address, followRedirects: true, retry: { retryWaitMinMs: 1, retryWaitMaxMs: 1 } }, logger);
+      try {
+        await client.read('secret/data/db');
+      } finally {
+        client.close();
+      }
+      return entries.map((e) => e.message);
+    };
+
+    const [retry, redirect] = await run();
+    assert.match(retry!, /^Vault request GET \[redacted\] failed \(503 Service Unavailable\); retry 1 of 2/);
+    assert.equal(redirect, `Vault redirected GET [redacted] to ${h.vault.address}; following it.`);
+
+    HkdfGuardTelemetry.root.enableSensitiveLogging = true;
+    try {
+      const [named, moved] = await run();
+      assert.match(named!, /^Vault request GET \/v1\/secret\/data\/db failed/);
+      assert.equal(moved, `Vault redirected GET /v1/secret/data/db to ${h.vault.address}/v1/secret/data/moved; following it.`);
+    } finally {
+      HkdfGuardTelemetry.root.enableSensitiveLogging = false;
+    }
+  });
+
   it('logs retries without the query', async () => {
     const { logger, entries } = capturingLogger();
     h.vault.answer(503);
@@ -90,7 +120,7 @@ describe('VaultClient retries', () => {
     client.close();
     const retry = entries.find((e) => e.attributes['event.id'] === 1 && e.attributes['event.name'] === 'Retrying');
     assert.ok(retry);
-    assert.match(retry.message, /GET \/v1\/secret\/a failed \(503 Service Unavailable\); retry 1 of 2/);
+    assert.match(retry.message, /GET \[redacted\] failed \(503 Service Unavailable\); retry 1 of 2/);
     assert.ok(!retry.message.includes('value'));
   });
 
@@ -481,7 +511,7 @@ describe('VaultClient read-your-writes', () => {
         [undefined, state(999_999_999), state(999_999_999), state(999_999_999), undefined]);
       const dropped = entries.find((e) => e.attributes['event.name'] === 'VaultReplicationStatesDropped' && e.attributes['event.id'] === 4);
       assert.ok(dropped);
-      assert.match(dropped.message, /GET \/v1\/a 412 after every retry/);
+      assert.match(dropped.message, /GET \[redacted\] 412 after every retry/);
     } finally {
       client.close();
     }

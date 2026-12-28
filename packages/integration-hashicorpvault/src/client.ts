@@ -10,7 +10,7 @@ import { arch, release, type } from 'node:os';
 import { join } from 'node:path';
 import { ClosedError, InvalidArgumentError, type DataProtector } from '@runsecure/hkdfguard-abstractions';
 import { delay, ownOptions, untilAborted } from '@runsecure/hkdfguard-abstractions/internal';
-import { LogKeys, type Logger } from '@runsecure/hkdfguard-diagnostics';
+import { HkdfGuardTelemetry, LogKeys, REDACTED_NAME, type Logger } from '@runsecure/hkdfguard-diagnostics';
 import { readBody, SecureBuffer } from './body.js';
 import { VaultRedirectError } from './client-errors.js';
 import {
@@ -231,7 +231,7 @@ export class VaultClient extends VaultApis {
    * @param tokenProtector protects and decrypts tokens: a protector on the key ring,
    *   `keyRing.createProtector(TOKEN_PURPOSE)`. Every token the client is given must be protected by it.
    * @param options how to reach Vault; omitted for the defaults (https://127.0.0.1:8200)
-   * @param logger where retries and followed redirects are logged (paths only, never a query); omitted for none
+   * @param logger where retries and followed redirects are logged - the path only while sensitive logging is on, a query never; omitted for none
    * @throws TypeError tokenProtector is missing, or an option is of the wrong type
    * @throws InvalidArgumentError the address isn't https (or http on loopback, or with
    *   allowUnencryptedHttp), or holds credentials, a query or a fragment; the namespace can't be
@@ -705,7 +705,7 @@ export class VaultClient extends VaultApis {
         discard(sent);
         throw error;
       }
-      shared.logger?.info?.(`Vault redirected ${method} ${withoutQuery(path)} to ${withoutQuery(urlOf(location))}; following it.`,
+      shared.logger?.info?.(`Vault redirected ${method} ${loggedPath(path)} to ${loggedTarget(location)}; following it.`,
         { [LogKeys.eventId]: 2, [LogKeys.eventName]: 'FollowingRedirect' });
       discard(sent);
       target = location;
@@ -722,7 +722,7 @@ export class VaultClient extends VaultApis {
     if (states === undefined) return;
     if (status === 412) {
       if (states.clear()) {
-        this.#shared.logger?.warn?.(`Vault answered ${method} ${withoutQuery(path)} 412 after every retry; the replication states seen were dropped.`,
+        this.#shared.logger?.warn?.(`Vault answered ${method} ${loggedPath(path)} 412 after every retry; the replication states seen were dropped.`,
           { [LogKeys.eventId]: 4, [LogKeys.eventName]: 'VaultReplicationStatesDropped' });
       }
       return;
@@ -828,8 +828,8 @@ export class VaultClient extends VaultApis {
       if (sent !== undefined) discard(sent);
       if (delayMs >= deadline.remainingMs) throw new DeadlineExceeded();
 
-      const cause = failure === undefined ? `${status}${reasonPhrase(status)}` : String((failure as Error)?.message ?? failure);
-      shared.logger?.warn?.(`Vault request ${method} ${withoutQuery(path)} failed (${cause}); retry ${attempt + 1} of ${shared.retryMax} in ${delayMs} ms.`,
+      const cause = failure === undefined ? `${status}${reasonPhrase(status)}` : loggedFailure(failure, path);
+      shared.logger?.warn?.(`Vault request ${method} ${loggedPath(path)} failed (${cause}); retry ${attempt + 1} of ${shared.retryMax} in ${delayMs} ms.`,
         { [LogKeys.eventId]: 1, [LogKeys.eventName]: 'Retrying' });
       if (shared.closed) throw closed();
       try {
@@ -1001,6 +1001,25 @@ function checkCallbacks<T>(callbacks: readonly T[]): T[] {
 // character escaped, so a path can't start a forged log line.
 function withoutQuery(url: string): string {
   return url.split('?', 1)[0]!.replace(/[\x00-\x1f\x7f-\x9f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`);
+}
+
+// `path` as a log entry may show it: a KV path ends in the secret's name, and a secret's name is logged
+// only while sensitive logging is on.
+function loggedPath(path: string): string {
+  return HkdfGuardTelemetry.root.enableSensitiveLogging ? withoutQuery(path) : REDACTED_NAME;
+}
+
+// Where a redirect goes, as a log entry may show it: its path names the secret as the request's does,
+// so only the server is given while sensitive logging is off.
+function loggedTarget(target: Target): string {
+  return withoutQuery(urlOf(HkdfGuardTelemetry.root.enableSensitiveLogging ? target : { ...target, path: '' }));
+}
+
+// `failure`'s message as a log entry may show it: an agent of the application's may quote the request.
+function loggedFailure(failure: unknown, path: string): string {
+  const named = withoutQuery(path);
+  const logged = HkdfGuardTelemetry.root.loggedError(failure, named, named.replace(/^\/v1\//, ''));
+  return String((logged as Error)?.message ?? logged);
 }
 
 // The errors a request's own 'error' event gave: the only failures the retry policy is asked about.

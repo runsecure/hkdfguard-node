@@ -591,6 +591,10 @@ unchanged; the repository's compatibility corpora check it.
   JSON secrets file. URL and JSON spellings of a name are replaced too. The logged error is a copy
   with the same name, message, stack and code; the error thrown is unchanged. As in the Go port.
   `ComponentTelemetry.loggedError` and `loggedNames` do the same for a cache of your own.
+- **`VaultClient` logs paths only while sensitive logging is on.** A KV path ends in the secret's name,
+  and events 1 (`Retrying`), 2 (`FollowingRedirect`) and 4 (`VaultReplicationStatesDropped`) logged it.
+  With sensitive logging off they show `[redacted]` in its place, and a redirect's scheme, host and port
+  alone.
 - **A mismatched answer isn't quoted.** When AWS, Azure or Google answers for another secret, the
   error says so without the name the store sent.
 - **Every decrypt is counted.** `ProtectedCache`, `ReadOnlyProtectedCache` and every remote cache add
