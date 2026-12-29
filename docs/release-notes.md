@@ -12,7 +12,9 @@ ChaCha20-Poly1305. This release matches the .NET port's 0.9.4: values, key files
 ### Host requirements
 
 - **The native library 0.9.4 or later** on every host: Linux, macOS and Windows. The loader
-  refuses anything older on Windows and macOS, and on Linux a package older than 0.9.4. A library
+  refuses anything older. On Linux the version is the one the library states itself, which it does
+  from 0.9.5 on. For 0.9.4 it is that of the dpkg or RPM package that owns the file, so a 0.9.4 library
+  copied from the container overlay image or the tarball is refused; 0.9.5's loads. A library
   that reports 0.9.4 but lacks the encrypt and decrypt functions fails with
   `UnsupportedPlatformError`.
 - **Key files wrapped by 0.9.4.** Its wrapped payload records when the DEK was created. A key file

@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import { NotInstalledError, UnsupportedPlatformError, UntrustedError } from './errors.js';
 import {
   LINUX_MAX_SYMBOLIC_LINKS, linuxCandidatePaths, linuxChoosePath, linuxListingEnvironment, linuxParentOf, linuxParseListing,
-  LINUX_DPKG_QUERY, LINUX_MINIMUM_LIBRARY_VERSION, LINUX_RPM, linuxPackagePaths, linuxPackageVersion, linuxParsePackageVersion, linuxRequireMinimumVersion,
+  LINUX_DPKG_QUERY, LINUX_MINIMUM_LIBRARY_VERSION, LINUX_RPM, linuxPackagePaths, linuxPackageVersion, linuxParsePackageVersion, linuxRequireMinimumVersion, linuxRequireStatedVersion,
   linuxReadEnvironment, linuxResolveTrusted, linuxStartupEnvironment, linuxVerifyDependencies, linuxVerifyEnvironment, linuxVerifyExecutableSearchPath, linuxVerifyListing, linuxVerifyPreloaded,
   linuxVerifyLoadedImage,
 } from './linuxpolicy.js';
@@ -431,11 +431,31 @@ describe('Linux library version', () => {
 
   it('accepts the minimum or later, and refuses an older, unreadable or unknown version', () => {
     assert.deepEqual(LINUX_MINIMUM_LIBRARY_VERSION, [0, 9, 4]);
-    for (const version of ['0.9.4', '0.9.4-1', '0.9.5', '0.10.0-2', '1:1.0.0-1']) linuxRequireMinimumVersion(LIBRARY, version);
-    for (const version of ['0.9.3', '0.9.2-1', '0.9.1-9', '0.9.0', '0.8.99', '1:0.9.3-1', '0.0.0']) {
+    for (const version of ['0.9.4', '0.9.4-1', '1:0.9.4-1', '0.9.4+build5']) assert.equal(linuxRequireMinimumVersion(LIBRARY, version), '0.9.4', version);
+    assert.equal(linuxRequireMinimumVersion(LIBRARY, '0.9.5~rc1-1'), '0.9.5');
+    for (const version of ['0.9.3', '0.9.2-1', '0.9.1-9', '0.9.0', '0.8.99', '1:0.9.3-1', '0.0.0', '0.9.4~rc1']) {
       untrusted(() => linuxRequireMinimumVersion(LIBRARY, version), LIBRARY, 'older than the minimum', '0.9.4');
     }
     untrusted(() => linuxRequireMinimumVersion(LIBRARY, 'unstable'), "can't read", 'unstable');
     untrusted(() => linuxRequireMinimumVersion(LIBRARY, undefined), 'no installed package', LIBRARY, '0.9.4');
+  });
+
+  it('refuses a library without a note whose package\'s file would have one', () => {
+    for (const version of ['0.9.5', '0.9.5-1', '0.9.5-1~ubuntu24.04.1', '0.9.10', '0.10.0-2', '1:1.0.0-1']) {
+      untrusted(() => linuxRequireMinimumVersion(LIBRARY, version), "not that package's", version, LIBRARY);
+    }
+  });
+
+  it('accepts a stated version from the minimum on', () => {
+    for (const [text, version] of [['0.9.4', '0.9.4'], ['0.9.5', '0.9.5'], ['0.9.5-rc.1', '0.9.5'], ['0.9.10', '0.9.10'], ['0.10.0', '0.10.0'], ['1.0.0-alpha-2', '1.0.0'],
+      ['65535.65535.65535', '65535.65535.65535']] as const) {
+      assert.equal(linuxRequireStatedVersion(LIBRARY, text), version, text);
+    }
+    for (const version of ['0.9.3', '0.9.4-rc.1', '0.8.65535', '0.0.0']) {
+      untrusted(() => linuxRequireStatedVersion(LIBRARY, version), 'older than the minimum', '0.9.4', version, LIBRARY);
+    }
+    for (const version of ['', '0.9', '0.9.5.1', 'v0.9.5', '0.9.5-', '0.9.5~rc1', '0.9.5 ', '0.9.5\n', '0.9.5\0', '1:0.9.5', '+1.0.0', '1.0.65536', '1..0', '1.0.0-a\nb']) {
+      untrusted(() => linuxRequireStatedVersion(LIBRARY, version), "can't read", LIBRARY);
+    }
   });
 });

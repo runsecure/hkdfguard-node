@@ -1,13 +1,14 @@
 import { spawnSync } from 'node:child_process';
 import { lstatSync, readFileSync, readlinkSync } from 'node:fs';
 import { errnoOf, unixProbe } from './darwin.js';
-import { elfReadInterpreterFile, elfReadNeededFile, elfReadSearchPathsFile, type ElfSearchPaths } from './elf.js';
+import { elfReadInterpreterFile, elfReadNeededFile, elfReadSearchPathsFile, elfReadVersionNoteFile, type ElfSearchPaths } from './elf.js';
 import { UntrustedError } from './errors.js';
 import { BoundNativeLibrary } from './library.js';
 import {
   linuxCandidatePaths, linuxChoosePath, linuxListingEnvironment, linuxParseListing, linuxReadEnvironment, linuxResolveTrusted,
   linuxVerifyDependencies, linuxVerifyPreloaded, linuxVerifyEnvironment, linuxVerifyExecutableSearchPath, linuxVerifyListing, linuxVerifyLoadedImage,
-  linuxStartupEnvironment, LINUX_STARTUP_ENVIRONMENT, linuxPackagePaths, linuxPackageVersion, linuxParsePackageVersion, linuxRequireMinimumVersion,
+  linuxStartupEnvironment, LINUX_STARTUP_ENVIRONMENT, linuxPackagePaths, linuxPackageVersion, linuxRequireMinimumVersion,
+  linuxRequireStatedVersion,
 } from './linuxpolicy.js';
 import { PROBE_EXPORT } from './macpolicy.js';
 import { nativeAddon } from './native.js';
@@ -136,11 +137,20 @@ export function linuxExecutableSearchPaths(): { executable: string; searchPaths:
   }
 }
 
-/** Verifies and loads the Linux native library (see linuxpolicy.ts). */
-export function loadLinuxLibrary(): BoundNativeLibrary {
-  const native = nativeAddon();
-  const found = linuxChoosePath(linuxCandidatePaths(process.arch), unixProbe);
-  const path = linuxTrustedFile(found);
+/**
+ * The version of the library at `path` (found at `found`), major.minor.patch: the one it states
+ * itself, or, for a release too old to, its package's. One that is too old or can't be told is refused.
+ */
+function linuxVerifyVersion(path: string, found: string): string {
+  let stated: string | undefined;
+  try {
+    stated = elfReadVersionNoteFile(path);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new UntrustedError(`Could not read the version '${path}' states: ${reason}`, { cause: error });
+  }
+  if (stated !== undefined) return linuxRequireStatedVersion(path, stated);
+
   const queried = linuxPackagePaths(path, found, (folder) => {
     try {
       return linuxResolveTrusted(folder, FileType.Directory, linuxStatus, linuxReadLink, true);
@@ -148,9 +158,15 @@ export function loadLinuxLibrary(): BoundNativeLibrary {
       return undefined; // not a trusted folder: no alias
     }
   });
-  const packageVersion = linuxPackageVersion(queried, linuxQueryPackages);
-  linuxRequireMinimumVersion(path, packageVersion);
-  const version = linuxParsePackageVersion(packageVersion!)?.join('.');
+  return linuxRequireMinimumVersion(path, linuxPackageVersion(queried, linuxQueryPackages));
+}
+
+/** Verifies and loads the Linux native library (see linuxpolicy.ts). */
+export function loadLinuxLibrary(): BoundNativeLibrary {
+  const native = nativeAddon();
+  const found = linuxChoosePath(linuxCandidatePaths(process.arch), unixProbe);
+  const path = linuxTrustedFile(found);
+  const version = linuxVerifyVersion(path, found);
 
   const initial = linuxStartupEnvironment(() => readFileSync(LINUX_STARTUP_ENVIRONMENT));
   const environment = linuxReadEnvironment(process.env, initial);

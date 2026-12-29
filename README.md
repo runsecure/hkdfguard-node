@@ -314,10 +314,12 @@ production installs system-wide. Its location is found from the account database
 `getpwuid_r`), never `$HOME`, and the library must be at least version 0.9.4 - its `LC_ID_DYLIB` current version,
 covered by the signature - so an older signed release can't be planted in its place. On Windows
 the same 0.9.4 floor applies to `HkdfGuard.dll`'s signed version resource, and a DLL with none is
-refused. On Linux the library carries no version that can be read before it is loaded, so the
-loader asks the package manager that owns the file (`dpkg-query`, else `rpm`, run from `/usr/bin`
-with an empty environment): the package must be 0.9.4 or later, and a library no installed package
-owns - one copied into place, or in an image whose package database was removed - is refused. A
+refused. On Linux the library states its version in an ELF note from 0.9.5 on, which the loader reads
+from the file, however it was installed: by a package, from the container overlay image or from the
+tarball. 0.9.4 has no note, so the loader asks the package manager that owns the file (`dpkg-query`,
+else `rpm`, run from `/usr/bin` with an environment of its own). A library with neither a note nor an
+installed package that owns it is refused, and so is one without a note whose package is recorded as
+0.9.5 or later, since it can't be that package's file. A
 library that reports 0.9.4 but lacks the encrypt and decrypt functions is told apart by its exports:
 `HkdfGuardNative.capabilities` says what the installed library supports, and a call into a missing
 group fails with `UnsupportedPlatformError` without calling native code.

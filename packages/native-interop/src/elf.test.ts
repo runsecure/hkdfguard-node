@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { elfReadInterpreter, elfReadInterpreterFile, elfReadNeeded, elfReadNeededFile, elfReadSearchPaths, elfReadSearchPathsFile } from './elf.js';
+import { elfReadInterpreter, elfReadInterpreterFile, elfReadNeeded, elfReadNeededFile, elfReadSearchPaths, elfReadSearchPathsFile, elfReadVersionNote, elfReadVersionNoteFile } from './elf.js';
 import { UntrustedError } from './errors.js';
 
 const LOAD_ADDRESS = 0x40_0000n;
@@ -151,6 +151,86 @@ describe('ELF DT_RPATH and DT_RUNPATH', () => {
     const path = join(mkdtempSync(join(tmpdir(), 'hkdfguard-elf-')), 'exe');
     writeFileSync(path, syntheticElf(['libc.so.6'], { rpath: '$ORIGIN' }));
     assert.deepEqual(elfReadSearchPathsFile(path), { rpath: '$ORIGIN', runpath: undefined });
+  });
+});
+
+/** One note, its name and contents padded to `alignment`. */
+function note(name: string, type: number, contents: string | Uint8Array, alignment = 4): Uint8Array {
+  const bytes = Buffer.from(contents as string);
+  const padded = (size: number) => Math.ceil(size / alignment) * alignment;
+  const contentsAt = padded(12 + name.length);
+  const image = Buffer.alloc(contentsAt + padded(bytes.length));
+  image.writeUInt32LE(name.length, 0);
+  image.writeUInt32LE(bytes.length, 4);
+  image.writeUInt32LE(type, 8);
+  image.write(name, 12, 'latin1');
+  bytes.copy(image, contentsAt);
+  return image;
+}
+
+const versionNote = (version: string, alignment = 4) => note('HKDFGuard\0', 1, version, alignment);
+
+/** A minimal ELF image with one PT_NOTE segment, of the alignment given, per element of `segments`. */
+function noteElf(alignment: number, ...segments: Uint8Array[]): Uint8Array {
+  const headers = Buffer.alloc(64 + 56 * segments.length);
+  headers.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+  headers.writeBigUInt64LE(64n, 32);
+  headers.writeUInt16LE(56, 54);
+  headers.writeUInt16LE(segments.length, 56);
+  let offset = headers.length;
+  segments.forEach((segment, i) => {
+    const at = 64 + i * 56;
+    headers.writeUInt32LE(4, at);
+    headers.writeBigUInt64LE(BigInt(offset), at + 8);
+    headers.writeBigUInt64LE(BigInt(segment.length), at + 32);
+    headers.writeBigUInt64LE(BigInt(alignment), at + 48);
+    offset += segment.length;
+  });
+  return new Uint8Array(Buffer.concat([headers, ...segments]));
+}
+
+describe('ELF version note', () => {
+  const parseNote = (image: Uint8Array) => elfReadVersionNote('test.so', (offset, count) => (offset + count <= image.length ? image.slice(offset, offset + count) : undefined));
+  const buildId = note('GNU\0', 3, new Uint8Array(20));
+
+  it('is found among others', () => {
+    for (const [what, image] of Object.entries({
+      'alone': noteElf(4, versionNote('0.9.5')),
+      'after the build id': noteElf(4, Buffer.concat([buildId, versionNote('0.9.5')])),
+      'in a later segment': noteElf(4, buildId, versionNote('0.9.5')),
+      'in an 8-byte aligned one': noteElf(8, Buffer.concat([note('GNU\0', 5, new Uint8Array(12), 8), versionNote('0.9.5', 8)])),
+      'without trailing padding': noteElf(4, versionNote('0.9.5').subarray(0, 24 + 5)),
+      'beside another type of it': noteElf(4, Buffer.concat([note('HKDFGuard\0', 2, 'x'), versionNote('0.9.5')])),
+    })) assert.equal(parseNote(image), '0.9.5', what);
+  });
+
+  it('is undefined for a file without one', () => {
+    for (const [what, image] of Object.entries({
+      'no note segment': syntheticElf(['libc.so.6']),
+      'only a build id': noteElf(4, buildId),
+      'a similar name': noteElf(4, note('HKDFGuard', 1, '0.9.5')),
+      'an empty segment': noteElf(4, new Uint8Array(0)),
+    })) assert.equal(parseNote(image), undefined, what);
+  });
+
+  it('refuses malformed notes, and two versions', () => {
+    const oversized = (at: number) => { const bytes = Buffer.from(versionNote('0.9.5')); bytes.writeUInt32LE(0xffffffff, at); return noteElf(4, bytes); };
+    for (const [what, reason, image] of [
+      ['two versions', 'states its version twice', noteElf(4, Buffer.concat([versionNote('0.9.5'), versionNote('9.9.9')]))],
+      ['two, in two segments', 'states its version twice', noteElf(4, versionNote('0.9.5'), versionNote('0.9.5'))],
+      ['contents past the end', 'runs past its segment', oversized(4)],
+      ['name past the end', 'runs past its segment', oversized(0)],
+      ['a header cut short', 'cut short', noteElf(4, Buffer.concat([versionNote('0.9.5'), Buffer.from([1, 0, 0, 0])]))],
+      ['segment past the end of the file', 'runs past the end', noteElf(4, versionNote('0.9.5')).slice(0, -8)],
+    ] as const) {
+      assert.throws(() => parseNote(image), (e: unknown) => e instanceof UntrustedError && e.message.includes('test.so') && e.message.includes(reason), what);
+    }
+  });
+
+  it('reads from a file', () => {
+    const path = join(mkdtempSync(join(tmpdir(), 'hkdfguard-elf-')), 'lib.so');
+    writeFileSync(path, noteElf(4, versionNote('0.9.5')));
+    assert.equal(elfReadVersionNoteFile(path), '0.9.5');
   });
 });
 

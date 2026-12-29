@@ -4,9 +4,10 @@ import { UntrustedError } from './errors.js';
 /*
  * Reads the DT_NEEDED entries - the shared libraries an ELF object asks the dynamic linker to load -
  * its DT_RPATH and DT_RUNPATH - where that linker searches for them -
- * and the PT_INTERP path - the dynamic linker an executable names - from a 64-bit little-endian ELF
- * file (x64 and arm64 Linux). Only the ELF header, the program headers, the interpreter path, the
- * dynamic segment and the strings it names are read, each bounded. Anything malformed is
+ * the PT_INTERP path - the dynamic linker an executable names - and the version the native library
+ * states in a note, from a 64-bit little-endian ELF file (x64 and arm64 Linux). Only the ELF header,
+ * the program headers, the interpreter path, the notes, the dynamic segment and the strings it names
+ * are read, each bounded. Anything malformed is
  * refused: the caller is deciding whether to trust what the file pulled into the process.
  */
 
@@ -20,6 +21,11 @@ const STRING_CHUNK_BYTES = 4096;
 const PT_LOAD = 1;
 const PT_DYNAMIC = 2;
 const PT_INTERP = 3;
+const PT_NOTE = 4;
+const NOTE_HEADER_SIZE = 12;
+/** The owner and type of the note holding the native library's version. */
+const VERSION_NOTE_NAME = 'HKDFGuard\0';
+const VERSION_NOTE_TYPE = 1;
 /** PT_INTERP is a path: PATH_MAX. */
 const MAX_INTERPRETER_BYTES = 4096;
 const DT_NULL = 0n;
@@ -93,6 +99,43 @@ export function elfReadInterpreter(path: string, readAt: ReadAt): string | undef
     return new TextDecoder().decode(bytes.subarray(0, end));
   }
   return undefined;
+}
+
+/**
+ * The version the native library states in its own note, read through `readAt`: owner "HKDFGuard",
+ * type 1, the version as text (hkdfguard-native-linux, src/version_note.rs). Undefined for a file
+ * without one, as every release before 0.9.5 is. Malformed notes, or two version notes, are refused.
+ * `path` names the file in errors.
+ */
+export function elfReadVersionNote(path: string, readAt: ReadAt): string | undefined {
+  const { headers, size: programHeaderSize, count: programHeaderCount } = readProgramHeaders(path, readAt);
+  let version: string | undefined;
+  for (let i = 0; i < programHeaderCount; i++) {
+    const at = i * programHeaderSize;
+    if (headers.getUint32(at, true) !== PT_NOTE) continue;
+    const offset = offsetOf(path, headers.getBigUint64(at + 8, true));
+    const segment = read(path, readAt, offset, sizeOf(path, headers.getBigUint64(at + 32, true), 'note segment'), 'note segment');
+    // A note's name and contents are each padded to the segment's alignment, 4 or 8.
+    const alignment = headers.getBigUint64(at + 48, true) === 8n ? 8 : 4;
+    const align = (value: number): number => Math.ceil(value / alignment) * alignment;
+    // Latin-1: each byte its own character, so nothing but the bytes compared for can match.
+    const text = (start: number, end: number): string => Buffer.from(segment.buffer, segment.byteOffset + start, end - start).toString('latin1');
+    for (let note = 0; note < segment.byteLength;) {
+      if (segment.byteLength - note < NOTE_HEADER_SIZE) throw malformed(path, 'a note is cut short');
+      // Sums of 32-bit sizes: exact in a double.
+      const nameSize = segment.getUint32(note, true);
+      const contentsAt = align(NOTE_HEADER_SIZE + nameSize);
+      const end = contentsAt + segment.getUint32(note + 4, true);
+      if (end > segment.byteLength - note) throw malformed(path, 'a note runs past its segment');
+      if (segment.getUint32(note + 8, true) === VERSION_NOTE_TYPE
+        && text(note + NOTE_HEADER_SIZE, note + NOTE_HEADER_SIZE + nameSize) === VERSION_NOTE_NAME) {
+        if (version !== undefined) throw malformed(path, 'it states its version twice');
+        version = text(note + contentsAt, note + end);
+      }
+      note += align(end);
+    }
+  }
+  return version;
 }
 
 /** The library search paths an ELF object carries, each undefined if it has none. */
@@ -214,6 +257,11 @@ export function elfReadNeededFile(path: string): string[] {
 /** The DT_RPATH and DT_RUNPATH of the ELF file at `path`. */
 export function elfReadSearchPathsFile(path: string): ElfSearchPaths {
   return withFile(path, elfReadSearchPaths);
+}
+
+/** The version the native library at `path` states in its own note, or undefined if it has none. */
+export function elfReadVersionNoteFile(path: string): string | undefined {
+  return withFile(path, elfReadVersionNote);
 }
 
 /** The PT_INTERP path of the ELF file at `path`, or undefined if it has none. */

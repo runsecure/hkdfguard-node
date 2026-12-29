@@ -34,12 +34,15 @@ import { ENOENT, ENOTDIR, FileType, PERM_GROUP_WRITE, PERM_OTHER_WRITE, type Fil
  *     catches what list mode can't see: a dependency name the process had already bound to some
  *     other object before the library was loaded.
  *
- *  6. Version. The package that installed the library must be at least
- *     LINUX_MINIMUM_LIBRARY_VERSION, so an older genuine release - one with a problem since fixed -
- *     isn't loaded. The library carries no version of its own that could be read before loading
- *     it, so the package manager that owns the file is asked (dpkg-query, else rpm, each run from
- *     a path that passes the path checks, with an empty environment); a file no package owns, or
- *     whose version can't be read, is refused.
+ *  6. Version. The library must be at least LINUX_MINIMUM_LIBRARY_VERSION, so an older genuine
+ *     release - one with a problem since fixed - isn't loaded. From 0.9.5 on it states its version in
+ *     an ELF note, read from the verified file before loading it, however it was installed: by a
+ *     package, from the container overlay image, or from the tarball. That is the file's word about
+ *     itself, not proof; the path checks are what stop anyone but root from replacing the file. For an
+ *     older library, which has no note, the package manager that owns the file is asked (dpkg-query,
+ *     else rpm, each run from a path that passes the path checks, with an environment of its own). A
+ *     library with neither, or whose version can't be read, is refused. So is one without a note whose
+ *     package is recorded at 0.9.5 or later: that release's file has one, so this isn't it.
  *
  * The library is not content-pinned: path integrity is what the loader enforces. A release's
  * authenticity is the installer's to verify - its build-provenance attestation before installing,
@@ -68,6 +71,8 @@ export const LINUX_REFUSED_VARIABLES: readonly string[] = ['LD_PROFILE', 'LD_DYN
  * reports 0.9.4 but lacks the wrapped-key functions is told apart by its exports (NativeCapabilities).
  */
 export const LINUX_MINIMUM_LIBRARY_VERSION: readonly [number, number, number] = [0, 9, 4];
+/** The first release whose library states its own version. */
+export const LINUX_FIRST_VERSION_WITH_NOTE: readonly [number, number, number] = [0, 9, 5];
 /** The package managers asked which package owns the library, at the only paths they are run from. */
 export const LINUX_DPKG_QUERY = '/usr/bin/dpkg-query';
 export const LINUX_RPM = '/usr/bin/rpm';
@@ -86,6 +91,47 @@ const DEB_PACKAGE = /^[a-z0-9][a-z0-9+.-]{1,127}(?::[a-z0-9-]{1,32})?$/;
 export function linuxParsePackageVersion(text: string): [number, number, number] | undefined {
   const match = /^(?:[0-9]{1,9}:)?([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(?![0-9.])/.exec(text.trim());
   return match === null ? undefined : [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+/** Whether a package version is a pre-release of its three numbers: "0.9.5~rc1", which sorts before "0.9.5". */
+function isPackagePrerelease(text: string): boolean {
+  return /^(?:[0-9]+:)?[0-9]+\.[0-9]+\.[0-9]+~/.test(text.trim());
+}
+
+/** Whether `version` sorts before `other`: a pre-release sorts before the release it names. */
+function isOlder(version: readonly number[], prerelease: boolean, other: readonly number[]): boolean {
+  const order = version.findIndex((part, i) => part !== other[i]);
+  return order === -1 ? prerelease : version[order]! < other[order]!;
+}
+
+/**
+ * The version in the library's note, as Cargo writes it: major.minor.patch and optionally "-" and a
+ * pre-release. Unlike a package's version, it has no epoch or revision, and "-" starts a
+ * pre-release. Undefined for anything else.
+ */
+export function linuxParseStatedVersion(text: string): { version: [number, number, number]; prerelease: boolean } | undefined {
+  const match = /^([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$/.exec(text);
+  if (match === null) return undefined;
+  const version: [number, number, number] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  return version.some((part) => part > 0xffff) ? undefined : { version, prerelease: match[4] !== undefined };
+}
+
+/**
+ * Refuses the library at `path` unless `text`, the version its own note states, is
+ * LINUX_MINIMUM_LIBRARY_VERSION or later. Returns it as major.minor.patch.
+ */
+export function linuxRequireStatedVersion(path: string, text: string): string {
+  const minimum = LINUX_MINIMUM_LIBRARY_VERSION.join('.');
+  const stated = linuxParseStatedVersion(text);
+  if (stated === undefined) {
+    throw new UntrustedError(`'${path}' states a version this package can't read, ${JSON.stringify(text.slice(0, 64))} (expected major.minor.patch), `
+      + `so it can't be shown to be version ${minimum} or later.`);
+  }
+  if (isOlder(stated.version, stated.prerelease, LINUX_MINIMUM_LIBRARY_VERSION)) {
+    throw new UntrustedError(`'${path}' is HkdfGuard native library version ${text}, older than the minimum this package accepts `
+      + `(${minimum}); install a current release.`);
+  }
+  return stated.version.join('.');
 }
 
 /**
@@ -131,25 +177,33 @@ export function linuxPackageVersion(paths: readonly string[], query: PackageQuer
 }
 
 /**
- * Refuses a library whose package version - as {@link linuxPackageVersion} found it, or undefined - is
- * unknown, unreadable or below LINUX_MINIMUM_LIBRARY_VERSION.
+ * Refuses a library that has no version note and whose package version - as {@link linuxPackageVersion}
+ * found it, or undefined - is unknown, unreadable, below LINUX_MINIMUM_LIBRARY_VERSION, or
+ * LINUX_FIRST_VERSION_WITH_NOTE or later. Returns the version as major.minor.patch.
  */
-export function linuxRequireMinimumVersion(path: string, packageVersion: string | undefined): void {
+export function linuxRequireMinimumVersion(path: string, packageVersion: string | undefined): string {
   const minimum = LINUX_MINIMUM_LIBRARY_VERSION.join('.');
+  const firstWithNote = LINUX_FIRST_VERSION_WITH_NOTE.join('.');
   if (packageVersion === undefined) {
-    throw new UntrustedError(`Could not tell which version of the HkdfGuard native library '${path}' is: no installed package (dpkg or rpm) owns `
-      + `it. This package loads version ${minimum} or later only; install the libhkdfguard1 package (hkdfguard-libs on RPM distributions).`);
+    throw new UntrustedError(`Could not tell which version of the HkdfGuard native library '${path}' is: it doesn't state its version, as the library `
+      + `does from ${firstWithNote} on, and no installed package (dpkg or rpm) owns it. This package loads version ${minimum} or later only; install a `
+      + `current libhkdfguard1 package (hkdfguard-libs on RPM distributions), or the library from a current release's overlay image or tarball.`);
   }
   const version = linuxParsePackageVersion(packageVersion);
   if (version === undefined) {
     throw new UntrustedError(`The package that installed the HkdfGuard native library '${path}' has version '${packageVersion.slice(0, 64)}', which `
       + `this loader can't read; it loads version ${minimum} or later only.`);
   }
-  const order = version.findIndex((part, i) => part !== LINUX_MINIMUM_LIBRARY_VERSION[i]);
-  if (order !== -1 && version[order]! < LINUX_MINIMUM_LIBRARY_VERSION[order]!) {
-    throw new UntrustedError(`'${path}' is HkdfGuard native library version ${version.join('.')}, older than the minimum this package accepts `
+  const prerelease = isPackagePrerelease(packageVersion);
+  if (isOlder(version, prerelease, LINUX_MINIMUM_LIBRARY_VERSION)) {
+    throw new UntrustedError(`'${path}' is HkdfGuard native library version ${packageVersion.slice(0, 64)}, older than the minimum this package accepts `
       + `(${minimum}); install a current release.`);
   }
+  if (!isOlder(version, prerelease, LINUX_FIRST_VERSION_WITH_NOTE)) {
+    throw new UntrustedError(`The package that owns the HkdfGuard native library '${path}' is version ${packageVersion.slice(0, 64)}, but the file doesn't `
+      + `state its version, as the library does from ${firstWithNote} on: the file is not that package's, and may be older. Reinstall the package.`);
+  }
+  return version.join('.');
 }
 
 /** Where the package may have installed the library for a process of `arch`, in the order tried. */
