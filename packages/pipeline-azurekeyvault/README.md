@@ -40,6 +40,7 @@ one finds them all, unless the writer's options hold `{ allowPartial: true }`.
 
 The client options may not set `redirectOptions`, `allowInsecureConnection` or an `agent` that doesn't
 verify certificates: no redirect is followed, and the token and the secrets travel only over https.
+`tlsOptions` may hold only `ca`, `cert`, `key`, `passphrase`, `pfx` and `rejectUnauthorized: true`.
 
 Secret names follow the pipeline's naming rules: a name that holds `__`, has `_` beside `/` or `#`,
 has an empty part, or has `/` or `#` in its key is refused. Where several runs or writers share a

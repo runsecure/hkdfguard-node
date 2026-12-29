@@ -331,5 +331,20 @@ describe('GoogleSecretManagerSecretPipelineWriter', () => {
     assert.throws(() => create(client, 'projects/x'), InvalidArgumentError);
     assert.throws(() => create(client, PROJECT_ID, { timeoutMs: 0 }), InvalidArgumentError);
     assert.throws(() => create(client, PROJECT_ID, null as unknown as object), InvalidArgumentError);
+    assert.throws(() => create(client, PROJECT_ID, { allowpartial: true }), InvalidArgumentError);
+  });
+
+  it('reads no option from a polluted Object.prototype', async (t) => {
+    const { client, protector } = await setUp(t);
+    // Either value is refused if it is read at all.
+    const polluted = { allowPartial: 'yes', timeoutMs: -1 };
+    for (const [name, value] of Object.entries(polluted)) Object.defineProperty(Object.prototype, name, { value, configurable: true, writable: true });
+    try {
+      new GoogleSecretManagerSecretPipelineWriter(client, PROJECT_ID, protector, ['item']);
+      new GoogleSecretManagerSecretPipelineWriter(client, PROJECT_ID, protector, ['item'], {});
+      await GoogleSecretManagerSecretPipelineWriter.create(PROJECT_ID, protector, ['item'], {}).close();
+    } finally {
+      for (const name of Object.keys(polluted)) delete (Object.prototype as Record<string, unknown>)[name];
+    }
   });
 });

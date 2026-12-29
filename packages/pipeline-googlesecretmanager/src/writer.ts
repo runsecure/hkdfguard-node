@@ -2,7 +2,7 @@ import { randomInt } from 'node:crypto';
 import { stringify } from 'node:querystring';
 import { protos, SecretManagerServiceClient } from '@google-cloud/secret-manager';
 import { InvalidArgumentError, type PipelineDataProtector } from '@runsecure/hkdfguard-abstractions';
-import { abortReason, crc32c, delay as sleep, untilAborted } from '@runsecure/hkdfguard-abstractions/internal';
+import { abortReason, crc32c, delay as sleep, ownOptions, untilAborted } from '@runsecure/hkdfguard-abstractions/internal';
 import { InvalidSecretDataError, SecretPipelineWriter, type SecretPipelineWriterOptions, type SecretRequest } from '@runsecure/hkdfguard-pipeline';
 import { ResponseCapture, type AccessedSecretVersion } from './capture.js';
 
@@ -137,12 +137,13 @@ export class GoogleSecretManagerSecretPipelineWriter extends SecretPipelineWrite
     client: SecretManagerServiceClient, projectId: string, protector: PipelineDataProtector, secretNames: readonly string[],
     options: GoogleSecretManagerSecretPipelineWriterOptions = {},
   ) {
-    super(protector, secretNames, GoogleSecretManagerSecretPipelineWriter.isValidSecretName, undefined, { allowPartial: options?.allowPartial });
+    options = ownOptions(options, ['timeoutMs', 'allowPartial'], 'GoogleSecretManagerSecretPipelineWriterOptions');
+    super(protector, secretNames, GoogleSecretManagerSecretPipelineWriter.isValidSecretName, undefined, { allowPartial: options.allowPartial });
     if (typeof client !== 'object' || client === null || typeof (client as { initialize?: unknown }).initialize !== 'function') {
       throw new InvalidArgumentError('client must be a SecretManagerServiceClient from @google-cloud/secret-manager.');
     }
     checkProjectId(projectId);
-    this.#timeoutMs = checkOptions(options);
+    this.#timeoutMs = checkTimeout(options);
     this.#client = client;
     this.#projectId = projectId;
   }
@@ -159,7 +160,9 @@ export class GoogleSecretManagerSecretPipelineWriter extends SecretPipelineWrite
     projectId: string, protector: PipelineDataProtector, secretNames: readonly string[], options: GoogleSecretManagerSecretPipelineWriterCreateOptions = {},
   ): GoogleSecretManagerSecretPipelineWriter {
     checkProjectId(projectId);
-    checkOptions(options);
+    options = ownOptions(options, ['clientOptions', 'timeoutMs', 'allowPartial'],
+      'GoogleSecretManagerSecretPipelineWriterCreateOptions');
+    checkTimeout(options);
     if (options.clientOptions?.fallback) {
       throw new InvalidArgumentError('The client must use gRPC, so the writer can take the payload out of the response before the client parses it; '
         + 'remove fallback from clientOptions.');
@@ -167,7 +170,9 @@ export class GoogleSecretManagerSecretPipelineWriter extends SecretPipelineWrite
 
     const client = new SecretManagerServiceClient(options.clientOptions);
     try {
-      const writer = new GoogleSecretManagerSecretPipelineWriter(client, projectId, protector, secretNames, options);
+      const writer = new GoogleSecretManagerSecretPipelineWriter(client, projectId, protector, secretNames, {
+        timeoutMs: options.timeoutMs, allowPartial: options.allowPartial,
+      });
       writer.#ownsClient = true;
       return writer;
     } catch (error) {
@@ -235,10 +240,7 @@ function checkProjectId(projectId: unknown): asserts projectId is string {
   if (!/^[A-Za-z0-9.:-]+$/.test(projectId)) throw new InvalidArgumentError(`'${projectId}' isn't a Google Cloud project ID or number.`);
 }
 
-function checkOptions(options: GoogleSecretManagerSecretPipelineWriterOptions): number {
-  if (typeof options !== 'object' || options === null) {
-    throw new InvalidArgumentError('GoogleSecretManagerSecretPipelineWriter options must be an object.');
-  }
+function checkTimeout(options: GoogleSecretManagerSecretPipelineWriterOptions): number {
   const timeoutMs: unknown = options.timeoutMs ?? GoogleSecretManagerSecretPipelineWriter.DEFAULT_TIMEOUT_MS;
   if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new InvalidArgumentError(`timeoutMs must be a positive number of milliseconds; got ${String(timeoutMs)}.`);

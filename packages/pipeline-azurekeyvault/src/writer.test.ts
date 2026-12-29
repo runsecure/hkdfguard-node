@@ -400,12 +400,38 @@ describe('AzureKeyVaultSecretPipelineWriter: where its requests may go', () => {
     assert.ok(requested.length > 0 && requested.every((path) => path.startsWith('/secrets/Other')), requested.join());
   });
 
+  it('hands the SDK a copy of the TLS settings it checked', async (t) => {
+    const vault = await FakeKeyVault.start(t);
+    vault.set('Item', 'x');
+    const tlsOptions = { ca: 'a CA', rejectUnauthorized: true };
+    const seen: unknown[] = [];
+    const httpClient: HttpClient = {
+      sendRequest: (request) => {
+        seen.push(request.tlsSettings);
+        return vault.httpClient.sendRequest(request);
+      },
+    };
+    const protector = newProtector();
+    t.after(() => protector.close());
+    const subject = new AzureKeyVaultSecretPipelineWriter(VAULT, credential(), protector, ['Item'], { clientOptions: { ...vault.clientOptions(), httpClient, tlsOptions } });
+    tlsOptions.rejectUnauthorized = false;
+    await subject.pullSecrets();
+    assert.ok(seen.length > 0);
+    for (const settings of seen) assert.deepEqual({ ...(settings as object) }, { ca: 'a CA', rejectUnauthorized: true });
+  });
+
   it('refuses options that would follow one, allow http or not verify certificates', async (t) => {
     const saved = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
     const cases: [Record<string, unknown>, RegExp][] = [
       [{ redirectOptions: { maxRetries: 5 } }, /redirectOptions/], [{ allowInsecureConnection: true }, /allowInsecureConnection/],
       [{ allowInsecureConnection: 'yes' }, /allowInsecureConnection/], [{ agent: new HttpsAgent({ rejectUnauthorized: false }) }, /rejectUnauthorized: false/],
       [{ agent: new HttpsAgent({ checkServerIdentity: () => undefined }) }, /checkServerIdentity/],
+      [{ tlsOptions: { rejectUnauthorized: false } }, /rejectUnauthorized/], [{ tlsOptions: { rejectUnauthorized: 0 } }, /rejectUnauthorized/],
+      [{ tlsOptions: { checkServerIdentity: () => undefined } }, /checkServerIdentity/], [{ tlsOptions: { servername: 'other.example' } }, /servername/],
+      [{ tlsOptions: { socketPath: '/tmp/other.sock' } }, /socketPath/], [{ tlsOptions: null }, /tlsOptions/],
+      [{ tlsOptions: Object.create({ rejectUnauthorized: false }) as object }, /tlsOptions/],
+      // An httpClient of the caller's is handed the settings too.
+      [{ tlsOptions: { rejectUnauthorized: false }, httpClient: { sendRequest: () => Promise.reject(new Error('sent')) } }, /rejectUnauthorized/],
     ];
     for (const [clientOptions, why] of cases) {
       await assert.rejects(read(t, 'Item', clientOptions), (e: unknown) => e instanceof InvalidArgumentError && why.test(e.message), String(why));

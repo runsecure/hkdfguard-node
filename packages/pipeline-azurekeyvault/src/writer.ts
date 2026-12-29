@@ -1,6 +1,6 @@
 import { SecretClient, type SecretClientOptions } from '@azure/keyvault-secrets';
 import { HkdfGuardError, InvalidArgumentError, wipe, type PipelineDataProtector } from '@runsecure/hkdfguard-abstractions';
-import { JsonReader, JsonToken, MalformedJsonError, ownOptions, unverifiedTlsReason } from '@runsecure/hkdfguard-abstractions/internal';
+import { JsonReader, JsonToken, MalformedJsonError, ownOptions, ownTlsSettings, unverifiedTlsReason } from '@runsecure/hkdfguard-abstractions/internal';
 import { InvalidSecretDataError, SecretPipelineWriter, type SecretPipelineWriterOptions, type SecretRequest } from '@runsecure/hkdfguard-pipeline';
 import { Capture, captureWithin, secretCapturePolicy } from './capture.js';
 
@@ -247,10 +247,13 @@ function clientOptionsWithCapture(clientOptions: SecretClientOptions): SecretCli
   if (unverified !== undefined) {
     throw new InvalidArgumentError(`clientOptions must verify Key Vault's certificate; it isn't verified, because ${unverified}.`);
   }
+  // Read once, and passed on as a copy, so what was checked is what the SDK's agent is made with.
+  const { tlsOptions } = clientOptions;
+  const tls = tlsOptions === undefined ? {} : { tlsOptions: ownTlsSettings(tlsOptions, 'clientOptions.tlsOptions') };
   const additional = clientOptions.additionalPolicies ?? [];
   if (!Array.isArray(additional)) throw new TypeError('clientOptions.additionalPolicies must be an array.');
   // The SDK follows a redirect within the vault's origin by default. Key Vault sends none.
-  return { ...clientOptions, ...{ redirectOptions: { maxRetries: 0 } }, additionalPolicies: [...additional, { policy: secretCapturePolicy, position: 'perRetry' }] };
+  return { ...clientOptions, ...tls, ...{ redirectOptions: { maxRetries: 0 } }, additionalPolicies: [...additional, { policy: secretCapturePolicy, position: 'perRetry' }] };
 }
 
 // The SDK's RestError (@azure/core-rest-pipeline), recognized by name as the SDK's own isRestError

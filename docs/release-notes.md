@@ -154,7 +154,9 @@ unchanged; the repository's compatibility corpora check it.
 - **AWS and Azure: a connection that wouldn't protect the secret is refused**, by the caches and the
   pipeline writers: plain http (loopback aside, for AWS), and an agent, or
   `NODE_TLS_REJECT_UNAUTHORIZED=0`, that turns certificate verification off. The Azure ones follow no
-  redirect, and refuse `redirectOptions` and `allowInsecureConnection`.
+  redirect, and refuse `redirectOptions` and `allowInsecureConnection`. `tlsOptions` may hold only `ca`,
+  `cert`, `key`, `passphrase`, `pfx` and `rejectUnauthorized: true`: any other member could turn off
+  certificate checks or connect elsewhere.
 - **Vault: a request can't be steered to Vault's own API.** A mount path with `sys`, `auth` or
   `identity` as any segment, not only the first, is refused, and so is a KV version 1 secret path with
   one, unless `allowReservedMountSegments` is set. It never allows one as a mount path's first segment.
@@ -459,7 +461,8 @@ unchanged; the repository's compatibility corpora check it.
   class instance's getters are on its prototype. `VaultClient.options` has no prototype. The Vault
   secret cache and pipeline writer now connect with that copy too: they checked it, but then read
   `tls` and `agent` from the caller's object, so a polluted `tls` could still turn off certificate
-  verification.
+  verification. The Google Secret Manager pipeline writer's options are read this way too, and an
+  unknown member of them is refused.
 - **An invalid Vault address that holds an `@` is never quoted.** For `https://admin:S3cr#tpw@vault`
   the error showed `https://admin:S3cr`, the start of the password. It now shows nothing of it.
 - **A JSON integer is digits only.** `keyRingOptionsFromJson` took `1e3`, `1.0` and `" 60"` as

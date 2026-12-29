@@ -615,7 +615,8 @@ the secret:
   request handler of your own makes its own connections, which can't be checked.
 - **Azure**: `redirectOptions`, `allowInsecureConnection` or an `agent` that doesn't verify
   certificates among the client options. No redirect is followed: Key Vault sends none, and
-  following one would send the bearer token again.
+  following one would send the bearer token again. `tlsOptions` may hold only `ca`, `cert`, `key`,
+  `passphrase`, `pfx` and `rejectUnauthorized: true`.
 - **Vault**: see [Use the HashiCorp Vault client](docs/how-to/use-hashicorp-vault-client.md). The same rules
   for the address, the agent and the mount path hold for the cache and the writer.
 
