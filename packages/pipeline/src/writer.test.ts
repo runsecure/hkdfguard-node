@@ -460,8 +460,9 @@ describe('SecretPipelineWriter writing files', () => {
       const folder = join(parent, 'listed');
       await mkdir(folder, { mode: 0o755 });
       execFileSync('setfacl', ['-m', 'u:65534:rwx', folder]);
-      // The list's mask shows as the group's bits; without them only the list says who may write.
-      await assert.rejects(writer.writeProtectedSecretFiles(folder), InvalidArgumentError);
+      // The list's mask shows as the group's bits, which would be refused too: the message says the list was read.
+      await assert.rejects(writer.writeProtectedSecretFiles(folder),
+        (e: unknown) => e instanceof InvalidArgumentError && e.message.includes('access control list') && e.message.includes('65534'));
       execFileSync('setfacl', ['-b', folder]);
       execFileSync('setfacl', ['-m', 'u:65534:r-x', folder]);
       await writer.writeProtectedSecretFiles(folder);

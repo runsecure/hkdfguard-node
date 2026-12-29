@@ -11,11 +11,12 @@ import {
 } from '@runsecure/hkdfguard-test-support';
 import { unixProbe } from './darwin.js';
 import { elfReadInterpreterFile, elfReadNeededFile } from './elf.js';
+import { noteElf, versionNote } from './elf.test-support.js';
 import { NotInstalledError, UntrustedError } from './errors.js';
 import { HkdfGuardNative } from './hkdfguardnative.js';
 import { hostLibrary } from './host.js';
 import { WRAPPED_MAX_LENGTH } from './library.js';
-import { linuxExecutableSearchPaths, linuxListDependencies, linuxQueryPackages, linuxReadLink, linuxStatus, linuxTrustedFile, linuxVerifyBeforeLoading } from './linux.js';
+import { linuxExecutableSearchPaths, linuxListDependencies, linuxQueryPackages, linuxReadLink, linuxStatus, linuxTrustedFile, linuxVerifyBeforeLoading, linuxVerifyVersion } from './linux.js';
 import {
   ENV_AUDIT, ENV_LIBRARY_PATH, ENV_PRELOAD, linuxParseListing, linuxReadEnvironment, linuxResolveTrusted, linuxVerifyDependencies,
   linuxVerifyEnvironment, linuxVerifyExecutableSearchPath, linuxVerifyListing, linuxVerifyLoadedImage,
@@ -690,6 +691,23 @@ function runCli(...args: string[]): { status: number | null; output: string } {
   if (result.error !== undefined) throw result.error;
   return { status: result.status, output: `${result.stdout}${result.stderr}` };
 }
+
+describe('linuxVerifyVersion', { skip: process.platform !== 'linux' && 'Linux only' }, () => {
+  it('decides by the version the file states, before any package record is asked for', (t) => {
+    // Nothing owns these files, so asking the package manager would refuse them all alike.
+    const folder = mkdtempSync(join(tmpdir(), 'hkdfguard-version-'));
+    t.after(() => rmSync(folder, { recursive: true, force: true }));
+    const verify = (...notes: Uint8Array[]): string => {
+      const path = join(folder, 'libhkdfguard.so.1');
+      writeFileSync(path, noteElf(4, ...notes));
+      return linuxVerifyVersion(path, path);
+    };
+    const refused = (reason: string) => (e: unknown) => e instanceof UntrustedError && e.message.includes(reason);
+    assert.equal(verify(versionNote('0.9.5')), '0.9.5');
+    assert.throws(() => verify(versionNote('0.9.3')), refused('older than the minimum'));
+    assert.throws(() => verify(versionNote('0.9.5'), versionNote('0.9.5')), refused('Could not read the version'));
+  });
+});
 
 describe('linuxQueryPackages', () => {
   it("runs the package manager from / with a HOME that names nothing, so no file of this account's applies",

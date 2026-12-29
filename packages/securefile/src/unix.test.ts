@@ -10,7 +10,7 @@ import { KeyFileError } from './errors.js';
 import { KeyFileTrust } from './trust.js';
 import { unixAddon, type MacAclEntry, type UnixAddon } from './native.js';
 import {
-  aclWriters, FUSE, fuseMountOf, fuseMountOwner, MAC_WRITE_RIGHTS, macAclWriters, MAX_SYMBOLIC_LINKS, mountFromProc, NETWORK_FILESYSTEMS, parentOf, parseMountinfo, posixAclWriters, resolveTrusted, verifyLocalFilesystem,
+  aclWriters, FUSE, fuseMountOf, fuseMountOwner, MAC_WRITE_RIGHTS, macAclWriters, MAX_SYMBOLIC_LINKS, mountFromProc, NETWORK_FILESYSTEMS, parentOf, parseMountinfo, posixAclWriters, resolveTrusted, unixAclWriters, verifyLocalFilesystem,
   verifyLocalMount,
   type AclWriter, type UnixFileStatus,
 } from './unix.js';
@@ -314,6 +314,12 @@ describe('access control lists', () => {
     const mac: UnixAddon = { extendedAcl: (path) => (path === '/broken' ? 13 : [{ allow: true, inheritOnly: false, kind: 'group', id: 12, rights: 1 }]) };
     assert.deepEqual(aclWriters('/x', mac, 'darwin'), [{ kind: 'group', id: 12, rights: MAC_WRITE_RIGHTS[0] }]);
     refused(() => aclWriters('/broken', mac, 'darwin'), 'EACCES', 'errno 13');
+  });
+
+  it("counts a macOS entry only new files inherit when a folder's contents matter", () => {
+    const mac: UnixAddon = { extendedAcl: () => [{ allow: true, inheritOnly: true, kind: 'user', id: 501, rights: 1 }] };
+    assert.deepEqual(unixAclWriters('/x', false, mac, 'darwin'), []);
+    assert.deepEqual(unixAclWriters('/x', true, mac, 'darwin'), [{ kind: 'user', id: 501, rights: MAC_WRITE_RIGHTS[0] }]);
   });
 });
 

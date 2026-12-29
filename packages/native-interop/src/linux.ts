@@ -141,7 +141,7 @@ export function linuxExecutableSearchPaths(): { executable: string; searchPaths:
  * The version of the library at `path` (found at `found`), major.minor.patch: the one it states
  * itself, or, for a release too old to, its package's. One that is too old or can't be told is refused.
  */
-function linuxVerifyVersion(path: string, found: string): string {
+export function linuxVerifyVersion(path: string, found: string): string {
   let stated: string | undefined;
   try {
     stated = elfReadVersionNoteFile(path);
