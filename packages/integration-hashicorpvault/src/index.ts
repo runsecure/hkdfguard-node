@@ -22,7 +22,8 @@ export {
   describeAnswer, MAX_ERROR_BODY_LENGTH, readBody, readKvRefusal, readVaultErrors, SecureBuffer, vaultRefusal, type KvReadRefusal,
 } from './body.js';
 export {
-  apiBase, checkConnectionOptions, checkConnectionSettings, checkTlsOptions, DEFAULT_RETRY_DELAY_MS, DEFAULT_TIMEOUT_MS, isValidPath, isValidSegment,
+  apiBase, checkConnectionOptions, checkConnectionSettings, checkSecretsMountPath, checkTlsOptions, DEFAULT_RETRY_DELAY_MS, DEFAULT_TIMEOUT_MS,
+  isAllowedSecretPathAfterMount, isValidPath, isValidSegment,
   MAX_RETRY_COUNT, MAX_RETRY_DELAY_MS, MAX_TIMEOUT_MS, MIN_RETRY_COUNT, NAMESPACE_HEADER, ownConnectionOptions, REQUEST_HEADER, retryDelay, TOKEN_HEADER, type VaultApiBase,
   type VaultConnectionOptions, type VaultConnectionSettings,
 } from './connection.js';

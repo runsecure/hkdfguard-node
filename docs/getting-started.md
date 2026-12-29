@@ -96,8 +96,12 @@ time checks what the files contain, so on a production host these checks are req
 optional. Before installing, check each downloaded package's build provenance:
 
 ```sh
-gh attestation verify <package file> --repo <the native repository>
+gh attestation verify <package file> --repo <the native repository> \
+  --signer-workflow <the native repository>/.github/workflows/release.yml --source-ref refs/tags/<tag>
 ```
+
+`<tag>` is the release you downloaded. Without the workflow and the tag, an attestation made by any
+workflow of that repository, on any branch, would pass.
 
 After installing, and again whenever you need to know the host hasn't been tampered with, check the
 installed files against the package manager's checksums. Each prints nothing when every file

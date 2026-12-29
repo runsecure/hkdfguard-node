@@ -1,7 +1,7 @@
 import { randomFillSync } from 'node:crypto';
 import { Transform, type Writable } from 'node:stream';
 import {
-  AeadAlgorithm, aeadValueLength, ClosedError, configurationAad, InvalidArgumentError, KeyNotFoundError, wipe,
+  AeadAlgorithm, aeadValueLength, ClosedError, configurationAad, InvalidArgumentError, isWellFormed, KeyNotFoundError, wipe,
   type EncryptedFormatProvider, type PipelineDataProtector as PipelineDataProtectorContract,
 } from '@runsecure/hkdfguard-abstractions';
 import { isWritable, writeChunks } from '@runsecure/hkdfguard-abstractions/internal';
@@ -157,6 +157,8 @@ export class PipelineDataProtector implements PipelineDataProtectorContract {
       const aad = configurationAad(secretIdentifier);
 
       // The session zeroes what it encrypts; the caller's plaintext is theirs to keep.
+      // Encoding would replace half of a surrogate pair, so other text than the caller's would be encrypted.
+      if (typeof plaintext === 'string' && !isWellFormed(plaintext)) throw new InvalidArgumentError("The plaintext isn't well-formed Unicode text.");
       const scratch = typeof plaintext === 'string' ? encoder.encode(plaintext) : Uint8Array.from(plaintext);
       try {
         const value = new Uint8Array(aeadValueLength(scratch.length));

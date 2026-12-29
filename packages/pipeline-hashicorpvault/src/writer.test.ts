@@ -159,7 +159,8 @@ secretPipelineWriterContract('HashiCorpVaultSecretPipelineWriter over a fake Vau
     t.after(() => token.close());
     return {
       // No key ring anywhere: the token is a plain source, and the only key is the protector's.
-      createWriter: (protector, secretNames) => new HashiCorpVaultSecretPipelineWriter(vault.address, token, protector, secretNames, { retryDelayMs: 0 }),
+      createWriter: (protector, secretNames, options) =>
+        new HashiCorpVaultSecretPipelineWriter(vault.address, token, protector, secretNames, { retryDelayMs: 0, ...options }),
       // A name without a key reads the default key, "value".
       setText: (name, text) => vault.set(name, text),
       setKeys: (name, json) => vault.setRawData(name, json),
@@ -361,5 +362,22 @@ describe('HashiCorpVaultSecretPipelineWriter', () => {
     assert.throws(() => create(f.vault.address, f.token, null as unknown as HashiCorpVaultPipelineOptions), TypeError);
 
     create('https://vault.example.com:8200', f.token);
+  });
+});
+
+describe('HashiCorpVaultSecretPipelineWriter: what it may reach', () => {
+  it("refuses http on loopback with requireHttps, and a path that is Vault's own API", (t) => {
+    const protector = newProtector();
+    t.after(() => protector.close());
+    const create = (names: string[], options: HashiCorpVaultPipelineOptions, address = 'http://127.0.0.1:8200') =>
+      new HashiCorpVaultSecretPipelineWriter(address, new StaticVaultTokenSource(TOKEN), protector, names, options).close();
+    assert.throws(() => create(['a'], { requireHttps: true }), /requireHttps is set/);
+    assert.throws(() => create(['a'], { mountPath: 'admin/identity' }), /Vault's own API/);
+    for (const name of ['sys/policies', 'team/Auth/x#key']) {
+      assert.throws(() => create([name], { mountPath: 'admin', kvVersion: VaultKvVersion.v1 }), /sys, auth or identity/, name);
+      void create([name], { mountPath: 'admin', kvVersion: VaultKvVersion.v1, allowReservedMountSegments: true });
+      void create([name], { mountPath: 'admin' });
+    }
+    void create(['a'], { requireHttps: true }, 'https://127.0.0.1:8200');
   });
 });

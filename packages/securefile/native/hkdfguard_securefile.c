@@ -545,11 +545,26 @@ static napi_value open_result(napi_env env, HANDLE handle, DWORD error) {
  *    for that open to finish (one open of a path at a time, whoever asked);
  *  - the paths whose open was cancelled in the last OPEN_BACKOFF_MS: one asked for again meanwhile
  *    is answered ERROR_OPERATION_ABORTED at once, without a thread waiting on it again.
- * All of it under opens_lock. The threads are made on first use and live as long as the process. */
+ * All of it under opens_lock. The threads are made on first use and live as long as the process, so
+ * the add-on is pinned in it first: Node unloads an add-on only Workers loaded when the last of them
+ * ends, which would take away the code the threads are running.
+ *
+ * The environment that asked (a Worker's, say) can end while its open is under way, and its
+ * thread-safe function ends with it. So each request has a cleanup hook, which marks it orphaned
+ * under opens_lock before Node frees that function, and an open thread hands a request over only
+ * under that lock, having seen the mark unset. */
 
 #define OPEN_THREADS 2
 #define OPEN_BACKOFF_MS 30000
 #define MAX_QUARANTINED_PATHS 256
+
+/* Who has an openFileAsync call's request, changed only under opens_lock. */
+typedef enum {
+  REQUEST_PENDING = 0, /* the open threads: queued, or being opened */
+  REQUEST_SENT,        /* the JavaScript thread that asked: open_complete frees it */
+  REQUEST_ORPHANED,    /* the open threads, with no one left to hand it to: they free it */
+  REQUEST_UNSENT       /* its environment's cleanup hook: it couldn't be handed over */
+} request_state;
 
 /* An openFileAsync call: the path, the outcome its open thread leaves, and how that reaches the
  * JavaScript thread that asked. */
@@ -560,6 +575,7 @@ typedef struct open_request {
   DWORD error;
   napi_deferred deferred;
   napi_threadsafe_function done;
+  request_state state;
 } open_request;
 
 typedef struct {
@@ -649,6 +665,23 @@ static void free_request(open_request* request) {
   free(request);
 }
 
+/* The cleanup hook of the environment that asked, run on its thread as it ends with the request still
+ * registered. Hooks run last added first, so this one runs before the thread-safe function's own,
+ * which was added when that was created: the function is still there to give up, and from here on no
+ * open thread touches it. */
+static void orphan_request(void* argument) {
+  open_request* request = argument;
+  int unsent;
+  EnterCriticalSection(&opens_lock);
+  unsent = request->state == REQUEST_UNSENT;
+  if (request->state == REQUEST_PENDING) {
+    request->state = REQUEST_ORPHANED;
+    napi_release_threadsafe_function(request->done, napi_tsfn_abort);
+  }
+  LeaveCriticalSection(&opens_lock);
+  if (unsent) free_request(request);
+}
+
 /* On the JavaScript thread that asked: settles the promise with what openFile would have returned.
  * With env NULL the environment is being torn down (a Worker ending): the handle is only closed. */
 static void open_complete(napi_env env, napi_value callback, void* context, void* data) {
@@ -659,6 +692,11 @@ static void open_complete(napi_env env, napi_value callback, void* context, void
     free_request(request);
     return;
   }
+  /* Taken and given back: the open thread that sent this has then let go of the thread-safe function,
+   * so once the hook is gone the environment may end at any time. */
+  EnterCriticalSection(&opens_lock);
+  LeaveCriticalSection(&opens_lock);
+  napi_remove_env_cleanup_hook(env, orphan_request, request);
   napi_value result = open_result(env, request->handle, request->error);
   request->handle = INVALID_HANDLE_VALUE; /* owned by the result now, or closed by open_result */
   if (result != NULL) {
@@ -673,12 +711,26 @@ static void open_complete(napi_env env, napi_value callback, void* context, void
   free_request(request);
 }
 
-/* Hands a finished request to the JavaScript thread that asked; if that thread can no longer take it
- * (its environment is closing), the handle is closed here. Either way this thread is done with it. */
+/* Under opens_lock: hands a finished request to the JavaScript thread that asked, or frees it if that
+ * thread's environment has ended. Either way the open thread is done with it. */
 static void deliver(open_request* request) {
+  if (request->state == REQUEST_ORPHANED) {
+    free_request(request);
+    return;
+  }
   napi_threadsafe_function done = request->done;
-  if (napi_call_threadsafe_function(done, request, napi_tsfn_blocking) != napi_ok) free_request(request);
-  napi_release_threadsafe_function(done, napi_tsfn_release);
+  request->state = REQUEST_SENT; /* before the call: open_complete may free the request at once */
+  napi_status status = napi_call_threadsafe_function(done, request, napi_tsfn_nonblocking);
+  if (status == napi_ok) {
+    napi_release_threadsafe_function(done, napi_tsfn_release);
+    return;
+  }
+  /* Nobody took it. A closing function has already dropped this thread's hold on it, and may be freed
+   * at any time: it isn't touched again. The cleanup hook, still registered, frees the request. */
+  request->state = REQUEST_UNSENT;
+  if (request->handle != INVALID_HANDLE_VALUE) CloseHandle(request->handle);
+  request->handle = INVALID_HANDLE_VALUE;
+  if (status != napi_closing) napi_release_threadsafe_function(done, napi_tsfn_release);
 }
 
 /* An open thread: takes each ready request in turn, and opens its path - unless that path's open was
@@ -692,7 +744,9 @@ static DWORD WINAPI open_thread(LPVOID parameter) {
       SleepConditionVariableCS(&opens_ready, &opens_lock, INFINITE);
       continue;
     }
-    if (is_quarantined(request->path)) {
+    if (request->state == REQUEST_ORPHANED) {
+      request->error = ERROR_OPERATION_ABORTED; /* nobody wants it: not opened, only freed */
+    } else if (is_quarantined(request->path)) {
       request->handle = INVALID_HANDLE_VALUE;
       request->error = ERROR_OPERATION_ABORTED;
     } else {
@@ -705,15 +759,22 @@ static DWORD WINAPI open_thread(LPVOID parameter) {
       /* A request for the same path, passed over meanwhile, is ready now. */
       WakeAllConditionVariable(&opens_ready);
     }
-    LeaveCriticalSection(&opens_lock);
     deliver(request);
-    EnterCriticalSection(&opens_lock);
   }
   /* No return: the thread lives as long as the process, and MSVC refuses an unreachable one (C4702). */
 }
 
-/* Under opens_lock: makes the open threads not yet made. Fails only if there are none at all. */
+/* Under opens_lock: makes the open threads not yet made, the add-on pinned in the process first.
+ * Fails only if there are none at all. */
 static int start_open_threads(void) {
+  static int pinned = 0;
+  if (!pinned) {
+    HMODULE module;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)(const void*)&opens_once, &module)) {
+      return 0;
+    }
+    pinned = 1;
+  }
   while (open_threads < OPEN_THREADS) {
     HANDLE thread = CreateThread(NULL, 0, open_thread, (LPVOID)(INT_PTR)open_threads, 0, NULL);
     if (thread == NULL) break;
@@ -750,6 +811,14 @@ static napi_value open_file_async_call(napi_env env, napi_callback_info info) {
     napi_throw_error(env, NULL, "hkdfguard_securefile: openFileAsync couldn't be started");
     return NULL;
   }
+  /* After the thread-safe function is made, so that it runs before that function's own hook. */
+  if (napi_add_env_cleanup_hook(env, orphan_request, request) != napi_ok) {
+    napi_release_threadsafe_function(request->done, napi_tsfn_abort);
+    free(path);
+    free(request);
+    napi_throw_error(env, NULL, "hkdfguard_securefile: openFileAsync couldn't be started");
+    return NULL;
+  }
   EnterCriticalSection(&opens_lock);
   int started = start_open_threads();
   if (started) {
@@ -760,6 +829,7 @@ static napi_value open_file_async_call(napi_env env, napi_callback_info info) {
   }
   LeaveCriticalSection(&opens_lock);
   if (!started) {
+    napi_remove_env_cleanup_hook(env, orphan_request, request);
     napi_release_threadsafe_function(request->done, napi_tsfn_abort);
     free(path);
     free(request);

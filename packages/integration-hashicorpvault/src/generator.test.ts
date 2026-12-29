@@ -114,7 +114,7 @@ describe('generate-vault-client', () => {
     const api = files['secrets-api.ts']!;
     assert.ok(api.includes('@param name its own'));
     assert.ok(api.includes('VaultResponse<ThingReadResponse>') && api.includes('ThingReadResponse.read'));
-    assert.ok(flat(api).includes("const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'secret')) + '/things/' + escapeSingleSegment(name, 'name');"));
+    assert.ok(flat(api).includes("const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'secret')) + '/things/' + escapeSingleSegment(name, 'name');"));
     const schema = files['schema.ts']!;
     for (const text of ['readonly when?: Date;', 'readonly tags?: string[];', 'readonly extra?: Record<string, JsonValue>;',
       "when: json.member('when').readDate(),", "tags: json.member('tags').readArray((v0) => v0.readString()),"]) {
@@ -134,7 +134,7 @@ describe('generate-vault-client', () => {
     assert.ok(api.includes("+ '/data/' + escapePathSegment(path);"));
     assert.ok(api.includes("+ '/keys/' + escapeSingleSegment(name, 'name') + '/rotate';"));
     // The mount path may be nested, so it keeps its '/'s too.
-    assert.ok(api.includes("escapePathSegment(mountPathOr(options, 'secret'))"));
+    assert.ok(api.includes("escapePathSegment(secretsMountPathOr(options, 'secret'))"));
   });
 
   it('keeps names TypeScript, and clear of each other and of the options', () => {

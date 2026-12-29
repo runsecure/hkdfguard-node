@@ -3,11 +3,11 @@ import { stringify } from 'node:querystring';
 import { protos, SecretManagerServiceClient } from '@google-cloud/secret-manager';
 import { InvalidArgumentError, type PipelineDataProtector } from '@runsecure/hkdfguard-abstractions';
 import { abortReason, crc32c, delay as sleep, untilAborted } from '@runsecure/hkdfguard-abstractions/internal';
-import { InvalidSecretDataError, SecretPipelineWriter, type SecretRequest } from '@runsecure/hkdfguard-pipeline';
+import { InvalidSecretDataError, SecretPipelineWriter, type SecretPipelineWriterOptions, type SecretRequest } from '@runsecure/hkdfguard-pipeline';
 import { ResponseCapture, type AccessedSecretVersion } from './capture.js';
 
 /** The options of a {@link GoogleSecretManagerSecretPipelineWriter}. */
-export interface GoogleSecretManagerSecretPipelineWriterOptions {
+export interface GoogleSecretManagerSecretPipelineWriterOptions extends SecretPipelineWriterOptions {
   /**
    * How long one secret's read may take, retries included, in milliseconds; omitted is
    * {@link GoogleSecretManagerSecretPipelineWriter.DEFAULT_TIMEOUT_MS}.
@@ -137,7 +137,7 @@ export class GoogleSecretManagerSecretPipelineWriter extends SecretPipelineWrite
     client: SecretManagerServiceClient, projectId: string, protector: PipelineDataProtector, secretNames: readonly string[],
     options: GoogleSecretManagerSecretPipelineWriterOptions = {},
   ) {
-    super(protector, secretNames, GoogleSecretManagerSecretPipelineWriter.isValidSecretName);
+    super(protector, secretNames, GoogleSecretManagerSecretPipelineWriter.isValidSecretName, undefined, { allowPartial: options?.allowPartial });
     if (typeof client !== 'object' || client === null || typeof (client as { initialize?: unknown }).initialize !== 'function') {
       throw new InvalidArgumentError('client must be a SecretManagerServiceClient from @google-cloud/secret-manager.');
     }

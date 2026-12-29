@@ -138,6 +138,42 @@ unchanged; the repository's compatibility corpora check it.
 
 ### Fixes
 
+- **Windows: ending a Worker while a trusted file is being opened no longer risks a crash.** An open
+  that finished on one of securefile's two open threads could be handed to an environment that had
+  just ended, or run code of an add-on already unloaded. Each open is now let go when its
+  environment ends, and its handle closed.
+- **A pipeline writer won't write an incomplete set.** After a pull rejected with
+  `SecretsNotFoundError`, the secrets it had found could still be written, so a pipeline that carried
+  on delivered a set with some missing. Every write is now refused until a pull finds them all, unless
+  the writer is made with `allowPartial: true` (`SecretPipelineWriterOptions`).
+- **A pipeline writer checks its folders' access control lists on Linux and macOS**, not only their
+  owner and mode, so a list letting another account change the folder is refused. securefile's
+  native add-on reads the list, so the add-on must be built where the pipeline runs.
+- **AWS and Azure: a connection that wouldn't protect the secret is refused**, by the caches and the
+  pipeline writers: plain http (loopback aside, for AWS), and an agent, or
+  `NODE_TLS_REJECT_UNAUTHORIZED=0`, that turns certificate verification off. The Azure ones follow no
+  redirect, and refuse `redirectOptions` and `allowInsecureConnection`.
+- **Vault: a request can't be steered to Vault's own API.** A mount path with `sys`, `auth` or
+  `identity` as any segment, not only the first, is refused, and so is a KV version 1 secret path with
+  one, unless `allowReservedMountSegments` is set. It never allows one as a mount path's first segment.
+- **Vault: the environment can't choose the CA unasked.** `VAULT_CACERT`, `VAULT_CAPATH` and
+  `VAULT_CACERT_BYTES` are refused by `fromEnvironment` without `allowCaFromEnvironment: true`, and
+  warned of (`HKDFGUARD_VAULT_CA_FROM_ENVIRONMENT`) with it.
+- **Vault: `requireHttps`** refuses http on loopback too, in `VaultClient`, the cache and the writer.
+- **Vault: an `agent` with a `checkServerIdentity` of its own is refused**, as it replaces the check of
+  Vault's host name.
+- **Vault: options are read only from the object given.** An unknown request option is refused, and
+  what `Object.prototype` was polluted with is not read as a setting, an environment variable or, on
+  Node 22, a request option.
+- **Vault: PEM in memory is at most 1 MiB, and read in linear time.** Text repeating a certificate's
+  first line without its last took time quadratic in its length.
+- **Text with half of a surrogate pair is refused** by `encrypt`, `setText` and Vault's paths, with
+  `InvalidArgumentError`. It has no UTF-8, so it was changed to U+FFFD without notice.
+- **`FilePerSecretCache` lists its folder at most every five seconds**, where each lookup of a missing
+  name listed it again. A file added later is found within that time.
+- **`ResolvingProtectedCacheCollection` finds an override added later.** Once a source had answered a
+  value without items, sources before it were no longer asked. Only the first source's answer is
+  remembered now. A lookup's `signal` also reaches the sources of a template's items.
 - **A `pkcs11:` key URI holding the token's PIN is refused.** A Linux `KeyUri` with a `pin-value`
   attribute, in the path or the query, in any case or percent-encoded, now fails validation on every
   host, without the URI being quoted: it put the PIN in the configuration. Name a file only the

@@ -1,5 +1,5 @@
 import {
-  cacheMatchKey, HkdfGuardError, InvalidArgumentError, wipe, type KeyRing, type KeyTrackingValue, type ProtectedReadOnlyCache,
+  cacheMatchKey, HkdfGuardError, InvalidArgumentError, isWellFormed, wipe, type KeyRing, type KeyTrackingValue, type ProtectedReadOnlyCache,
 } from '@runsecure/hkdfguard-abstractions';
 import {
   AttributeNames, CacheMetrics, HkdfGuardLog, HkdfGuardTelemetry, Results, SpanNames, type Logger, type NameDeriver,
@@ -441,9 +441,12 @@ export class SecretValueSink {
    * Encrypts `text`'s UTF-8 bytes as the secret's whole value. The bytes it is encoded into are
    * zeroed once encrypted; `text` itself is an immutable string and is not - prefer
    * {@link setBytes} for a secret.
+   * @throws InvalidArgumentError text isn't well-formed Unicode: it holds half of a surrogate pair,
+   *   which has no UTF-8 and would be cached as another character
    * @throws HkdfGuardError (ERR_HKDFGUARD_INVALID_STATE) the value was already set, or the fetch has settled
    */
   setText(text: string): void {
+    if (typeof text === 'string' && !isWellFormed(text)) throw new InvalidArgumentError("The secret isn't well-formed Unicode text.");
     this.#ensureUnset(this.#secretEntryName);
     this.#set(this.#secretEntryName, encoder.encode(text));
   }

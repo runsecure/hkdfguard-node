@@ -159,6 +159,9 @@ Some things to know:
   example through an `addOrUpdate` or a rotated remote secret. When it does, call
   `invalidate(name)` with the template's name, or `clear()`. The next lookup resolves it again. A
   resolution already under way when you call either doesn't cache its result.
+- **Sources are asked in order on every lookup of a value without items.** Only when the first source
+  added answered does the collection remember that, and ask it alone from then on. So a value you
+  add later to a source before the one that answered, to override it, is found at once.
 - **A resolved value expires with its key,** as every protected cache's values do: once the ring
   retires the key version it was encrypted under, the next lookup resolves it again under the
   current key.

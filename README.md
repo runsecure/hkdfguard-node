@@ -288,7 +288,8 @@ path must have been found in a trusted location. The Linux library is not
 content-pinned: the loader enforces where it and its dependencies come from, not what they contain,
 so verifying the packages when you install them is a required production step, not an optional
 one. Check the downloaded package's build-provenance attestation
-(`gh attestation verify <file> --repo <the native repository>`) before installing it, and the
+(`gh attestation verify <file> --repo <the native repository> --signer-workflow <the native repository>/.github/workflows/release.yml --source-ref refs/tags/<tag>`,
+`<tag>` being the release you downloaded) before installing it, and the
 installed files against the package manager's checksums (`dpkg --verify hkdfguard libhkdfguard1`,
 or `rpm -V` on an RPM distribution) after, and again whenever the host's integrity is in question;
 both print nothing when every file matches. See
@@ -523,7 +524,9 @@ A name is a file name: 1-255 ASCII letters, digits, `-`, `_` and `.`, not starti
 can't reach outside the folder. Any other name (for example `ConnectionStrings:Admin`), a missing
 or empty file and a missing folder all resolve to 0, so the cache can sit in a
 `ProtectedCacheCollection` beside other sources (before any remote one: a source that fails fails
-the lookup); a missing secret isn't remembered, so a file added later is found. Names match ignoring
+the lookup); a missing secret isn't remembered, but the folder is listed at most once every five
+seconds (`FilePerSecretCache.LISTING_LIFETIME_MS`), however many lookups are made, so a file added or
+renamed is found within that time. Names match ignoring
 ASCII case on every platform, as values are bound: `DB-PASSWORD` finds the file `db-password`, on
 Linux too, and a folder holding both is refused for that name. A file over 64 KiB
 is refused with a `KeyFileError` whose `code` is `ERR_HKDFGUARD_FILE_TOO_LARGE`, read no more than
@@ -602,6 +605,20 @@ const written = await caches.decrypt('prod/app-config#api-key', result);
 | Google Cloud Secret Manager | `@runsecure/hkdfguard-cache-googlesecretmanager` | the gRPC call made on the client's own channel with the cache's response deserializer, so no protobuf message holds the payload |
 | HashiCorp Vault | `@runsecure/hkdfguard-cache-hashicorpvault` | the HTTPS response streamed straight into the parser |
 
+A cache or pipeline writer refuses, with `InvalidArgumentError`, a connection that wouldn't protect
+the secret:
+
+- **AWS**: a request to an `http` endpoint other than loopback, or through the SDK's own request
+  handler with an `https.Agent` that doesn't verify certificates or replaces the host name check. A
+  request handler of your own makes its own connections, which can't be checked.
+- **Azure**: `redirectOptions`, `allowInsecureConnection` or an `agent` that doesn't verify
+  certificates among the client options. No redirect is followed: Key Vault sends none, and
+  following one would send the bearer token again.
+- **Vault**: see [Use the HashiCorp Vault client](docs/how-to/use-hashicorp-vault-client.md). The same rules
+  for the address, the agent and the mount path hold for the cache and the writer.
+
+`NODE_TLS_REJECT_UNAUTHORIZED=0` counts as not verifying, unless the agent sets `rejectUnauthorized: true`.
+
 Each package's module documentation (`src/index.ts`) covers its names, options and errors.
 
 ### Secret cache integration tests
@@ -656,15 +673,19 @@ or writers share a folder, `writeProtectedSecretFiles(folder, { replaceExisting:
 nothing if any of its files (in any case) is already there, rejecting with an `EEXIST` error, so
 one run can't replace another's value. The default replaces each file, as before. See
 [Name the secrets](docs/how-to/deliver-a-dek.md#name-the-secrets). A missing secret, key or empty value is reported once every secret has been
-read, by a `SecretsNotFoundError` naming them all - the rest are kept, and can still be written; any
-other failure keeps nothing. A value that isn't UTF-8 text is refused with `InvalidSecretDataError`:
+read, by a `SecretsNotFoundError` naming them all. The rest are kept, but writing them is refused
+(`ERR_HKDFGUARD_INVALID_STATE`) until a pull finds every secret, so a pipeline that carries on after
+the error can't deliver an incomplete set. If some secrets really are optional, make the writer with
+`allowPartial: true`. Any other failure keeps nothing. A value that isn't UTF-8 text is refused with `InvalidSecretDataError`:
 the protector encrypts text. As in the caches, each response body is taken before the SDK parses
 it, so no value becomes a JavaScript string, and every buffer that held one is zeroed.
 `writeProtectedSecretFiles` and `writeJsonSecrets` write each file whole to a temporary name in its
 folder and rename it into place, mode 0644 in a 0755 folder (never wider, whatever the umask), so a
 reader never sees a partial file and a symbolic link planted at a secret's path is replaced rather
 than written through; a folder that is itself a symbolic link is refused. So is one that anyone but
-this user and administrators could change, or swap for another through a folder above it. On Windows
+this user and administrators could change, or swap for another through a folder above it. On Linux
+and macOS that is read from the owner, the mode and the access control list, the list through
+`securefile`'s add-on, so the add-on must be built where the pipeline runs. On Windows
 that is read from the owner and access control list of the folder and every folder above it, and
 includes most folders made directly under a drive's root.
 
@@ -924,8 +945,10 @@ The **Release** workflow (`release.yml`) then:
    tarball's SHA-256. It has no signing rights, so nothing that runs from the lockfile can mint a
    token.
 4. **attest**: checks each tarball against its SHA-256 and attests its build provenance
-   (`gh attestation verify <file> --repo runsecure/hkdfguard-node`), in the `release`
-   environment, so nothing is attested until its reviewers approve.
+   (`gh attestation verify <file> --repo runsecure/hkdfguard-node --signer-workflow runsecure/hkdfguard-node/.github/workflows/release.yml --source-ref refs/heads/main`),
+   in the `release` environment, so nothing is attested until its reviewers approve. Name the
+   workflow and the branch when you verify: `--repo` alone accepts an attestation made by any
+   workflow of the repository, on any branch.
 5. **publish-npm**: checks the tarballs again and publishes exactly those to npm with
    **provenance** - a Sigstore-signed statement of the repository, workflow and commit each was
    built from, which `npm audit signatures` verifies - through npm **trusted publishing**, so no

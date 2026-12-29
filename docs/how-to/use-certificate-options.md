@@ -99,7 +99,10 @@ use `"MacOS"` in place of `"Windows"`; only the My store is read:
 
 As on Windows, `sign` and `decrypt` call the keychain and TLS from its key is refused. The keychain
 is never allowed to show a dialog: a key whose access list doesn't include the application fails
-with `NoPrivateKeyError` rather than waiting for someone to click. Add the application to the key's
+with `NoPrivateKeyError` rather than waiting for someone to click. macOS has only a process-wide
+switch for that: it is off during each of the package's keychain calls, which run one at a time, and
+then set back as it was. So other code in the process that uses the keychain at that moment can't show
+a dialog either, and if it changes the switch itself during a call, a dialog may be shown. Add the application to the key's
 access list (Keychain Access, Access Control). **TODO (maintainer):** these steps and the keychain
 code have not yet been run on a Mac.
 

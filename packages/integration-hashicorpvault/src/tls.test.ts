@@ -15,7 +15,7 @@ import { linuxKeyFileRoot, RecordingKey, trustedFixtureCopy, windowsCurrentUserS
 import { apiBase, checkTlsOptions } from './connection.js';
 import { createVaultAgent as createVaultAgentAsGiven, VaultConnector } from './http.js';
 import { pkcs12 } from '@runsecure/hkdfguard-abstractions/internal';
-import { UNVERIFIED_WARNING_CODE, VaultTlsOptions } from './tls.js';
+import { createSecureContextOptions, UNVERIFIED_WARNING_CODE, VaultTlsOptions } from './tls.js';
 
 /**
  * The account running the tests, besides administrators: it owns the fixtures in this checkout and
@@ -97,7 +97,11 @@ function call(agent: HttpsAgent, port: number): Promise<Answer> {
 
 // node:tls itself, whose DEFAULT_MIN_VERSION --tls-min-v1.0 sets: assigned here as that flag would.
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const nodeTls = require('node:tls') as { DEFAULT_MIN_VERSION: string; DEFAULT_CIPHERS: string };
+const nodeTls = require('node:tls') as {
+  DEFAULT_MIN_VERSION: string;
+  DEFAULT_CIPHERS: string;
+  checkServerIdentity: AgentOptions['checkServerIdentity'];
+};
 
 const refused = (pattern: RegExp) => (error: unknown) => error instanceof InvalidArgumentError && pattern.test(error.message);
 
@@ -321,6 +325,31 @@ describe('VaultTlsOptions: trusting Vault', () => {
     const off = new HttpsAgent({ rejectUnauthorized: false });
     cleanups.push(() => off.destroy());
     assert.throws(() => checkTlsOptions(off, undefined), refused(/rejectUnauthorized: false.*insecureSkipVerify/));
+  });
+
+  it("refuses a caller's agent that replaces the check of Vault's host name", () => {
+    const own = new HttpsAgent({ rejectUnauthorized: true, checkServerIdentity: () => undefined });
+    const nodes = new HttpsAgent({ rejectUnauthorized: true, checkServerIdentity: nodeTls.checkServerIdentity });
+    cleanups.push(() => own.destroy(), () => nodes.destroy());
+    assert.throws(() => checkTlsOptions(own, undefined), refused(/checkServerIdentity of its own/));
+    assert.throws(() => new VaultConnector(apiBase('https://vault.test', 'a token'), own), refused(/checkServerIdentity of its own/));
+    checkTlsOptions(nodes, undefined);
+  });
+
+  it('reads PEM in time linear in its length, and at most 1 MiB of it', () => {
+    // A pattern with a lazy middle would scan to the end of the text again for each of these.
+    const unended = '-----BEGIN CERTIFICATE-----\n'.repeat(37_000);
+    const start = performance.now();
+    assert.throws(() => createSecureContextOptions({ serverCertificatePem: unended }), refused(/holds no PEM certificate/));
+    assert.ok(performance.now() - start < 1_000, `took ${performance.now() - start} ms`);
+
+    const ca = readFileSync(fixture('ca.pem'), 'latin1');
+    assert.ok(createSecureContextOptions({ serverCertificatePem: `${ca}\ntext between\n${ca}\n-----BEGIN CERTIFICATE-----\ncut` }).secureContext);
+    const tooLong = 'x'.repeat(1024 * 1024 + 1);
+    for (const tls of [{ serverCertificatePem: tooLong }, { serverCertificatePem: Buffer.from(tooLong) },
+      { clientCertificatePem: tooLong, clientCertificateKeyPem: 'x' }, { clientCertificatePem: ca, clientCertificateKeyPem: tooLong }]) {
+      assert.throws(() => createSecureContextOptions(tls), refused(/is over 1048576 bytes/));
+    }
   });
 
   it("checks a caller's agent again before each connector request, as its options can change", () => {

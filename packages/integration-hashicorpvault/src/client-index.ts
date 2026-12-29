@@ -2,7 +2,7 @@
 // Vault's OpenAPI spec with its models. Re-exported by the package index.
 export { VaultJsonError, VaultRedirectError, VaultResponseError } from './client-errors.js';
 export {
-  VaultClientOptions, VaultRequest, type VaultRequestCallback, type VaultRequestOptions, type VaultResponseCallback,
+  CA_FROM_ENVIRONMENT_WARNING_CODE, VaultClientOptions, VaultRequest, type VaultEnvironmentSettings, type VaultRequestCallback, type VaultRequestOptions, type VaultResponseCallback,
 } from './client-options.js';
 export { VaultClient } from './client.js';
 export { formatGoDuration, parseGoDuration } from './duration.js';

@@ -25,6 +25,14 @@ function decrypt(p: PipelineDataProtector, formatted: string, identifier: string
 }
 
 describe('PipelineDataProtector', () => {
+  it('refuses text holding half of a surrogate pair, which has no UTF-8, without quoting it', () => {
+    const p = newPipeline();
+    for (const text of ['s3cret\ud800', '\udc00s3cret']) {
+      assert.throws(() => p.encrypt(text, 'id'), (e: unknown) => e instanceof InvalidArgumentError && !e.message.includes('s3cret'));
+    }
+    assert.equal(decrypt(p, p.encrypt('\ud83d\ude00', 'id'), 'id'), '\ud83d\ude00');
+  });
+
   it('round-trips strings and bytes', () => {
     const p = newPipeline();
     for (const plaintext of ['hello', 'héllo wörld ✓ 🔐', '']) {

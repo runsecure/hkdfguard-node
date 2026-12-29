@@ -35,6 +35,12 @@ try {
 `@azure/identity` is the application's to install. See the module documentation (`src/index.ts`)
 for names, options and errors.
 
+A pull that finds secrets missing rejects with `SecretsNotFoundError`, and nothing can be written until
+one finds them all, unless the writer's options hold `{ allowPartial: true }`.
+
+The client options may not set `redirectOptions`, `allowInsecureConnection` or an `agent` that doesn't
+verify certificates: no redirect is followed, and the token and the secrets travel only over https.
+
 Secret names follow the pipeline's naming rules: a name that holds `__`, has `_` beside `/` or `#`,
 has an empty part, or has `/` or `#` in its key is refused. Where several runs or writers share a
 folder, pass `{ replaceExisting: false }` to `writeProtectedSecretFiles` so none replaces another's

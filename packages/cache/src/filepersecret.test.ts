@@ -36,7 +36,7 @@ interface Fixture {
   folder: string;
   trust: KeyFileTrust;
   ring: KeyRing;
-  cache(): FilePerSecretCache;
+  cache(clock?: () => number): FilePerSecretCache;
   /** Writes value to name's file, encrypted as a pipeline or deployer would: bound to that name. */
   write(name: string, value: string, suffix?: string): void;
 }
@@ -50,7 +50,7 @@ function fixture(t: TestContext, ring = ringWith(1)): Fixture | undefined {
     folder,
     trust,
     ring,
-    cache: () => new FilePerSecretCache(folder, trust, ring, new DefaultFormatProvider()),
+    cache: (clock) => new FilePerSecretCache(folder, trust, ring, new DefaultFormatProvider(), undefined, clock),
     write: (name, value, suffix = '') => writeFileSync(join(folder, name), ring.createProtector(configurationPurpose(name)).encrypt(value) + suffix),
   };
 }
@@ -181,14 +181,29 @@ describe('FilePerSecretCache: loading', () => {
     assert.equal(await get(f.cache(), 'item'), 'second');
   });
 
-  it('does not remember a missing secret, so a file added later is found', async (t) => {
+  it('lists the folder at most every five seconds, so a file added later is found within them', async (t) => {
     const f = fixture(t);
     if (f === undefined) return;
-    const cache = f.cache();
+    f.write('old', 'v');
+    let now = 1_000;
+    const cache = f.cache(() => now);
     assert.equal(await cache.decrypt('item', new Uint8Array(16)), 0);
 
     f.write('item', 'value');
+    now += FilePerSecretCache.LISTING_LIFETIME_MS - 1;
+    // Lookups of names that aren't there - whoever chooses them - read the folder no more than once.
+    assert.deepEqual(await Promise.all(Array.from({ length: 50 }, (_, i) => cache.decrypt(`absent-${i}`, new Uint8Array(16)))), Array(50).fill(0));
+    assert.equal(await cache.decrypt('item', new Uint8Array(16)), 0);
+    assert.equal(await get(cache, 'old'), 'v');
+
+    now += 1;
     assert.equal(await get(cache, 'item'), 'value');
+  });
+
+  it('refuses a clock that is not a function', (t) => {
+    const f = fixture(t);
+    if (f === undefined) return;
+    assert.throws(() => f.cache(5 as never), TypeError);
   });
 
   it('refuses files whose names differ only in case, without naming them', async (t) => {
@@ -198,12 +213,14 @@ describe('FilePerSecretCache: loading', () => {
     if (existsSync(join(f.folder, 'DB-Password'))) return t.skip("this folder's filesystem ignores case");
     f.write('DB-Password', 'two');
     f.write('other', 'v');
-    const cache = f.cache();
+    let now = 0;
+    const cache = f.cache(() => now);
     for (const name of ['db-password', 'DB-Password', 'DB-PASSWORD']) {
       await assert.rejects(get(cache, name), (error: KeyFileError) => error.code === INVALID_KEY_FILE && !/db-password/i.test(error.message));
     }
     assert.equal(await get(cache, 'other'), 'v');
     rmSync(join(f.folder, 'DB-Password'));
+    now = FilePerSecretCache.LISTING_LIFETIME_MS;
     assert.equal(await get(cache, 'db-password'), 'one');
   });
 

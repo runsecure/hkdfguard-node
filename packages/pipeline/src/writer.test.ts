@@ -1,5 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { chmod, lchown, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -10,7 +11,7 @@ import {
 import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { decryptPipelineValue, icacls, PIPELINE_FORMAT_LIMIT, secretPipelineWriterContract } from '@runsecure/hkdfguard-test-support';
-import { InvalidSecretDataError, PinnedBody, SecretPipelineWriter, SecretsNotFoundError, type SecretRequest } from './index.js';
+import { InvalidSecretDataError, PinnedBody, SecretPipelineWriter, SecretsNotFoundError, type SecretPipelineWriterOptions, type SecretRequest } from './index.js';
 import { writeFileInto } from './writer.js';
 
 const utf8 = (s: string) => new TextEncoder().encode(s);
@@ -36,8 +37,8 @@ class FakeWriter extends SecretPipelineWriter {
   closed = 0;
 
   constructor(protector: PipelineDataProtectorContract, secretNames: readonly string[], private readonly store: FakeStore, defaultKey?: string,
-    isValidSecretName: (name: string) => boolean = FakeStore.isValidName) {
-    super(protector, secretNames, isValidSecretName, defaultKey);
+    isValidSecretName: (name: string) => boolean = FakeStore.isValidName, options?: SecretPipelineWriterOptions) {
+    super(protector, secretNames, isValidSecretName, defaultKey, options);
   }
 
   protected override async readSecret(name: string, requests: readonly SecretRequest[], values: Map<string, string>): Promise<void> {
@@ -50,6 +51,15 @@ class FakeWriter extends SecretPipelineWriter {
 
   protected override closeStore(): void {
     this.closed++;
+  }
+}
+
+function hasSetfacl(): boolean {
+  try {
+    execFileSync('setfacl', ['--version'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -80,7 +90,7 @@ secretPipelineWriterContract('SecretPipelineWriter over an in-memory store', {
   setUp: () => {
     const store = new FakeStore();
     return {
-      createWriter: (protector, secretNames) => new FakeWriter(protector, secretNames, store),
+      createWriter: (protector, secretNames, options) => new FakeWriter(protector, secretNames, store, undefined, undefined, options),
       setText: (name, text) => store.set(name, text),
       setKeys: (name, json) => store.set(name, json),
       failReads: () => {
@@ -411,6 +421,53 @@ describe('SecretPipelineWriter writing files', () => {
 
   // Security review L22: the folders above were walked by their spelling and stat'd through links, so
   // a link's own owner, and the folders its target sits under, were never checked.
+  // The mode bits show none of these: macOS keeps the list apart from them.
+  it('refuses a folder whose access control list lets another account change it, or a new file in it',
+    { skip: process.platform !== 'darwin' && 'macOS only: chmod +a.' }, async (t) => {
+      const { parent, writer } = await setUp(t);
+      const listed = async (name: string, ...entries: string[]) => {
+        const folder = join(parent, name);
+        await mkdir(folder, { mode: 0o755 });
+        for (const entry of entries) execFileSync('/bin/chmod', ['+a', entry, folder]);
+        return folder;
+      };
+      const refusal = (folder: string) => (e: unknown) => e instanceof InvalidArgumentError
+        && e.message.startsWith(`'${folder}' has an access control list letting `);
+
+      const writable = await listed('writable', 'nobody allow add_file,delete_child');
+      await assert.rejects(writer.writeProtectedSecretFiles(writable), refusal(writable));
+      await assert.rejects(writer.writeJsonSecrets(join(writable, 'secrets.json')), refusal(writable));
+      await assert.rejects(writer.writeProtectedSecretFiles(join(writable, 'below')), refusal(writable));
+      const group = await listed('group', 'group:everyone allow delete_child');
+      await assert.rejects(writer.writeProtectedSecretFiles(group), refusal(group));
+      // It applies only to what is created in the folder: each secret's file.
+      const inheriting = await listed('inheriting', 'nobody allow write,file_inherit,only_inherit');
+      await assert.rejects(writer.writeProtectedSecretFiles(inheriting), refusal(inheriting));
+      for (const folder of [writable, group, inheriting]) assert.deepEqual(await readdir(folder), []);
+
+      const harmless = await listed('harmless', 'nobody allow list,search', 'group:everyone deny delete', 'root allow add_file');
+      try {
+        await writer.writeProtectedSecretFiles(harmless);
+        assert.deepEqual(await readdir(harmless), ['item']);
+      } finally {
+        execFileSync('/bin/chmod', ['-N', harmless]); // the denied delete would keep the test's folder from being removed
+      }
+    });
+
+  it('refuses a folder whose POSIX access control list lets another account write',
+    { skip: (process.platform !== 'linux' || !hasSetfacl()) && 'Linux with setfacl only.' }, async (t) => {
+      const { parent, writer } = await setUp(t);
+      const folder = join(parent, 'listed');
+      await mkdir(folder, { mode: 0o755 });
+      execFileSync('setfacl', ['-m', 'u:65534:rwx', folder]);
+      // The list's mask shows as the group's bits; without them only the list says who may write.
+      await assert.rejects(writer.writeProtectedSecretFiles(folder), InvalidArgumentError);
+      execFileSync('setfacl', ['-b', folder]);
+      execFileSync('setfacl', ['-m', 'u:65534:r-x', folder]);
+      await writer.writeProtectedSecretFiles(folder);
+      assert.deepEqual(await readdir(folder), ['item']);
+    });
+
   it("checks the folders a link above the output folder leads to, not only the link's spelling", { skip: process.platform === 'win32' && 'Windows has no modes.' }, async (t) => {
     const { parent, writer } = await setUp(t);
     const shared = join(parent, 'shared');

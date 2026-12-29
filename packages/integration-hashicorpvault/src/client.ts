@@ -1,9 +1,8 @@
 import { constants as bufferConstants } from 'node:buffer';
 import { readFileSync } from 'node:fs';
 import {
-  Agent as HttpAgent, request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type OutgoingHttpHeaders,
+  Agent as HttpAgent, type IncomingHttpHeaders, type IncomingMessage, type OutgoingHttpHeaders,
 } from 'node:http';
-import { request as httpsRequest } from 'node:https';
 import type { Socket } from 'node:net';
 import { TLSSocket } from 'node:tls';
 import { arch, release, type } from 'node:os';
@@ -14,14 +13,14 @@ import { HkdfGuardTelemetry, LogKeys, REDACTED_NAME, type Logger } from '@runsec
 import { readBody, SecureBuffer } from './body.js';
 import { VaultRedirectError } from './client-errors.js';
 import {
-  checkMfaCredentials, copyHeaders, isValidNamespace, mergeHeaders, VaultClientOptions, VaultRequest, type HeaderMap, type VaultRequestCallback,
+  checkMfaCredentials, copyHeaders, isValidNamespace, mergeHeaders, ownRequestOptions, VaultClientOptions, VaultRequest, type HeaderMap, type VaultRequestCallback,
   type VaultRequestOptions, type VaultResponseCallback,
 } from './client-options.js';
 import { apiBase, checkCallerAgent, connectTo, isLoopback, MAX_TIMEOUT_MS, NAMESPACE_HEADER, REQUEST_HEADER } from './connection.js';
 import { formatGoDuration } from './duration.js';
 import { VaultRequestError } from './errors.js';
 import { VaultApis } from './generated/apis.js';
-import { checkProtectedToken, httpsAgentFor, putProtectedToken } from './http.js';
+import { checkProtectedToken, httpsAgentFor, nodeRequest, putProtectedToken } from './http.js';
 import { JsonValue, JsonWriter } from './json.js';
 import { INDEX_HEADER, ReplicationForwardingMode, ReplicationStateCache } from './replication.js';
 import { ASTERISK, findDataIds, isTokenLookup, redactIdsEqualTo } from './lookup.js';
@@ -64,8 +63,7 @@ interface Modifiers {
 // These with options' over them: options' single values win, its arrays are appended, and its
 // headers replace these headers of the same name.
 function merge(modifiers: Modifiers, options: VaultRequestOptions | undefined): Modifiers {
-  if (options === undefined || options === null) return modifiers;
-  if (typeof options !== 'object') throw new TypeError('options must be a VaultRequestOptions object.');
+  if (options === undefined) return modifiers;
   const namespace = options.namespace;
   if (namespace !== undefined && namespace !== '' && !isValidNamespace(namespace)) {
     throw new RangeError(`The namespace '${String(namespace)}' contains non-printable characters.`);
@@ -256,7 +254,7 @@ export class VaultClient extends VaultApis {
     const options = snapshot(given);
     const address = options.address ?? VaultClientOptions.DEFAULT_ADDRESS;
     if (typeof address !== 'string') throw new TypeError('address must be a string.');
-    const base = apiBase(address, 'a token', { allowUnencryptedHttp: options.allowUnencryptedHttp === true });
+    const base = apiBase(address, 'a token', { allowUnencryptedHttp: options.allowUnencryptedHttp ?? false, requireHttps: options.requireHttps });
     const requestTimeoutMs = options.requestTimeoutMs ?? VaultClientOptions.DEFAULT_REQUEST_TIMEOUT_MS;
     // Node's timers hold at most MAX_TIMEOUT_MS; a longer one fires at once, timing out every request.
     if (typeof requestTimeoutMs !== 'number' || !(requestTimeoutMs >= 0 && requestTimeoutMs <= MAX_TIMEOUT_MS)) {
@@ -496,9 +494,10 @@ export class VaultClient extends VaultApis {
    */
   async readRaw(path: string, options?: VaultRequestOptions): Promise<VaultRawResponse> {
     const v1 = v1Path(path);
-    const modifiers = merge(this.#modifiers, options);
-    const query = queryParameters(options);
-    const deadline = new Deadline(this.#shared.requestTimeoutMs, options?.signal);
+    const own = ownRequestOptions(options);
+    const modifiers = merge(this.#modifiers, own);
+    const query = queryParameters(own);
+    const deadline = new Deadline(this.#shared.requestTimeoutMs, own?.signal);
     try {
       const sent = await this.#sendCore('GET', v1, undefined, query, modifiers, deadline);
       // The body isn't bound by the timeout.
@@ -575,7 +574,7 @@ export class VaultClient extends VaultApis {
     }
     const reader: (json: JsonValue) => unknown = typeof readerOrOptions === 'function' ? readerOrOptions : readJsonRecord;
     const given = typeof readerOrOptions === 'function' ? options : readerOrOptions;
-    return this[SEND]('PUT', '/v1/sys/wrapping/unwrap', undefined, [], { ...given, token: wrappingToken }, reader);
+    return this[SEND]('PUT', '/v1/sys/wrapping/unwrap', undefined, [], { ...ownRequestOptions(given), token: wrappingToken }, reader);
   }
 
   // --- Sending -------------------------------------------------------------------------------------
@@ -608,8 +607,11 @@ export class VaultClient extends VaultApis {
     method: string, path: string, body: Uint8Array | undefined, query: Query, options: VaultRequestOptions | undefined,
     reader: (json: JsonValue) => T | undefined,
   ): Promise<VaultResponse<T> | undefined> {
-    const modifiers = merge(this.#modifiers, options);
-    const deadline = new Deadline(this.#shared.requestTimeoutMs, options?.signal);
+    // Only the options' own members: a polluted Object.prototype can't give a request another token,
+    // or a callback that is shown it.
+    const own = ownRequestOptions(options);
+    const modifiers = merge(this.#modifiers, own);
+    const deadline = new Deadline(this.#shared.requestTimeoutMs, own?.signal);
     try {
       const sent = await this.#sendCore(method, path, body, query, modifiers, deadline);
       let content: SecureBuffer | undefined;
@@ -863,7 +865,7 @@ export class VaultClient extends VaultApis {
     // localhost over http is 127.0.0.1, never the resolver's choice (see connectTo).
     const to = connectTo(target.https, target.hostname, target.port);
     if (to.host !== undefined) headers.Host = to.host;
-    const sent = (target.https ? httpsRequest : httpRequest)({
+    const sent = nodeRequest(target.https, {
       hostname: to.hostname, port: target.port, path: target.path, method: request.method, headers,
       agent: target.https ? shared.httpsAgent : shared.httpAgent,
     });
@@ -977,7 +979,7 @@ function snapshot(options: VaultClientOptions): Readonly<VaultClientOptions> {
 }
 
 const OPTION_KEYS: (keyof VaultClientOptions)[] = [
-  'address', 'allowUnencryptedHttp', 'agent', 'tls', 'requestTimeoutMs', 'maxResponseBytes', 'retry', 'rateLimiter',
+  'address', 'allowUnencryptedHttp', 'requireHttps', 'agent', 'tls', 'requestTimeoutMs', 'maxResponseBytes', 'retry', 'rateLimiter',
   'enforceReadYourWritesConsistency', 'followRedirects', 'redirectHosts', 'token', 'namespace',
 ];
 const RETRY_KEYS: (keyof VaultRetryOptions)[] = ['retryWaitMinMs', 'retryWaitMaxMs', 'retryMax', 'checkRetry', 'backoff'];

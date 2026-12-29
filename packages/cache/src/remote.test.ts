@@ -358,6 +358,12 @@ describe('SecretValueSink', () => {
     assert.equal(await decryptString(cache, 'item'), 'fine');
   });
 
+  it('refuses a setText holding half of a surrogate pair, without quoting it', async () => {
+    const cache = newCache();
+    cache.onFetch = (_name, sink) => sink.setText('s3cret\ud800');
+    await assert.rejects(decryptString(cache, 'item'), (e: unknown) => e instanceof InvalidArgumentError && !e.message.includes('s3cret'));
+  });
+
   it('round-trips a large setText', async () => {
     const cache = newCache();
     const large = 'é-秘密-'.repeat(1500);

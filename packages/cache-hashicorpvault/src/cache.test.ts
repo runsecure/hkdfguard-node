@@ -1339,3 +1339,30 @@ describe('StaticVaultToken', () => {
     assert.deepEqual(vault.tokens, [FakeVault.TOKEN]);
   });
 });
+
+describe('HashiCorpVaultSecretCache: what it may reach', () => {
+  const create = (address: string, options: HashiCorpVaultSecretCacheOptions) => {
+    const ring = makeRing();
+    const tokenProtector = ring.createProtector(HashiCorpVaultSecretCache.TOKEN_PURPOSE);
+    return new HashiCorpVaultSecretCache(address, StaticVaultToken.protect(tokenProtector, FakeVault.TOKEN), tokenProtector, ring, options);
+  };
+
+  it('refuses http on loopback with requireHttps, and a mount path that is Vault\'s own API', () => {
+    assert.throws(() => create('http://127.0.0.1:8200', { requireHttps: true }), /requireHttps is set/);
+    assert.throws(() => create('http://127.0.0.1:8200', { mountPath: 'admin/sys' }), /Vault's own API/);
+    create('https://127.0.0.1:8200', { requireHttps: true, mountPath: 'admin/sys', allowReservedMountSegments: true }).close();
+  });
+
+  it('reports a KV version 1 path that would be Vault\'s own API missing, without a request', async (t) => {
+    const vault = await FakeVault.start('admin', VaultKvVersion.v1);
+    t.after(() => vault.close());
+    vault.set('sys/policies', 'v');
+    vault.set('team/auth/x', 'v');
+    const guarded = create(vault.address, { mountPath: 'admin', kvVersion: VaultKvVersion.v1, retryDelayMs: 0 });
+    const allowing = create(vault.address, { mountPath: 'admin', kvVersion: VaultKvVersion.v1, allowReservedMountSegments: true, retryDelayMs: 0 });
+    t.after(() => { guarded.close(); allowing.close(); });
+    for (const name of ['sys/policies', 'team/auth/x', 'SYS/policies']) assert.equal(await guarded.decrypt(name, new Uint8Array(16)), 0, name);
+    assert.deepEqual(vault.reads, []);
+    assert.equal(await allowing.decrypt('sys/policies', new Uint8Array(16)), 1);
+  });
+});

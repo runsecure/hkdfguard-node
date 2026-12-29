@@ -197,17 +197,42 @@ describe('ResolvingProtectedCacheCollection', () => {
     assert.equal(collection.invalidate('never-looked-up'), false);
   });
 
-  it('invalidate forgets which source holds a plain value', async () => {
-    const first = new PlainSource();
-    const second = new PlainSource({ password: 'second' });
-    const collection = new ResolvingProtectedCacheCollection(newRing()).add(first).add(second);
-    assert.equal(await decryptText(collection, 'password'), 'second');
-
-    first.set('password', 'first');
-    assert.equal(await decryptText(collection, 'password'), 'second');
+  it('invalidate forgets that the first source holds a plain value', async () => {
+    const first = new PlainSource({ password: 'first' });
+    const collection = new ResolvingProtectedCacheCollection(newRing()).add(first).add(new PlainSource({ password: 'second' }));
+    assert.equal(await decryptText(collection, 'password'), 'first');
 
     assert.equal(collection.invalidate('password'), true);
+    assert.equal(collection.invalidate('password'), false);
     assert.equal(await decryptText(collection, 'password'), 'first');
+  });
+
+  for (const add of ['add', 'addTemplateSource'] as const) {
+    it(`finds a value given later to a source before the one that answered, with ${add}`, async () => {
+      const first = new PlainSource();
+      const collection = new ResolvingProtectedCacheCollection(newRing())[add](first)[add](new PlainSource({ password: 'second' }));
+      assert.equal(await decryptText(collection, 'password'), 'second');
+
+      first.set('password', 'override');
+      assert.equal(await decryptText(collection, 'password'), 'override');
+    });
+  }
+
+  it("passes the lookup's signal to the source of a template's item", async () => {
+    const signals: (AbortSignal | undefined)[] = [];
+    const items = new PlainSource({ password: 's3cret' });
+    const recording: ProtectedReadOnlyCache = {
+      decrypt: (name, result, signal) => {
+        signals.push(signal);
+        return items.decrypt(name, result);
+      },
+      maxDecryptedLength: (name) => items.maxDecryptedLength(name),
+    };
+    const collection = new ResolvingProtectedCacheCollection(newRing()).addTemplateSource(new PlainSource({ conn: 'P=${password}' })).add(recording);
+    const { signal } = new AbortController();
+    const result = new Uint8Array(64);
+    assert.equal(text(result.subarray(0, await collection.decrypt('conn', result, signal))), 'P=s3cret');
+    assert.deepEqual(signals, [signal]);
   });
 
   it('clear forgets everything', async () => {
@@ -429,14 +454,13 @@ describe('ResolvingProtectedCacheCollection', () => {
   });
 
   it('invalidate forgets every spelling of a plain value too', async () => {
-    const first = new PlainSource();
-    const second = new PlainSource({ password: 'second', PASSWORD: 'second' });
-    const collection = new ResolvingProtectedCacheCollection(newRing()).add(first).add(second);
-    assert.equal(await decryptText(collection, 'PASSWORD'), 'second');
+    const source = new PlainSource({ password: 'v', PASSWORD: 'v' });
+    const collection = new ResolvingProtectedCacheCollection(newRing()).add(source);
+    assert.equal(await decryptText(collection, 'PASSWORD'), 'v');
 
-    first.set('PASSWORD', 'first');
     assert.equal(collection.invalidate('password'), true);
-    assert.equal(await decryptText(collection, 'PASSWORD'), 'first');
+    assert.equal(collection.invalidate('PASSWORD'), false);
+    assert.equal(await decryptText(collection, 'PASSWORD'), 'v');
   });
 
   it(`remembers at most ${ResolvingProtectedCacheCollection.MAX_CACHED_SPELLINGS} spellings of one name, forgetting the oldest`, async () => {

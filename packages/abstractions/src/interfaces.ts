@@ -164,7 +164,10 @@ export interface PipelineDataProtector {
   /** The version stamped on every value. */
   readonly keyVersion: number;
 
-  /** Encrypts `plaintext` bound to `secretIdentifier` and formats the result. */
+  /**
+   * Encrypts `plaintext` bound to `secretIdentifier` and formats the result.
+   * @throws InvalidArgumentError plaintext is a string holding half of a surrogate pair, which has no UTF-8
+   */
   encrypt(plaintext: Uint8Array | string, secretIdentifier: string): string;
 
   /** Decrypts a value encrypted for `secretIdentifier` into `result`, returning the number of bytes written. */
@@ -231,7 +234,8 @@ export interface SecretPipelineWriter {
    * {@link protectedSecrets} - replacing whatever an earlier pull kept.
    * @param signal cancels the reads
    * @throws SecretsNotFoundError (rejecting; ERR_HKDFGUARD_SECRETS_NOT_FOUND) a secret has no value;
-   *   every other secret is kept
+   *   every other secret is kept, but the incomplete set can be written only if the writer was made
+   *   to allow that
    */
   pullSecrets(signal?: AbortSignal): Promise<void>;
 
@@ -247,7 +251,7 @@ export interface SecretPipelineWriter {
    * @throws TypeError (rejecting) folderPath isn't a string, or options isn't an object or its
    *   replaceExisting isn't a boolean
    * @throws InvalidArgumentError (rejecting) folderPath is empty
-   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed
+   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed, or the last found secrets missing
    * @throws Error (rejecting; code EEXIST) replaceExisting is false and a file is already there
    */
   writeProtectedSecretFiles(folderPath: string, options?: WriteProtectedSecretFilesOptions): Promise<void>;
@@ -259,7 +263,7 @@ export interface SecretPipelineWriter {
    * @param filePath the file to write, absolute or relative to the working directory
    * @throws TypeError (rejecting) filePath isn't a string
    * @throws InvalidArgumentError (rejecting) filePath is empty
-   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed
+   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed, or the last found secrets missing
    */
   writeJsonSecrets(filePath: string): Promise<void>;
 
@@ -274,7 +278,7 @@ export interface SecretPipelineWriter {
    * @param destination where to write the archive: a process's standard input
    * @param signal cancels the write: the destination, which may hold part of an archive, is destroyed
    * @throws TypeError (rejecting) destination isn't a Writable
-   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed, or
+   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed, or the last found secrets missing, or
    *   destination has already ended or been destroyed
    */
   writeProtectedSecretFilesTo(destination: Writable, signal?: AbortSignal): Promise<void>;
@@ -287,7 +291,7 @@ export interface SecretPipelineWriter {
    * @param destination where to write the JSON: a process's standard input
    * @param signal cancels the write
    * @throws TypeError (rejecting) destination isn't a Writable
-   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed, or
+   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed, or the last found secrets missing, or
    *   destination has already ended or been destroyed
    */
   writeJsonSecretsTo(destination: Writable, signal?: AbortSignal): Promise<void>;

@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { randomBytes } from 'node:crypto';
 import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { describe, it, type TestContext } from 'node:test';
 import { Worker } from 'node:worker_threads';
 import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
@@ -379,6 +379,31 @@ describe('readTrustedFile on Windows, the add-on\'s open threads', { skip: !isWi
     }
     const read = await Promise.all(paths.map((path) => readTrustedFile(path, trustCurrentUser(), LIMIT)));
     assert.deepEqual(read.map((bytes) => Buffer.from(bytes)), contents.map((bytes) => Buffer.from(bytes)));
+  });
+
+  // In a process of its own, which a request handed to a freed thread-safe function aborts; and one
+  // where only Workers ever load the add-on, so Node would unload it as each ends, its threads running.
+  it('survives Workers ending while their opens are being handed back, the add-on loaded by Workers alone', async (t) => {
+    const directory = trustedDirectory(t);
+    if (directory === undefined) return;
+    const { paths } = files(directory, 16);
+    const script = `
+      const { Worker } = require('node:worker_threads');
+      const workerData = ${JSON.stringify(workerData(paths))};
+      const code = ${JSON.stringify(`${WORKER}; parentPort.postMessage('started');`)};
+      (async () => {
+        for (let round = 0; round < 100; round++) {
+          const running = new Worker(code, { eval: true, workerData });
+          await new Promise((resolve, reject) => { running.once('message', resolve); running.once('error', reject); });
+          await new Promise((resolve) => setTimeout(resolve, round % 5));
+          await running.terminate();
+        }
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        process.stdout.write('done');
+      })();
+    `;
+    const { status, stdout, stderr } = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 100_000 });
+    assert.deepEqual({ status, stdout, stderr }, { status: 0, stdout: 'done', stderr: '' });
   });
 
   // Security review H16, to confirm on Windows: GetFinalPathNameByHandleW names one path of a file,

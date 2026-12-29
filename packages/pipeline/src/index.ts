@@ -18,7 +18,7 @@
  *    -googlesecretmanager, which never depend on the runtime caches.
  *  - PinnedBody: reads a response body that holds a secret into a buffer of the library's own.
  *  - SecretsNotFoundError: a pull found no value for some secrets - every one is named, and the rest
- *    are kept. InvalidSecretDataError (from the cache package): a secret, or a response holding one,
+ *    are kept, and written only by a writer made with allowPartial. InvalidSecretDataError (from the cache package): a secret, or a response holding one,
  *    can't be trusted as it was read - not UTF-8 text, not the store's JSON, or a key held twice.
  *
  * ```ts
@@ -34,7 +34,7 @@
  * // Or, to another host: await writer.writeProtectedSecretFilesTo(sshTar.stdin), then sshTar.stdin.end().
  * ```
  */
-export { SecretPipelineWriter, type SecretRequest } from './writer.js';
+export { SecretPipelineWriter, type SecretPipelineWriterOptions, type SecretRequest } from './writer.js';
 export { PinnedBody } from './body.js';
 export { SecretsNotFoundError } from './errors.js';
 export { InvalidSecretDataError } from '@runsecure/hkdfguard-cache';

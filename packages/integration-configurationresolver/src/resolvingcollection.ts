@@ -67,8 +67,9 @@ type Location = (typeof Location)[keyof typeof Location];
  * **Resolved values are kept until invalidated.** When a value a template uses changes - a
  * ProtectedCache.addOrUpdate, a rotated remote secret - call {@link invalidate} for the template's
  * name, or {@link clear}; the next lookup resolves it again. A resolution already under way when
- * either is called doesn't cache its result. Which source holds a value without items is remembered
- * too, and forgotten the same way. Names are matched exactly, but most sources ignore ASCII case, so
+ * either is called doesn't cache its result. That the first source holds a value without items is
+ * remembered too, and forgotten the same way; for any other source the ones before it are asked again
+ * on every lookup, so a value added to one of them is found at once. Names are matched exactly, but most sources ignore ASCII case, so
  * `conn` and `CONN` may be one value: invalidate forgets every spelling of a name that differs only in
  * ASCII case, and at most {@link MAX_CACHED_SPELLINGS} of them are kept, the oldest forgotten first.
  * Add every source and provider before the first lookup. A resolved
@@ -270,7 +271,7 @@ export class ResolvingProtectedCacheCollection implements ProtectedReadOnlyCache
     if (source === undefined) return { location: Location.missing };
     // A plain source's value is answered as stored: never read here, so nothing in it is looked up.
     if (!this.#templateSources.has(source)) {
-      if (generation === this.#generation) this.#rememberPlain(name, source);
+      if (generation === this.#generation && source === sources[0]) this.#rememberPlain(name, source);
       return { location: Location.source, source };
     }
 
@@ -280,7 +281,7 @@ export class ResolvingProtectedCacheCollection implements ProtectedReadOnlyCache
       const template = value.subarray(0, length);
       const reader = new ConfigurationItemReader(this.token);
       if (reader.readKeys(template).length === 0 && !this.#hasEscapedItem(template)) {
-        if (generation === this.#generation) this.#rememberPlain(name, source);
+        if (generation === this.#generation && source === sources[0]) this.#rememberPlain(name, source);
         return { location: Location.source, source };
       }
 
@@ -288,12 +289,14 @@ export class ResolvingProtectedCacheCollection implements ProtectedReadOnlyCache
       let bound = length;
       for (const key of reader.keys()) bound += (await findSource(sources, key, signal)).maxLength;
 
-      return { location: await this.#resolve(name, template, reader, bound, generation, sources, valueProviders) };
+      return { location: await this.#resolve(name, template, reader, bound, generation, sources, valueProviders, signal) };
     } finally {
       wipe(value);
     }
   }
 
+  // Only for the first source: with one before it, a value that one is given later - an override of
+  // a revoked credential, say - must be found, as ProtectedCacheCollection finds it.
   #rememberPlain(name: string, source: ProtectedReadOnlyCache): void {
     this.#remember(name);
     this.#plain.set(name, source);
@@ -320,6 +323,7 @@ export class ResolvingProtectedCacheCollection implements ProtectedReadOnlyCache
     generation: number,
     sources: readonly ProtectedReadOnlyCache[],
     valueProviders: readonly ValueProvider[],
+    signal: AbortSignal | undefined,
   ): Promise<Location> {
     const resolver = new ConfigurationItemResolver(this.token, reader, [
       ...sources.map((source) => new ProtectedCacheValueProvider(source)),
@@ -334,7 +338,7 @@ export class ResolvingProtectedCacheCollection implements ProtectedReadOnlyCache
       try {
         let written: number;
         try {
-          written = await resolver.resolve(template, resolved);
+          written = await resolver.resolve(template, resolved, signal);
         } catch (error) {
           if (!(error instanceof DestinationTooSmallError)) throw error;
           if (capacity >= this.maxResolvedLength) throw new ResolvedValueTooLongError(this.maxResolvedLength, { cause: error });

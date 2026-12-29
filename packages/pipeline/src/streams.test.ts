@@ -15,7 +15,7 @@ import { KeyFileTrust } from '@runsecure/hkdfguard-securefile';
 import {
   CollectingStream, decryptPipelineValue, dekOf, keyFileDirectory, PIPELINE_FORMAT_LIMIT, readTar, TestProvider, windowsCurrentUserSid,
 } from '@runsecure/hkdfguard-test-support';
-import { SecretPipelineWriter, type SecretRequest } from './index.js';
+import { SecretPipelineWriter, type SecretPipelineWriterOptions, type SecretRequest } from './index.js';
 import { tarArchive } from './tar.js';
 
 // The stream writes - a tar archive of the files, and the JSON object - beyond what the shared
@@ -27,8 +27,9 @@ const utf8 = (s: string) => new TextEncoder().encode(s);
 
 /** A writer over values held in memory: a name maps to its whole value, or is missing when absent. */
 class InMemoryWriter extends SecretPipelineWriter {
-  constructor(protector: PipelineDataProtector, private readonly secrets: ReadonlyMap<string, string>, names = [...secrets.keys()]) {
-    super(protector, names, () => true);
+  constructor(protector: PipelineDataProtector, private readonly secrets: ReadonlyMap<string, string>, names = [...secrets.keys()],
+    options?: SecretPipelineWriterOptions) {
+    super(protector, names, () => true, undefined, options);
   }
 
   protected override async readSecret(name: string, requests: readonly SecretRequest[], values: Map<string, string>): Promise<void> {
@@ -98,7 +99,7 @@ describe('SecretPipelineWriter: the JSON object', () => {
   it('is an empty object when the pull found nothing', async (t) => {
     const protector = new PipelineDataProtector(new DefaultFormatProvider(), 3);
     t.after(() => protector.close());
-    const writer = new InMemoryWriter(protector, new Map(), ['absent']);
+    const writer = new InMemoryWriter(protector, new Map(), ['absent'], { allowPartial: true });
     await assert.rejects(writer.pullSecrets(), { code: 'ERR_HKDFGUARD_SECRETS_NOT_FOUND' });
     const folder = await scratchFolder(t);
     const stdin = new CollectingStream();

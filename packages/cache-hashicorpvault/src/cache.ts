@@ -1,7 +1,7 @@
 import { ClosedError, InvalidArgumentError, type DataProtector, type KeyRing } from '@runsecure/hkdfguard-abstractions';
 import { RemoteSecretCache, SecretJsonBody, SecretNameMatching, type SecretValueSink } from '@runsecure/hkdfguard-cache';
 import {
-  apiBase, checkConnectionOptions, chunksOf, getTokenWithin, isValidPath, MAX_ERROR_BODY_LENGTH, ownConnectionOptions, putProtectedToken, readBody, readKvRefusal,
+  apiBase, checkConnectionOptions, chunksOf, getTokenWithin, isAllowedSecretPathAfterMount, isValidPath, MAX_ERROR_BODY_LENGTH, ownConnectionOptions, putProtectedToken, readBody, readKvRefusal,
   sendAttempt, StaticVaultToken, vaultHeaders, VaultConnector, vaultRefusal, withRetries, type KvReadRefusal, type VaultConnectionSettings, type VaultTokenProvider,
 } from '@runsecure/hkdfguard-integration-hashicorpvault';
 import { VaultKvVersion, type HashiCorpVaultSecretCacheOptions } from './options.js';
@@ -24,7 +24,9 @@ const OWN_OPTIONS = ['kvVersion', 'defaultKey', 'logger', 'missLifetimeMs', 'clo
  * isn't cached. Paths are matched exactly, as Vault matches them, and so are keys. A path that isn't
  * one - segments of ASCII letters, digits, '-', '_' and '.', no segment "." or "..", at most
  * {@link MAX_SECRET_NAME_LENGTH} characters, such as the configuration path "ConnectionStrings:Admin"
- * - is reported missing without a call.
+ * - is reported missing without a call. So, with KV version 1, is one with a segment sys, auth or
+ * identity, which would call Vault's own API if the mount path were really a namespace, unless
+ * {@link HashiCorpVaultSecretCacheOptions.allowReservedMountSegments}.
  *
  * A secret that doesn't exist (404 with no errors, as Vault answers), whose latest version is
  * deleted or destroyed, or that has no such key, or whose value there is empty or isn't cached, is
@@ -84,6 +86,8 @@ export class HashiCorpVaultSecretCache extends RemoteSecretCache {
   // The object every success response from Vault holds, for the KV version read.
   readonly #envelopePath: readonly string[];
   readonly #defaultKey: string;
+  // Whether a KV version 1 path, which follows the mount path directly, is checked for Vault's own APIs.
+  readonly #checksReserved: boolean;
   readonly #namespace: string | undefined;
   readonly #timeoutMs: number;
   readonly #retryCount: number;
@@ -104,7 +108,7 @@ export class HashiCorpVaultSecretCache extends RemoteSecretCache {
    * @param options the KV engine read and how to reach it; omitted for KV version 2 at "secret",
    *   reading the key "value"
    * @throws TypeError address, tokenProvider, tokenProtector or keyRing is missing, or options isn't an object
-   * @throws InvalidArgumentError address isn't https (or http on loopback), or holds credentials, a
+   * @throws InvalidArgumentError address isn't https (or http on loopback, without requireHttps), or holds credentials, a
    *   query or a fragment (ERR_HKDFGUARD_INVALID_VAULT_ADDRESS); an option is of the wrong type; or
    *   the mount path, default key or namespace isn't one, the KV version isn't, the timeout isn't
    *   positive, the retry count isn't 3-10, the retry delay isn't zero to 10 seconds or missLifetimeMs isn't
@@ -126,7 +130,7 @@ export class HashiCorpVaultSecretCache extends RemoteSecretCache {
 
     const text = address instanceof URL ? address.href : address;
     if (typeof text !== 'string') throw new TypeError('address must be a string or a URL.');
-    const api = apiBase(text, 'a token');
+    const api = apiBase(text, 'a token', { requireHttps: options.requireHttps });
     const settings = checked(options);
     this.#tokenProvider = tokenProvider;
     this.#tokenProtector = tokenProtector;
@@ -134,6 +138,7 @@ export class HashiCorpVaultSecretCache extends RemoteSecretCache {
     if (tokenProvider instanceof StaticVaultToken) tokenProvider.keepCurrent(tokenProtector, keyRing);
     this.#connector = new VaultConnector(api, options.agent, options.tls);
     this.#defaultKey = settings.defaultKey;
+    this.#checksReserved = settings.kvVersion === VaultKvVersion.v1 && options.allowReservedMountSegments !== true;
     this.#namespace = settings.namespace;
     this.#timeoutMs = settings.timeoutMs;
     this.#retryCount = settings.retryCount;
@@ -174,7 +179,7 @@ export class HashiCorpVaultSecretCache extends RemoteSecretCache {
   }
 
   protected override isValidName(name: string): boolean {
-    return HashiCorpVaultSecretCache.isValidSecretName(name);
+    return HashiCorpVaultSecretCache.isValidSecretName(name) && (!this.#checksReserved || isAllowedSecretPathAfterMount(name));
   }
 
   protected override async fetch(name: string, sink: SecretValueSink, signal?: AbortSignal): Promise<void> {

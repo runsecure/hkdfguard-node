@@ -225,6 +225,8 @@ function check(tls: VaultTlsOptions): void {
     if (set(name) && typeof tls[name] !== 'string' && !(tls[name] instanceof Uint8Array)) {
       throw new InvalidArgumentError(`tls.${name} must be a string or a Uint8Array.`);
     }
+    // As a file is limited: far more than any certificate or key needs.
+    if (set(name) && tls[name]!.length > MAX_PEM_LENGTH) throw new InvalidArgumentError(`tls.${name} is over ${MAX_PEM_LENGTH} bytes.`);
   }
   if (set('insecureSkipVerify') && typeof tls.insecureSkipVerify !== 'boolean') throw new InvalidArgumentError('tls.insecureSkipVerify must be a boolean.');
   if (set('fileTrust') && !(tls.fileTrust instanceof KeyFileTrust)) throw new InvalidArgumentError('tls.fileTrust must be a KeyFileTrust.');
@@ -423,10 +425,21 @@ function readFile(path: string, what: string, maxLength: number, trust: KeyFileT
   return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
 }
 
+const BEGIN_CERTIFICATE = '-----BEGIN CERTIFICATE-----';
+const END_CERTIFICATE = '-----END CERTIFICATE-----';
+
 // The certificates in PEM text, each checked, as PEM.
 function pemCertificates(pem: Buffer, what: string): string[] {
   const text = pem.toString('latin1');
-  const blocks = text.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) ?? [];
+  const blocks: string[] = [];
+  // Scanned, not matched with a pattern: over many BEGIN lines with no END, a lazy one takes time
+  // quadratic in the text's length.
+  for (let begin = text.indexOf(BEGIN_CERTIFICATE); begin >= 0;) {
+    const end = text.indexOf(END_CERTIFICATE, begin + BEGIN_CERTIFICATE.length);
+    if (end < 0) break;
+    blocks.push(text.slice(begin, end + END_CERTIFICATE.length));
+    begin = text.indexOf(BEGIN_CERTIFICATE, end + END_CERTIFICATE.length);
+  }
   if (blocks.length === 0) throw new InvalidArgumentError(`The ${what} holds no PEM certificate.`);
   return blocks.map((block) => {
     try {

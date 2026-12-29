@@ -62,7 +62,9 @@
 #   - the registry's own ECDSA signature on every published tarball, which npm adds and
 #     `npm audit signatures` also checks.
 #   - a GitHub build-provenance attestation (Sigstore again) of each tarball attached to the
-#     GitHub Release: `gh attestation verify <file> --repo runsecure/hkdfguard-node`.
+#     GitHub Release: `gh attestation verify <file> --repo runsecure/hkdfguard-node
+#     --signer-workflow runsecure/hkdfguard-node/.github/workflows/release.yml --source-ref refs/heads/main`.
+#     --repo alone would accept an attestation from any workflow of the repository, on any branch.
 #
 # Nothing here is Authenticode- or codesign-signed, because nothing shipped is a binary: the
 # native add-ons (native-interop's, securefile's, and options-certificate's on
@@ -293,7 +295,8 @@ jobs:
 
       # Signed, verifiable statement that these exact tarballs (by SHA-256) were built by this
       # workflow, from this commit, in this repository. Verify one with:
-      #   gh attestation verify <file> --repo runsecure/hkdfguard-node
+      #   gh attestation verify <file> --repo runsecure/hkdfguard-node \
+      #     --signer-workflow runsecure/hkdfguard-node/.github/workflows/release.yml --source-ref refs/heads/main
       # Attestations need a public repository, or GitHub Enterprise Cloud for a private one.
       - name: Attest build provenance
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
@@ -494,5 +497,5 @@ jobs:
           gh release create "$TAG" release/packages/* \
             --target "$GITHUB_SHA" \
             --title "hkdfguard-node $VERSION" \
-            --notes "Every @runsecure/hkdfguard-* package at \`$VERSION\`. $where The tarballs are attached with their SHA-256s and build-provenance attestations (\`gh attestation verify <file> --repo $REPOSITORY\`)." \
+            --notes "Every @runsecure/hkdfguard-* package at \`$VERSION\`. $where The tarballs are attached with their SHA-256s and build-provenance attestations (\`gh attestation verify <file> --repo $REPOSITORY --signer-workflow $REPOSITORY/.github/workflows/release.yml --source-ref refs/heads/main\`)." \
             --generate-notes "${extra[@]}" --repo "$REPOSITORY"

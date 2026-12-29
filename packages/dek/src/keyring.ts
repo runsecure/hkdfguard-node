@@ -498,6 +498,8 @@ class Protector implements DataProtector {
       });
       const { version, key } = this.#ring.getCurrent();
       // The key zeroes what it encrypts; the caller's plaintext is theirs to keep.
+      // Encoding would replace half of a surrogate pair, so other text than the caller's would be encrypted.
+      if (typeof plaintext === 'string' && !isWellFormed(plaintext)) throw new InvalidArgumentError("The plaintext isn't well-formed Unicode text.");
       const scratch = typeof plaintext === 'string' ? encoder.encode(plaintext) : Uint8Array.from(plaintext);
       try {
         return this.#ring.formatProvider.format(version, key.encrypt(scratch, this.#aad));

@@ -44,14 +44,18 @@ read only from where administrators, or the `KeyFileTrust` you set as `tls.fileT
 written them. `VAULT_SKIP_VERIFY=true` is refused unless you pass
 `{ allowInsecureFromEnvironment: true }` as `fromEnvironment`'s third argument - for development
 only - and then warns the process (code `HKDFGUARD_VAULT_TLS_UNVERIFIED`) each time it turns
-certificate checks off:
+certificate checks off. `VAULT_CACERT`, `VAULT_CAPATH` and `VAULT_CACERT_BYTES` are refused in the
+same way unless you pass `{ allowCaFromEnvironment: true }`, and then warn with
+`HKDFGUARD_VAULT_CA_FROM_ENVIRONMENT`: whoever can set one, together with `VAULT_ADDR`, could have the
+client trust a server of their own. Set the CA in `tls` instead where you can:
 
 ```ts
 const vault = new VaultClient(tokenProtector, VaultClientOptions.fromEnvironment(tokenProtector));
 ```
 
 The address must be https, except on loopback (a local agent or dev server), unless you set
-`allowUnencryptedHttp`. `http://localhost` connects to
+`allowUnencryptedHttp`. Set `requireHttps` to refuse http on loopback as well; the two can't be
+combined. `http://localhost` connects to
 127.0.0.1, never to whichever address a resolver gives the name; a Vault listening only on IPv6
 loopback is `http://[::1]:8200`. Loopback http trusts the machine: with nothing listening on the
 port (the agent stopped, say), any local account can listen there and be sent the token. Vault's certificate is verified whatever
@@ -67,7 +71,8 @@ PKCS#12 stores whose passwords are protected by the key ring - see the package R
 An `agent` of your own must set `rejectUnauthorized: true`, or it is refused. Left out, whether
 Vault's certificate is verified would fall to Node's default, which `NODE_TLS_REJECT_UNAUTHORIZED=0`
 turns off for the whole process; and the agent's options outrank anything the client could set per
-request. To skip verification on purpose, use `tls` with `insecureSkipVerify`, which logs a warning.
+request. One with a `checkServerIdentity` of its own is refused too, as it replaces the check that the
+certificate is for Vault's host name. To skip verification on purpose, use `tls` with `insecureSkipVerify`, which logs a warning.
 
 ```ts
 const agent = new https.Agent({ ca: readFileSync('vault-ca.pem'), rejectUnauthorized: true, minVersion: 'TLSv1.2' });

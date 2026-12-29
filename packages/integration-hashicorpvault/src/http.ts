@@ -17,6 +17,32 @@ import { isValidToken, MAX_TOKEN_LENGTH, type VaultTokenProvider, type VaultToke
 // connection lost mid-response, the attempt's own timeout.
 const TRANSIENT = new WeakSet<object>();
 
+/** What a request to Vault is made with: every one of Node's request options an integration sets. */
+export interface NodeRequest {
+  readonly hostname: string;
+  readonly port: number | undefined;
+  readonly path: string;
+  readonly method: string;
+  readonly headers: OutgoingHttpHeaders;
+  readonly agent: HttpAgent;
+}
+
+/**
+ * A request Node makes with `given` and nothing inherited. Node 22 copies the options into an ordinary
+ * object and reads from it every option it knows, so one a polluted Object.prototype holds - an auth,
+ * a setHost, a localAddress - would change the request (Node 24 copies them into an object with no
+ * prototype). Each that decides where a request goes or what it carries is therefore said, as
+ * undefined, which Node reads as unset.
+ */
+export function nodeRequest(https: boolean, given: NodeRequest): ClientRequest {
+  return (https ? httpsRequest : httpRequest)({
+    host: given.hostname, socketPath: undefined, lookup: undefined, createConnection: undefined, protocol: undefined, defaultPort: undefined,
+    localAddress: undefined, localPort: undefined, family: undefined, hints: undefined, auth: undefined, setHost: undefined, timeout: undefined,
+    signal: undefined, insecureHTTPParser: undefined, maxHeaderSize: undefined, uniqueHeaders: undefined, joinDuplicateHeaders: undefined,
+    ...given,
+  });
+}
+
 /** Marks `error` as one another attempt may not meet - no answer, a lost connection, a timeout - and returns it. */
 export function markTransient<T>(error: T): T {
   if (typeof error === 'object' && error !== null) TRANSIENT.add(error);
@@ -339,9 +365,9 @@ export class VaultConnector {
   request(method: string, path: string, headers: OutgoingHttpHeaders): ClientRequest {
     if (this.https && !this.#ownAgent) checkCallerAgent(this.agent);
     const to = connectTo(this.https, this.hostname, this.port);
-    return (this.https ? httpsRequest : httpRequest)({
+    return nodeRequest(this.https, {
       hostname: to.hostname, port: this.port, path, method, agent: this.agent,
-      headers: to.host === undefined ? headers : { ...headers, Host: to.host },
+      headers: to.host === undefined ? headers : Object.assign(Object.create(null) as OutgoingHttpHeaders, headers, { Host: to.host }),
     });
   }
 

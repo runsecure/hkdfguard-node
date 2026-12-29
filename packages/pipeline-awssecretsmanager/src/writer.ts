@@ -1,7 +1,7 @@
 import { GetSecretValueCommand, SecretsManagerClient, type SecretsManagerClientConfig } from '@aws-sdk/client-secrets-manager';
 import { HkdfGuardError, wipe, type PipelineDataProtector } from '@runsecure/hkdfguard-abstractions';
 import { JsonReader, JsonToken, MalformedJsonError } from '@runsecure/hkdfguard-abstractions/internal';
-import { InvalidSecretDataError, SecretPipelineWriter, type SecretRequest } from '@runsecure/hkdfguard-pipeline';
+import { InvalidSecretDataError, SecretPipelineWriter, type SecretPipelineWriterOptions, type SecretRequest } from '@runsecure/hkdfguard-pipeline';
 import { SecretCapture } from './capture.js';
 
 const NOT_FOUND = 'ResourceNotFoundException';
@@ -46,6 +46,10 @@ export interface GetSecretValueClient {
  * application added to the client hold nothing; every buffer holding the value is zeroed. What can't
  * be zeroed is below the middleware: the HTTP stack's own buffers. Timeouts and retries are the
  * client's.
+ *
+ * A client that would carry the secret unprotected is refused before anything is sent, with
+ * InvalidArgumentError: an http endpoint anywhere but on loopback, or an https agent (or
+ * NODE_TLS_REJECT_UNAUTHORIZED=0) that turns certificate verification off.
  */
 export class AwsSecretsManagerSecretPipelineWriter extends SecretPipelineWriter {
   /** The longest name Secrets Manager accepts for a secret. */
@@ -61,13 +65,14 @@ export class AwsSecretsManagerSecretPipelineWriter extends SecretPipelineWriter 
    *   any. Copied: a later change to the array isn't seen.
    * @param client the Secrets Manager client every call is made through (a `SecretsManagerClient`:
    *   region, credentials, retries, timeouts). Never destroyed by the writer.
+   * @param options `allowPartial`: whether what a pull that found secrets missing kept may be written
    * @throws TypeError protector or secretNames is missing, or client has no `send`
    * @throws InvalidArgumentError secretNames is empty, or holds something that isn't a string, a name
    *   Secrets Manager can't hold (with a key), one whose file name isn't one FilePerSecretCache can
    *   read, or two with the same file name, in any case
    */
-  constructor(protector: PipelineDataProtector, secretNames: readonly string[], client: GetSecretValueClient) {
-    super(protector, secretNames, AwsSecretsManagerSecretPipelineWriter.isValidSecretName);
+  constructor(protector: PipelineDataProtector, secretNames: readonly string[], client: GetSecretValueClient, options: SecretPipelineWriterOptions = {}) {
+    super(protector, secretNames, AwsSecretsManagerSecretPipelineWriter.isValidSecretName, undefined, options);
     if (typeof client !== 'object' || client === null || typeof client.send !== 'function') {
       throw new TypeError('client must be a Secrets Manager client (a SecretsManagerClient from @aws-sdk/client-secrets-manager).');
     }
@@ -80,12 +85,15 @@ export class AwsSecretsManagerSecretPipelineWriter extends SecretPipelineWriter 
    * @param config the client's configuration (region, credentials, retries, timeouts...); omitted for
    *   the SDK's defaults, which take the region from the environment or profile and the credentials
    *   from the default chain (environment, profile, IRSA or EKS Pod Identity, instance role...)
+   * @param options as the constructor's
    * @throws as the constructor
    */
-  static create(protector: PipelineDataProtector, secretNames: readonly string[], config: SecretsManagerClientConfig = {}): AwsSecretsManagerSecretPipelineWriter {
+  static create(
+    protector: PipelineDataProtector, secretNames: readonly string[], config: SecretsManagerClientConfig = {}, options: SecretPipelineWriterOptions = {},
+  ): AwsSecretsManagerSecretPipelineWriter {
     const client = new SecretsManagerClient(config);
     try {
-      const writer = new AwsSecretsManagerSecretPipelineWriter(protector, secretNames, client);
+      const writer = new AwsSecretsManagerSecretPipelineWriter(protector, secretNames, client, options);
       writer.#ownClient = client;
       return writer;
     } catch (error) {
@@ -119,7 +127,7 @@ export class AwsSecretsManagerSecretPipelineWriter extends SecretPipelineWriter 
       read.clear();
       this.#protectValues(buffer, length, name, requests, read);
     }, signal);
-    capture.attachTo(command);
+    capture.attachTo(command, this.#client);
 
     try {
       // Options are always passed, even empty: a client created with cacheMiddleware: true reuses

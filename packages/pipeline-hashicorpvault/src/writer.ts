@@ -2,7 +2,7 @@ import type { IncomingMessage } from 'node:http';
 import { ClosedError, InvalidArgumentError, wipe, type PipelineDataProtector } from '@runsecure/hkdfguard-abstractions';
 import { JsonReader, JsonToken, MalformedJsonError } from '@runsecure/hkdfguard-abstractions/internal';
 import {
-  apiBase, checkConnectionOptions, chunksOf, copyTokenWithin, isValidPath, MAX_ERROR_BODY_LENGTH, MAX_TOKEN_LENGTH,
+  apiBase, checkConnectionOptions, chunksOf, copyTokenWithin, isAllowedSecretPathAfterMount, isValidPath, MAX_ERROR_BODY_LENGTH, MAX_TOKEN_LENGTH,
   ownConnectionOptions, putToken, readBody, readKvRefusal, sendAttempt, vaultHeaders, VaultConnector, vaultRefusal, withRetries, type KvReadRefusal, type VaultTokenSource,
 } from '@runsecure/hkdfguard-integration-hashicorpvault';
 import { InvalidSecretDataError, PinnedBody, SecretPipelineWriter, type SecretRequest } from '@runsecure/hkdfguard-pipeline';
@@ -73,8 +73,9 @@ export class HashiCorpVaultSecretPipelineWriter extends SecretPipelineWriter {
    * @throws TypeError address, protector or secretNames is missing, or options isn't an object
    * @throws InvalidArgumentError tokenSource isn't a VaultTokenSource; secretNames is empty, or holds
    *   something that isn't a string, a name that isn't a path (with a key), one whose file name isn't
-   *   one FilePerSecretCache can read, or two with the same file name, in any case; address isn't
-   *   https (or http on loopback), or holds credentials, a query or a fragment
+   *   one FilePerSecretCache can read, or two with the same file name, in any case; with KV version 1,
+   *   a name with a segment sys, auth or identity (see allowReservedMountSegments); address
+   *   isn't https (or http on loopback, without requireHttps), or holds credentials, a query or a fragment
    *   (ERR_HKDFGUARD_INVALID_VAULT_ADDRESS); or an option is invalid: a mount path, default key or
    *   namespace that isn't one, a KV version that isn't 1 or 2, a timeout that isn't positive, a
    *   retry count that isn't 3-10 or a retry delay that isn't zero to 10 seconds, agent and tls both set
@@ -85,10 +86,10 @@ export class HashiCorpVaultSecretPipelineWriter extends SecretPipelineWriter {
   ) {
     if (options === null || typeof options !== 'object') throw new TypeError('options must be a HashiCorpVaultPipelineOptions object.');
     // Every option is read from this copy: the caller's object also inherits from Object.prototype.
-    options = ownConnectionOptions(options, 'HashiCorpVaultPipelineOptions', ['kvVersion', 'defaultKey']);
+    options = ownConnectionOptions(options, 'HashiCorpVaultPipelineOptions', ['kvVersion', 'defaultKey', 'allowPartial']);
     const defaultKey = options.defaultKey === undefined ? DEFAULT_KEY : options.defaultKey;
     if (typeof defaultKey !== 'string') throw new InvalidArgumentError('defaultKey must be a string.');
-    super(protector, secretNames, HashiCorpVaultSecretPipelineWriter.isValidSecretName, defaultKey);
+    super(protector, secretNames, HashiCorpVaultSecretPipelineWriter.isValidSecretName, defaultKey, { allowPartial: options.allowPartial });
 
     if (typeof tokenSource !== 'object' || tokenSource === null || typeof tokenSource.copyToken !== 'function') {
       throw new InvalidArgumentError('tokenSource must be a VaultTokenSource.');
@@ -96,11 +97,18 @@ export class HashiCorpVaultSecretPipelineWriter extends SecretPipelineWriter {
     if (address === undefined || address === null) throw new TypeError('address must not be undefined.');
     const text = address instanceof URL ? address.href : address;
     if (typeof text !== 'string') throw new TypeError('address must be a string or a URL.');
-    const api = apiBase(text, 'a token');
-    const settings = checkConnectionOptions(options, 'secret', 'HashiCorpVaultPipelineOptions', ['kvVersion', 'defaultKey']);
+    const api = apiBase(text, 'a token', { requireHttps: options.requireHttps });
+    const settings = checkConnectionOptions(options, 'secret', 'HashiCorpVaultPipelineOptions', ['kvVersion', 'defaultKey', 'allowPartial']);
     const kvVersion = options.kvVersion === undefined ? VaultKvVersion.v2 : options.kvVersion;
     if (kvVersion !== VaultKvVersion.v1 && kvVersion !== VaultKvVersion.v2) {
       throw new InvalidArgumentError(`The KV version must be 1 or 2; it is ${String(kvVersion)}.`);
+    }
+    // A version 1 path follows the mount path directly: "sys/..." after one that is really a namespace is Vault's own API.
+    const refused = kvVersion === VaultKvVersion.v1
+      ? secretNames.filter((name) => !isAllowedSecretPathAfterMount(name.split('#', 1)[0]!, options.allowReservedMountSegments)).length : 0;
+    if (refused > 0) {
+      throw new InvalidArgumentError(`${refused} of the secret names have a segment sys, auth or identity, which is Vault's own API if the mount path `
+        + 'is a namespace; set allowReservedMountSegments if it really is a secrets engine.');
     }
 
     this.#tokenSource = tokenSource;

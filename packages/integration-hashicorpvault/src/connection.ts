@@ -4,10 +4,14 @@ import { Agent as HttpAgent } from 'node:http';
 import { isIPv4 } from 'node:net';
 import * as tlsDefaults from 'node:tls';
 import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
-import { ownOptions } from '@runsecure/hkdfguard-abstractions/internal';
+import { ownOptions, optionalSwitch } from '@runsecure/hkdfguard-abstractions/internal';
 import type { VaultTlsOptions } from './tls.js';
 
 const PATH_SEGMENT = /^[A-Za-z0-9._-]+$/;
+
+// What Vault itself serves directly under /v1/, and under each namespace's path: never where a
+// secrets engine is mounted.
+const RESERVED_SEGMENTS = new Set(['sys', 'auth', 'identity']);
 
 /** The header every request carries its token in. */
 export const TOKEN_HEADER = 'X-Vault-Token';
@@ -55,11 +59,14 @@ export interface VaultApiBase {
  * Vault's API under `address`, refusing a unix socket, an address that would send what every
  * request `carries` in the clear (http anywhere but loopback, unless `options.allowUnencryptedHttp`)
  * or one that holds credentials, a query or a fragment.
- * @param options VaultClient's: its allowUnencryptedHttp allows http anywhere. Omitted, http is
- *   allowed only on loopback.
- * @throws InvalidArgumentError ERR_HKDFGUARD_INVALID_VAULT_ADDRESS
+ * @param options allowUnencryptedHttp (VaultClient's) allows http anywhere; without it, http is
+ *   allowed only on loopback. requireHttps refuses http on loopback too, and can't be combined with it.
+ * @throws InvalidArgumentError ERR_HKDFGUARD_INVALID_VAULT_ADDRESS; or both options are set
  */
-export function apiBase(address: string, carries: string, options?: { allowUnencryptedHttp?: boolean }): VaultApiBase {
+export function apiBase(address: string, carries: string, options?: { allowUnencryptedHttp?: boolean; requireHttps?: boolean }): VaultApiBase {
+  const allowHttp = optionalSwitch(options?.allowUnencryptedHttp, 'allowUnencryptedHttp');
+  const requireHttps = optionalSwitch(options?.requireHttps, 'requireHttps');
+  if (allowHttp && requireHttps) throw new InvalidArgumentError('Set allowUnencryptedHttp or requireHttps, not both: each contradicts the other.');
   // The message reaches logs, so quotes nothing of the address that may be a credential.
   const invalid = (problem: string) => new InvalidArgumentError(`Vault's address ${shownAddress(address)} ${problem}`, 'ERR_HKDFGUARD_INVALID_VAULT_ADDRESS');
   if (/^unix:/i.test(address)) {
@@ -77,8 +84,11 @@ export function apiBase(address: string, carries: string, options?: { allowUnenc
   }
   if (url === undefined || url.hostname === '') throw invalid("isn't absolute, e.g. https://vault.example.com:8200.");
 
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && (isLoopback(url.hostname) || options?.allowUnencryptedHttp === true))) {
-    const allowed = options === undefined ? '' : ', or with allowUnencryptedHttp';
+  if (requireHttps && url.protocol !== 'https:') {
+    throw invalid(`must be https, on loopback too: requireHttps is set, and every request carries ${carries}.`);
+  }
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && (isLoopback(url.hostname) || allowHttp))) {
+    const allowed = options?.allowUnencryptedHttp === undefined ? '' : ', or with allowUnencryptedHttp';
     throw invalid(`must be https; http is allowed only on a loopback address (a local Vault Agent or dev server)${allowed}, `
       + `since every request carries ${carries}.`);
   }
@@ -127,6 +137,41 @@ export function isValidSegment(segment: string): boolean {
   return PATH_SEGMENT.test(segment) && segment !== '.' && segment !== '..';
 }
 
+// The first of `path`'s '/'-separated segments that is Vault's own API, ignoring ASCII case.
+function reservedSegment(path: string): string | undefined {
+  return path.split('/').find((segment) => RESERVED_SEGMENTS.has(segment.toLowerCase()));
+}
+
+/**
+ * Refuses a secrets engine's mount path that holds sys, auth or identity as one of its segments,
+ * ignoring case. Those are Vault's own APIs - at the top level, and under every namespace, since
+ * Vault Enterprise and HCP Vault take a namespace as a path prefix: a KV read with the mount path
+ * "admin/sys" calls namespace admin's sys API. A mount path often comes from configuration; this
+ * keeps what it can reach to secrets engines.
+ * @param allowReservedMountSegments allows them after the first segment, for an engine that
+ *   really is mounted at such a path ("team/sys"); the first is refused regardless
+ * @throws InvalidArgumentError the mount path holds one of them where it may not
+ */
+export function checkSecretsMountPath(mountPath: string, allowReservedMountSegments = false): void {
+  const segments = mountPath.split('/').filter((segment) => segment !== '');
+  const first = reservedSegment(segments[0] ?? '');
+  const nested = first ?? (allowReservedMountSegments ? undefined : reservedSegment(segments.slice(1).join('/')));
+  if (nested === undefined) return;
+  throw new InvalidArgumentError(`The mount path has the segment '${nested}', which is Vault's own API${first === undefined ? ' under a namespace' : ''} and never `
+    + `where a secrets engine is mounted${first === undefined ? '; set allowReservedMountSegments if an engine really is mounted there.' : '.'}`);
+}
+
+/**
+ * Whether `path` - a secret's path that goes straight after a secrets engine's mount path, as a KV
+ * version 1 path does - may be sent: not if any of its segments is sys, auth or identity, ignoring
+ * case, unless allowReservedMountSegments. When the mount path is really a namespace, the
+ * mount path "admin" with the path "sys/policies/acl/x" - or "team/sys/policies/acl/x", in the
+ * namespace admin/team - calls Vault's own API, whatever {@link checkSecretsMountPath} made of "admin".
+ */
+export function isAllowedSecretPathAfterMount(path: string, allowReservedMountSegments = false): boolean {
+  return allowReservedMountSegments || reservedSegment(path) === undefined;
+}
+
 /**
  * The wait before retry number `retry` (0 for the first), in milliseconds: `baseDelayMs`, doubled
  * for each retry before it, at most {@link MAX_RETRY_DELAY_MS} - plus `jitterMs`.
@@ -152,6 +197,22 @@ export interface VaultConnectionSettings {
 export interface VaultConnectionOptions {
   /** Where the secrets engine is mounted, e.g. "transit" or "kv/team-a"; each integration has its own default. */
   readonly mountPath?: string;
+
+  /**
+   * Allows sys, auth and identity as a segment of {@link mountPath} after its first, and of a KV
+   * version 1 secret's path: only for an engine that really is mounted at such a path or holds such
+   * secrets. Off (the default): Vault serves its own APIs at those names, under every namespace, so
+   * a mount path that is really a namespace would reach them. A mount path whose first segment is
+   * sys, auth or identity is refused whatever this says.
+   */
+  readonly allowReservedMountSegments?: boolean;
+
+  /**
+   * Refuses an http address even on loopback, where it is otherwise allowed for a local Vault Agent
+   * or dev server: any process on the host may take that port while Vault isn't listening, and be
+   * sent the token. Off by default.
+   */
+  readonly requireHttps?: boolean;
 
   /**
    * The Vault Enterprise namespace every request is made in, e.g. "team-a/prod"; undefined (the
@@ -188,8 +249,8 @@ export interface VaultConnectionOptions {
    * The agent every https request is sent through, e.g.
    * `new https.Agent({ ca: readFileSync('vault-ca.pem'), rejectUnauthorized: true })` trusting a
    * private CA, or one presenting a client certificate (cert and key). It must set
-   * `rejectUnauthorized: true` and allow only TLS 1.2 or later; it is checked when the integration is
-   * made and again before every request (see checkCallerAgent). Not destroyed by
+   * `rejectUnauthorized: true`, allow only TLS 1.2 or later and have no `checkServerIdentity` of its
+   * own; it is checked when the integration is made and again before every request (see checkCallerAgent). Not destroyed by
    * the integration. Undefined (the default) for the integration's own keep-alive agent: built from
    * {@link tls}, or verifying Vault's certificate and host name against Node's trust store (plus
    * NODE_EXTRA_CA_CERTS). Unused for an http address. Node never follows a redirect, whatever the
@@ -207,7 +268,9 @@ export interface VaultConnectionOptions {
   readonly tls?: VaultTlsOptions;
 }
 
-const CONNECTION_FIELDS: (keyof VaultConnectionOptions)[] = ['mountPath', 'namespace', 'timeoutMs', 'retryCount', 'retryDelayMs', 'agent', 'tls'];
+const CONNECTION_FIELDS: (keyof VaultConnectionOptions)[] = [
+  'mountPath', 'allowReservedMountSegments', 'requireHttps', 'namespace', 'timeoutMs', 'retryCount', 'retryDelayMs', 'agent', 'tls',
+];
 
 /**
  * A copy of `given` holding only its own members, refusing any that is neither a
@@ -251,7 +314,9 @@ export function checkConnectionOptions<T extends VaultConnectionOptions>(
     if (typeof value !== 'number') throw new InvalidArgumentError(`${name} must be a number.`);
   }
   checkTlsOptions(options.agent, options.tls);
+  optionalSwitch(options.requireHttps, 'requireHttps');
   checkConnectionSettings(settings);
+  checkSecretsMountPath(settings.mountPath, optionalSwitch(options.allowReservedMountSegments, 'allowReservedMountSegments'));
   return settings;
 }
 
@@ -276,7 +341,7 @@ export function checkTlsOptions(agent: unknown, tls: unknown): void {
 const MODERN_MIN_VERSIONS = new Set(['TLSv1.2', 'TLSv1.3']);
 const MODERN_PROTOCOL_METHODS = new Set(['TLSv1_2_method', 'TLSv1_2_client_method']);
 
-type AgentTlsOptions = { rejectUnauthorized?: unknown; minVersion?: unknown; secureProtocol?: unknown; secureContext?: unknown };
+type AgentTlsOptions = { rejectUnauthorized?: unknown; minVersion?: unknown; secureProtocol?: unknown; secureContext?: unknown; checkServerIdentity?: unknown };
 
 /**
  * Refuses a caller's agent that doesn't verify Vault's certificate itself, or may allow TLS older
@@ -287,6 +352,9 @@ type AgentTlsOptions = { rejectUnauthorized?: unknown; minVersion?: unknown; sec
  *   NODE_TLS_REJECT_UNAUTHORIZED=0 turns off for the whole process (and with no warning logged);
  *   and the agent's own options outrank a request's, so the integration can't set it per request.
  *   Skipping verification is {@link VaultTlsOptions.insecureSkipVerify}'s, which warns.
+ * - `checkServerIdentity` must be left out (or be Node's own): it replaces the check that the
+ *   certificate names Vault's host, so one that accepts everything would let any certificate a
+ *   trusted CA issued, to anyone, stand for Vault. A name other than the address's is `servername`'s.
  * - The minimum TLS version: the agent's minVersion, or a secureProtocol, must allow only TLS 1.2 or
  *   later. When it sets neither, nor a secure context of its own, Node's default applies, which
  *   --tls-min-v1.0 and --tls-min-v1.1 lower. A secure context the agent brings carries its own
@@ -301,6 +369,10 @@ export function checkCallerAgent(agent: HttpAgent): void {
         + 'on purpose, use tls with insecureSkipVerify instead of an agent.'
       : "The agent doesn't set rejectUnauthorized: true, so whether Vault's certificate is verified would be left to Node's default, which "
         + 'NODE_TLS_REJECT_UNAUTHORIZED=0 turns off for the whole process. Set rejectUnauthorized: true on it.');
+  }
+  if (options.checkServerIdentity !== undefined && options.checkServerIdentity !== tlsDefaults.checkServerIdentity) {
+    throw new InvalidArgumentError("The agent has a checkServerIdentity of its own, which replaces the check that the certificate names Vault's host. "
+      + "Leave it out; if Vault's certificate names another host, set servername on the agent, or serverName in tls.");
   }
   const { secureProtocol } = options;
   if (secureProtocol !== undefined) {

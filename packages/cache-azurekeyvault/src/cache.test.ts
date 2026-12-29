@@ -1,5 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { Agent as HttpsAgent } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { Readable } from 'node:stream';
 import { inspect } from 'node:util';
@@ -964,4 +965,47 @@ describe('the secret capture policy on its own', () => {
     assert.throws(() => new Capture({} as SecretValueSink), TypeError);
     assert.throws(() => captureWithin({ sink: undefined, captured: false } as unknown as Capture, async () => undefined), TypeError);
   });
+});
+
+describe('AzureKeyVaultSecretCache: where its requests may go', () => {
+  it('follows no redirect, even within the vault', async (t) => {
+    const vault = await FakeKeyVault.start(t);
+    vault.set('Item', 's3cret');
+    const requested: string[] = [];
+    const httpClient: HttpClient = {
+      sendRequest: async (request) => {
+        const { pathname } = new URL(request.url);
+        requested.push(pathname);
+        const response = await vault.httpClient.sendRequest(request);
+        if (response.status !== 200 || !pathname.startsWith('/secrets/Other')) return response;
+        return { ...response, status: 302, headers: createHttpHeaders({ location: `${VAULT}/secrets/Item/?api-version=7.5` }) };
+      },
+    };
+    vault.set('Other', 'x');
+    await assert.rejects(read(t, 'Other', { ...vault.clientOptions(), httpClient }), (e: unknown) => (e as { statusCode?: unknown }).statusCode === 302);
+    assert.ok(requested.length > 0 && requested.every((path) => path.startsWith('/secrets/Other')), requested.join());
+  });
+
+  it('refuses options that would follow one, allow http or not verify certificates', async (t) => {
+    const saved = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    const cases: [Record<string, unknown>, RegExp][] = [
+      [{ redirectOptions: { maxRetries: 5 } }, /redirectOptions/], [{ allowInsecureConnection: true }, /allowInsecureConnection/],
+      [{ allowInsecureConnection: 'yes' }, /allowInsecureConnection/], [{ agent: new HttpsAgent({ rejectUnauthorized: false }) }, /rejectUnauthorized: false/],
+      [{ agent: new HttpsAgent({ checkServerIdentity: () => undefined }) }, /checkServerIdentity/],
+    ];
+    for (const [clientOptions, why] of cases) {
+      await assert.rejects(read(t, 'Item', clientOptions), (e: unknown) => e instanceof InvalidArgumentError && why.test(e.message), String(why));
+    }
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+    try {
+      await assert.rejects(read(t, 'Item', {}), (e: unknown) => e instanceof InvalidArgumentError && /NODE_TLS_REJECT_UNAUTHORIZED=0/.test(e.message));
+    } finally {
+      if (saved === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+      else process.env.NODE_TLS_REJECT_UNAUTHORIZED = saved;
+    }
+  });
+
+  async function read(_t: TestContext, name: string, clientOptions: object): Promise<void> {
+    await new AzureKeyVaultSecretCache(VAULT, credential(), newRing(), undefined, { clientOptions }).decrypt(name, new Uint8Array(16));
+  }
 });

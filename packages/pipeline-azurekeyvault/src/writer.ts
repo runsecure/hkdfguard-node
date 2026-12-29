@@ -1,7 +1,7 @@
 import { SecretClient, type SecretClientOptions } from '@azure/keyvault-secrets';
 import { HkdfGuardError, InvalidArgumentError, wipe, type PipelineDataProtector } from '@runsecure/hkdfguard-abstractions';
-import { JsonReader, JsonToken, MalformedJsonError } from '@runsecure/hkdfguard-abstractions/internal';
-import { InvalidSecretDataError, SecretPipelineWriter, type SecretRequest } from '@runsecure/hkdfguard-pipeline';
+import { JsonReader, JsonToken, MalformedJsonError, ownOptions, unverifiedTlsReason } from '@runsecure/hkdfguard-abstractions/internal';
+import { InvalidSecretDataError, SecretPipelineWriter, type SecretPipelineWriterOptions, type SecretRequest } from '@runsecure/hkdfguard-pipeline';
 import { Capture, captureWithin, secretCapturePolicy } from './capture.js';
 
 /**
@@ -11,13 +11,15 @@ import { Capture, captureWithin, secretCapturePolicy } from './capture.js';
 export type KeyVaultCredential = ConstructorParameters<typeof SecretClient>[1];
 
 /** The options of an {@link AzureKeyVaultSecretPipelineWriter}. */
-export interface AzureKeyVaultSecretPipelineWriterOptions {
+export interface AzureKeyVaultSecretPipelineWriterOptions extends SecretPipelineWriterOptions {
   /**
    * Options for the writer's SecretClient - `serviceVersion`, `retryOptions`, `httpClient`,
    * `additionalPolicies`, proxy and telemetry options; copied, so the caller's object (and its
    * `additionalPolicies` array) is left as it is. The capture policy is added after the caller's
    * per-retry policies. Options that would replace the pipeline the policy is in, or the vault URL,
-   * are refused: `pipeline`, `endpoint` and `baseUrl`; so is `disableChallengeResourceVerification` set to true.
+   * are refused: `pipeline`, `endpoint` and `baseUrl`; so are `redirectOptions` (no redirect is followed),
+   * `disableChallengeResourceVerification` or `allowInsecureConnection` set to true, and an `agent`
+   * that doesn't verify certificates.
    */
   readonly clientOptions?: SecretClientOptions;
 }
@@ -28,6 +30,7 @@ const REFUSED_OPTIONS: Readonly<Record<string, string>> = {
   pipeline: 'it replaces the pipeline, the capture policy with it',
   endpoint: 'the writer passes the vault URL itself',
   baseUrl: 'the writer passes the vault URL itself',
+  redirectOptions: 'no redirect is followed, which would carry the bearer token elsewhere',
 };
 
 const SECRET_NAME = /^[A-Za-z0-9-]+$/;
@@ -86,13 +89,14 @@ export class AzureKeyVaultSecretPipelineWriter extends SecretPipelineWriter {
     vaultUrl: string, credential: KeyVaultCredential, protector: PipelineDataProtector, secretNames: readonly string[],
     options: AzureKeyVaultSecretPipelineWriterOptions = {},
   ) {
-    super(protector, secretNames, AzureKeyVaultSecretPipelineWriter.isValidSecretName);
+    if (typeof options !== 'object' || options === null) throw new TypeError('AzureKeyVaultSecretPipelineWriter options must be an object.');
+    options = ownOptions(options, ['clientOptions', 'allowPartial'], 'AzureKeyVaultSecretPipelineWriterOptions');
+    super(protector, secretNames, AzureKeyVaultSecretPipelineWriter.isValidSecretName, undefined, { allowPartial: options.allowPartial });
     if (typeof vaultUrl !== 'string') throw new TypeError('vaultUrl must be a string.');
     checkVaultUrl(vaultUrl);
     if (typeof credential !== 'object' || credential === null || typeof credential.getToken !== 'function') {
       throw new TypeError('credential must be an Azure TokenCredential (from @azure/identity, for example).');
     }
-    if (typeof options !== 'object' || options === null) throw new TypeError('AzureKeyVaultSecretPipelineWriter options must be an object.');
     this.#client = new SecretClient(vaultUrl, credential, clientOptionsWithCapture(options.clientOptions ?? {}));
   }
 
@@ -234,9 +238,19 @@ function clientOptionsWithCapture(clientOptions: SecretClientOptions): SecretCli
     throw new InvalidArgumentError('clientOptions must not set disableChallengeResourceVerification: without that check, a vault URL that '
       + 'isn\'t Key Vault\'s would be sent the bearer token.');
   }
+  const { allowInsecureConnection, agent } = clientOptions as { allowInsecureConnection?: unknown; agent?: unknown };
+  if (allowInsecureConnection !== undefined && allowInsecureConnection !== false) {
+    throw new InvalidArgumentError('clientOptions must not set allowInsecureConnection: the bearer token and the secrets travel only over https.');
+  }
+  // An httpClient of the caller's makes its own connections, which can't be seen here.
+  const unverified = clientOptions.httpClient === undefined || agent !== undefined ? unverifiedTlsReason(agent) : undefined;
+  if (unverified !== undefined) {
+    throw new InvalidArgumentError(`clientOptions must verify Key Vault's certificate; it isn't verified, because ${unverified}.`);
+  }
   const additional = clientOptions.additionalPolicies ?? [];
   if (!Array.isArray(additional)) throw new TypeError('clientOptions.additionalPolicies must be an array.');
-  return { ...clientOptions, additionalPolicies: [...additional, { policy: secretCapturePolicy, position: 'perRetry' }] };
+  // The SDK follows a redirect within the vault's origin by default. Key Vault sends none.
+  return { ...clientOptions, ...{ redirectOptions: { maxRetries: 0 } }, additionalPolicies: [...additional, { policy: secretCapturePolicy, position: 'perRetry' }] };
 }
 
 // The SDK's RestError (@azure/core-rest-pipeline), recognized by name as the SDK's own isRestError

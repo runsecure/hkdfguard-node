@@ -9,9 +9,9 @@ import {
   ClosedError, HkdfGuardError, InvalidArgumentError, wipe,
   type PipelineDataProtector, type SecretPipelineWriter as SecretPipelineWriterContract, type WriteProtectedSecretFilesOptions,
 } from '@runsecure/hkdfguard-abstractions';
-import { isWritable, JsonReader, JsonToken, MalformedJsonError, writeChunks } from '@runsecure/hkdfguard-abstractions/internal';
+import { isWritable, JsonReader, JsonToken, MalformedJsonError, optionalSwitch, ownOptions, writeChunks } from '@runsecure/hkdfguard-abstractions/internal';
 import { FilePerSecretCache, InvalidSecretDataError } from '@runsecure/hkdfguard-cache';
-import { preparePrivateWindowsFolder } from '@runsecure/hkdfguard-securefile/internal';
+import { preparePrivateWindowsFolder, unixAclWriters } from '@runsecure/hkdfguard-securefile/internal';
 import { SecretsNotFoundError } from './errors.js';
 import { tarArchive } from './tar.js';
 
@@ -23,6 +23,17 @@ export interface SecretRequest {
   readonly key: string | undefined;
   /** The file it is written as, and the name its value is bound to. */
   readonly fileName: string;
+}
+
+/** The options every {@link SecretPipelineWriter} takes. */
+export interface SecretPipelineWriterOptions {
+  /**
+   * Whether what a pull kept may be written although it found some of the secrets named missing.
+   * False, the default: every write is then refused until a pull finds them all, so a pipeline that
+   * goes on after the pull's SecretsNotFoundError doesn't deliver a set a host would run with some
+   * secrets missing from.
+   */
+  readonly allowPartial?: boolean;
 }
 
 const KEY_SEPARATOR = '#';
@@ -95,7 +106,10 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
   // refused when the writer is created, so matching them exactly is matching them as a filesystem
   // that ignores case does.
   readonly #protectedSecrets = new Map<string, string>();
+  readonly #allowPartial: boolean;
   #pulled = false;
+  // How many of the secrets named the last pull found no value for.
+  #missing = 0;
   #pulling = false;
   #closed = false;
 
@@ -106,14 +120,17 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
    * @param isValidSecretName whether the store can hold a secret by a name, before any '#'
    * @param defaultKey the key a name without one reads, for a store whose secrets are all sets of
    *   keys (HashiCorp Vault's KV); undefined when such a name reads the secret's whole value
+   * @param options whether an incomplete set may be written
    * @throws TypeError protector, secretNames or isValidSecretName is missing, or secretNames isn't an array
    * @throws InvalidArgumentError secretNames is empty, or holds something that isn't a string, a name
    *   the store can't hold (with a key), one another name could make the same file name as (rules 1-4
    *   above), one whose file name isn't one FilePerSecretCache can read, or two with the same file
-   *   name, in any case; or defaultKey is empty or holds '#'
+   *   name, in any case; defaultKey is empty or holds '#'; or options isn't a plain object, has an
+   *   unknown member, or its allowPartial isn't a boolean
    */
   protected constructor(
     protector: PipelineDataProtector, secretNames: readonly string[], isValidSecretName: (name: string) => boolean, defaultKey?: string,
+    options: SecretPipelineWriterOptions = {},
   ) {
     if (protector === undefined || protector === null) throw new TypeError('protector must not be undefined.');
     if (!Array.isArray(secretNames)) throw new TypeError('secretNames must be an array of secret names.');
@@ -123,6 +140,7 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
     }
 
     this.#protector = protector;
+    this.#allowPartial = optionalSwitch(ownOptions(options, ['allowPartial'], 'SecretPipelineWriterOptions').allowPartial, 'allowPartial');
     this.#addRequests(secretNames, isValidSecretName, defaultKey);
   }
 
@@ -148,7 +166,8 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
    * before any missing one is reported.
    * @param signal cancels the reads: passed to the store's client
    * @throws SecretsNotFoundError (rejecting) a secret doesn't exist, or has no such key, or its value
-   *   there is empty or isn't a value; every other secret is kept
+   *   there is empty or isn't a value; every other secret is kept, but written only by a writer made
+   *   with {@link SecretPipelineWriterOptions.allowPartial}
    * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) another pull is running
    * @throws ClosedError (rejecting) the writer has been closed
    *
@@ -159,6 +178,7 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
     if (this.#pulling) throw new HkdfGuardError('ERR_HKDFGUARD_INVALID_STATE', 'A pull is already running: wait for it to finish.');
     this.#protectedSecrets.clear();
     this.#pulled = false;
+    this.#missing = 0;
     this.#pulling = true;
     try {
       const pulled = new Map<string, string>();
@@ -176,6 +196,7 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
       this.#pulled = true;
 
       const missing = [...this.#requests.values()].flat().filter((r) => !pulled.has(r.fileName)).map((r) => r.secretName);
+      this.#missing = missing.length;
       if (missing.length > 0) throw new SecretsNotFoundError(missing);
     } finally {
       this.#pulling = false;
@@ -202,7 +223,9 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
    * created mode 0644 and the folder 0755, as the tar archive's entries are, and never wider
    * whatever the umask (Windows ignores the modes: the files inherit the folder's access list). A
    * folder that is itself a symbolic link is refused, and on Linux and macOS so is one another
-   * account owns (root aside), or its group or every account can write. The folders
+   * account owns (root aside), or its group or every account can write, or whose access control list
+   * lets anyone but this account and root change it (read by @runsecure/hkdfguard-securefile's native
+   * add-on, which must be built). The folders
    * above it are held to the same rule, but for a sticky one root owns, such as /tmp, and walked
    * from the root down: a symbolic
    * link among them must belong to root or this account, and the folders it leads to are checked too.
@@ -222,7 +245,8 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
    *   replaceExisting isn't a boolean
    * @throws InvalidArgumentError (rejecting) folderPath is empty, names a symbolic link or something that isn't a folder,
    *   or someone other than this user and administrators could change it or a folder above it
-   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed
+   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed or the last found secrets
+   *   missing (see {@link SecretPipelineWriterOptions.allowPartial})
    * @throws Error (rejecting; code EEXIST) replaceExisting is false and a file is already there:
    *   nothing was written if it was there before the call, and nothing more once it appeared
    */
@@ -273,7 +297,8 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
    * @throws TypeError (rejecting) filePath isn't a string
    * @throws InvalidArgumentError (rejecting) filePath is empty, or its folder is one
    *   {@link writeProtectedSecretFiles} would refuse
-   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed
+   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed or the last found secrets
+   *   missing (see {@link SecretPipelineWriterOptions.allowPartial})
    */
   async writeJsonSecrets(filePath: string): Promise<void> {
     if (typeof filePath !== 'string') throw new TypeError('filePath must be a string.');
@@ -305,7 +330,8 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
    * @param destination where to write the archive: a process's standard input
    * @param signal cancels the write: the destination, which may hold part of an archive, is destroyed
    * @throws TypeError (rejecting) destination isn't a Writable
-   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed, or
+   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed or the last found secrets
+   *   missing (see {@link SecretPipelineWriterOptions.allowPartial}), or
    *   destination has already ended or been destroyed
    *
    * A failed write rejects with the stream's error.
@@ -327,7 +353,8 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
    * @param destination where to write the JSON: a process's standard input
    * @param signal cancels the write
    * @throws TypeError (rejecting) destination isn't a Writable
-   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed, or
+   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed or the last found secrets
+   *   missing (see {@link SecretPipelineWriterOptions.allowPartial}), or
    *   destination has already ended or been destroyed
    *
    * A failed write rejects with the stream's error.
@@ -357,6 +384,11 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
 
   #requirePulled(): void {
     if (!this.#pulled) throw new HkdfGuardError('ERR_HKDFGUARD_INVALID_STATE', 'No secrets have been pulled: call pullSecrets first.');
+    if (this.#missing > 0 && !this.#allowPartial) {
+      throw new HkdfGuardError('ERR_HKDFGUARD_INVALID_STATE', `The last pull found no value for ${this.#missing} of the secrets named, so the set is `
+        + "incomplete and isn't written: a host would run with some secrets missing. Fix the store and pull again, or make the writer with allowPartial: "
+        + 'true if they really are optional.');
+    }
   }
 
   /** Releases the writer's connection to the store ({@link closeStore}). Safe to call more than once. */
@@ -550,7 +582,8 @@ function asciiLower(s: string): string {
 // the files go only where the path itself says, never where a link someone planted points.
 //
 // On Linux and macOS it also refuses a folder another account owns (root aside), or that another
-// account's group or every account can write - one made in advance under a shared
+// account's group or every account can write, or whose access control list lets another account
+// change it, which the mode bits don't show - one made in advance under a shared
 // temporary folder, say - since whoever holds it could remove or replace each file as it lands. The
 // folders above it are held to the same rule, but for a sticky one root owns (/tmp), where nobody else
 // can rename what this account owns: whoever could write one of them could rename the folder away and
@@ -582,7 +615,7 @@ async function prepareFolder(folder: string): Promise<void> {
   // The names still to walk, in order: the path's own, with a link's target put in its place when
   // one is met. `last` marks the folder's own name, which mustn't be a link.
   const pending = namesOf(full.slice(root.length)).map((name, index, all) => ({ name, last: index === all.length - 1, ofPath: true }));
-  checkFolderStatus(root, await lstat(root), account);
+  checkFolderStatus(root, root, await lstat(root), account);
   // `real` is where the walk is: every folder in it checked, none a link. `spelled` is the path as
   // given, up to the last of its own names walked: messages name that, or for a name from a link's
   // target, where the walk is.
@@ -618,14 +651,14 @@ async function prepareFolder(folder: string): Promise<void> {
       const target = await readlink(path);
       if (isAbsolute(target)) {
         real = parse(target).root;
-        checkFolderStatus(real, await lstat(real), account);
+        checkFolderStatus(real, real, await lstat(real), account);
       }
       const targetNames = namesOf(isAbsolute(target) ? target.slice(parse(target).root.length) : target);
       pending.unshift(...targetNames.map((targetName) => ({ name: targetName, last: false, ofPath: false })));
       continue;
     }
     if (!status.isDirectory()) throw new InvalidArgumentError(`'${last ? folder : given}' isn't a folder.`);
-    checkFolderStatus(given, status, account, last);
+    checkFolderStatus(given, path, status, account, last);
     real = path;
   }
 }
@@ -646,10 +679,18 @@ async function lstatIfAny(path: string): Promise<Stats | undefined> {
   }
 }
 
-function checkFolderStatus(folder: string, status: Stats, account: number, last = false): void {
+// `folder` is how messages name the folder at `path`, which has no link on it.
+function checkFolderStatus(folder: string, path: string, status: Stats, account: number, last = false): void {
   if (status.uid !== account && status.uid !== 0) {
     throw new InvalidArgumentError(`'${folder}' belongs to another account (user id ${status.uid}), which could replace what is written there: `
       + 'secrets are written only to a folder this account or root owns, under folders that are too.');
+  }
+  // What the folder's list lets others do to files made in it counts too, but only for the folder written to.
+  const writer = unixAclWriters(path, last).find((each) => each.kind !== 'user' || (each.id !== account && each.id !== 0));
+  if (writer !== undefined) {
+    const who = writer.kind === 'unknown' ? 'a principal that resolves to no user or group' : `${writer.kind === 'user' ? 'user' : 'group'} id ${writer.id}`;
+    throw new InvalidArgumentError(`'${folder}' has an access control list letting ${who} change it or what is in it (${writer.rights}): `
+      + "secrets are written only to a folder whose list doesn't (chmod -N on macOS, setfacl -b on Linux).");
   }
   // A sticky folder (/tmp) lets an account remove or rename only its own files, so one root owns is
   // accepted above the folder written to - never as that folder, where another account could put a

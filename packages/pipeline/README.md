@@ -13,8 +13,9 @@ its file name, keeps only the ciphertext, and writes one file per secret - the f
   another name could make (see [Name the secrets](#name-the-secrets)), encrypts every value
   bound to its file name, and writes the files (UTF-8, no BOM, replacing only its own; each written
   whole to a temporary name and renamed into place, mode 0644 in a 0755 folder, so a link planted at
-  a secret's path is replaced rather than written through, and a folder that is a link - or, on Linux and
-  macOS, another account's or writable by everyone - refused; the folders above it are yours to protect) - or one
+  a secret's path is replaced rather than written through, and a folder that is a link, or that another
+  account could change, refused: on Linux and macOS by its owner, mode or access control list, which
+  `@runsecure/hkdfguard-securefile`'s native add-on reads, so it must be built) - or one
   JSON file of them all (`writeJsonSecrets`, the file `JsonSecretsFileReadOnlyCache` reads), or
   either to a `Writable` such as an `ssh` child's stdin: `writeProtectedSecretFilesTo` (a PAX tar
   archive of the files, mode 0644, for `tar -x --no-same-owner -f -`) and `writeJsonSecretsTo`. A
@@ -23,7 +24,9 @@ its file name, keeps only the ciphertext, and writes one file per secret - the f
 - `PinnedBody`: reads a response body that holds a secret into a buffer of the library's own, each
   chunk zeroed once copied.
 - `SecretsNotFoundError` (`ERR_HKDFGUARD_SECRETS_NOT_FOUND`): a pull found no value for some
-  secrets - every one is named, and the rest are kept. `InvalidSecretDataError`: a value that isn't
+  secrets - every one is named. The rest are kept, but every write is refused
+  (`ERR_HKDFGUARD_INVALID_STATE`) until a pull finds them all, unless the writer was made with
+  `allowPartial: true` (`SecretPipelineWriterOptions`), for secrets that really are optional. `InvalidSecretDataError`: a value that isn't
   UTF-8 text, a response that isn't the store's JSON, or a JSON object holding a key twice.
 
 ## Name the secrets
@@ -77,7 +80,7 @@ import type { SecretPipelineWriter } from '@runsecure/hkdfguard-abstractions';
 // Any store's writer, created with the secret names and a PipelineDataProtector.
 export async function provision(writer: SecretPipelineWriter, folder: string): Promise<void> {
   try {
-    await writer.pullSecrets(); // rejects with SecretsNotFoundError if any is missing; the rest are kept
+    await writer.pullSecrets(); // rejects with SecretsNotFoundError if any is missing, and nothing can then be written
     await writer.writeProtectedSecretFiles(folder); // one file per secret, for FilePerSecretCache
     // or: await writer.writeJsonSecrets(`${folder}/secrets.json`); // one JSON file, for JsonSecretsFileReadOnlyCache
   } finally {

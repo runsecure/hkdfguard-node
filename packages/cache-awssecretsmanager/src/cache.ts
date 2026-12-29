@@ -54,6 +54,10 @@ export interface GetSecretValueClient {
  * decryption, socket reads) - and a request handler the application supplies that buffers the body
  * before handing it over.
  *
+ * A client that would carry the secret unprotected is refused before anything is sent, with
+ * InvalidArgumentError: an http endpoint anywhere but on loopback, or an https agent (or
+ * NODE_TLS_REJECT_UNAUTHORIZED=0) that turns certificate verification off.
+ *
  * The client is the application's: it creates it (credentials, region, retries, timeouts), keeps it
  * for as long as anything uses this cache, and destroys it. This cache never destroys it, and
  * changes nothing on it. A lookup's `signal` is passed to the SDK, which aborts the request; the
@@ -99,7 +103,7 @@ export class AwsSecretsManagerSecretCache extends RemoteSecretCache {
     // The value reaches the sink through the command's capture; the output holds it as "", so it isn't read here.
     const command = new GetSecretValueCommand({ SecretId: name });
     const capture = new SecretCapture(sink, signal);
-    capture.attachTo(command);
+    capture.attachTo(command, this.#client);
 
     let output: unknown;
     try {

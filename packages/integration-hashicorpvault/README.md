@@ -49,7 +49,9 @@ after changing `generator.json`, or after pulling a newer `openapi.json` from Va
   Also `serverName` (`VAULT_TLS_SERVER_NAME`) and `insecureSkipVerify` (`VAULT_SKIP_VERIFY`, for
   development only, and taken from the environment only with `fromEnvironment`'s
   `allowInsecureFromEnvironment`; each time it takes effect the process is warned, code
-  `HKDFGUARD_VAULT_TLS_UNVERIFIED`). Read once, into one TLS secure context every connection
+  `HKDFGUARD_VAULT_TLS_UNVERIFIED`). The environment's CA variables (`VAULT_CACERT`, `VAULT_CAPATH`,
+  `VAULT_CACERT_BYTES`) are taken only with `allowCaFromEnvironment`, and warned of with the code
+  `HKDFGUARD_VAULT_CA_FROM_ENVIRONMENT`. PEM in memory is at most 1 MiB. Read once, into one TLS secure context every connection
   shares; refused together with an `agent` of your own. Every file is read through
   `readTrustedFile` (`securefile`) and refused unless only administrators and `fileTrust` (a
   `KeyFileTrust`, administrators only by default) could have written it: whoever could replace the
@@ -62,7 +64,11 @@ after changing `generator.json`, or after pulling a newer `openapi.json` from Va
 - **`VaultConnectionOptions`**: the mount, namespace, timeout, retries, agent and TLS the KV secret
   cache's and the pipeline writer's options extend, checked by one `checkConnectionOptions`,
   with one set of limits (`MIN_RETRY_COUNT`, `MAX_RETRY_COUNT`, `MAX_RETRY_DELAY_MS`,
-  `MAX_TIMEOUT_MS`) and defaults (`DEFAULT_TIMEOUT_MS`, `DEFAULT_RETRY_DELAY_MS`).
+  `MAX_TIMEOUT_MS`) and defaults (`DEFAULT_TIMEOUT_MS`, `DEFAULT_RETRY_DELAY_MS`). `requireHttps`
+  refuses http on loopback too. A mount path whose first segment is `sys`, `auth` or `identity`
+  (in any case) is refused; so is one with such a segment further on, and a KV version 1 secret
+  path with one, unless `allowReservedMountSegments` is set, since Vault could route the
+  request to its own API. `VaultClient`'s secrets methods take the same setting per request.
 - **The address, path and token checks** (`apiBase`, which `VaultClient` uses too), and the runner the
   integrations make their requests with: `VaultConnector` (the agent, from the caller, built from
   `VaultTlsOptions` or its own: `httpsAgentFor`, which `VaultClient` uses too), `vaultHeaders`,

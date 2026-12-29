@@ -157,7 +157,7 @@ secretPipelineWriterContract('GoogleSecretManagerSecretPipelineWriter over a fak
     const { google, client } = await startFake(t);
     return {
       // No key ring anywhere: the only key is the protector's.
-      createWriter: (protector, secretNames) => new GoogleSecretManagerSecretPipelineWriter(client, PROJECT_ID, protector, secretNames),
+      createWriter: (protector, secretNames, options) => new GoogleSecretManagerSecretPipelineWriter(client, PROJECT_ID, protector, secretNames, options),
       setText: (name, text) => google.set(name, text),
       setKeys: (name, json) => google.set(name, json),
       failReads: () => {

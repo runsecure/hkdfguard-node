@@ -35,6 +35,12 @@ try {
 
 See the module documentation (`src/index.ts`) for names, errors and who owns the client.
 
+A pull that finds secrets missing rejects with `SecretsNotFoundError`, and nothing can be written until
+one finds them all, unless the writer's last argument, its options, is `{ allowPartial: true }`.
+
+A request to an `http` endpoint other than loopback, or through an `https.Agent` that doesn't verify
+the server's certificate, is refused before it is sent.
+
 Secret names follow the pipeline's naming rules: a name that holds `__`, has `_` beside `/` or `#`,
 has an empty part, or has `/` or `#` in its key is refused. Where several runs or writers share a
 folder, pass `{ replaceExisting: false }` to `writeProtectedSecretFiles` so none replaces another's

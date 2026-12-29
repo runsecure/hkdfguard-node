@@ -1,5 +1,6 @@
 import { SecretClient, type SecretClientOptions } from '@azure/keyvault-secrets';
 import { HkdfGuardError, InvalidArgumentError, type KeyRing } from '@runsecure/hkdfguard-abstractions';
+import { unverifiedTlsReason } from '@runsecure/hkdfguard-abstractions/internal';
 import { InvalidSecretDataError, RemoteSecretCache, SecretNameMatching, type RemoteSecretCacheOptions, type SecretValueSink } from '@runsecure/hkdfguard-cache';
 import type { Logger } from '@runsecure/hkdfguard-diagnostics';
 import { Capture, captureWithin, secretCapturePolicy } from './capture.js';
@@ -18,7 +19,9 @@ export interface AzureKeyVaultSecretCacheOptions extends RemoteSecretCacheOption
    * (and its `additionalPolicies` array) is left as it is. The capture policy is added after the
    * application's per-retry policies, so every policy of the application's sees only redacted bodies.
    * Options that would replace the pipeline the policy is in, or the vault URL, are refused:
-   * `pipeline`, `endpoint` and `baseUrl`; so is `disableChallengeResourceVerification` set to true.
+   * `pipeline`, `endpoint` and `baseUrl`; so are `redirectOptions` (no redirect is followed),
+   * `disableChallengeResourceVerification` or `allowInsecureConnection` set to true, and an `agent`
+   * that doesn't verify certificates.
    */
   readonly clientOptions?: SecretClientOptions;
 }
@@ -29,6 +32,7 @@ const REFUSED_OPTIONS: Readonly<Record<string, string>> = {
   pipeline: 'it replaces the pipeline, the capture policy with it',
   endpoint: 'the cache passes the vault URL itself',
   baseUrl: 'the cache passes the vault URL itself',
+  redirectOptions: 'no redirect is followed, which would carry the bearer token elsewhere',
 };
 
 const SECRET_NAME = /^[A-Za-z0-9-]+$/;
@@ -166,9 +170,19 @@ function clientOptionsWithCapture(clientOptions: SecretClientOptions): SecretCli
     throw new InvalidArgumentError('clientOptions must not set disableChallengeResourceVerification: without that check, a vault URL that '
       + 'isn\'t Key Vault\'s would be sent the bearer token.');
   }
+  const { allowInsecureConnection, agent } = clientOptions as { allowInsecureConnection?: unknown; agent?: unknown };
+  if (allowInsecureConnection !== undefined && allowInsecureConnection !== false) {
+    throw new InvalidArgumentError('clientOptions must not set allowInsecureConnection: the bearer token and the secrets travel only over https.');
+  }
+  // An httpClient of the caller's makes its own connections, which can't be seen here.
+  const unverified = clientOptions.httpClient === undefined || agent !== undefined ? unverifiedTlsReason(agent) : undefined;
+  if (unverified !== undefined) {
+    throw new InvalidArgumentError(`clientOptions must verify Key Vault's certificate; it isn't verified, because ${unverified}.`);
+  }
   const additional = clientOptions.additionalPolicies ?? [];
   if (!Array.isArray(additional)) throw new TypeError('clientOptions.additionalPolicies must be an array.');
-  return { ...clientOptions, additionalPolicies: [...additional, { policy: secretCapturePolicy, position: 'perRetry' }] };
+  // The SDK follows a redirect within the vault's origin by default. Key Vault sends none.
+  return { ...clientOptions, ...{ redirectOptions: { maxRetries: 0 } }, additionalPolicies: [...additional, { policy: secretCapturePolicy, position: 'perRetry' }] };
 }
 
 // The SDK's RestError (@azure/core-rest-pipeline), recognized by name as the SDK's own isRestError

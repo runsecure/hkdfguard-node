@@ -105,6 +105,10 @@ try {
 Every pipeline run makes a new DEK. No public API gives the protector one from outside, so no DEK
 is ever shared by two runs.
 
+If the store has no value for one of the names, `pullSecrets` rejects with a `SecretsNotFoundError`
+naming every one, and nothing can be written until a pull finds them all. Pass
+`{ allowPartial: true }` as the writer's options only if the host can run without them.
+
 ### Name the secrets
 
 Each name is the store's name for a secret, with `#key` after it to read one key of a JSON

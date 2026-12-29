@@ -197,6 +197,11 @@ describe('KeyRing', () => {
         assert.equal(ring.tryGet(1), key);
         const protector = ring.createProtector('telemetry');
         assert.equal(unprotect(protector, protector.encrypt('value')), 'value');
+        // Half of a surrogate pair has no UTF-8: it would come back as another character.
+        for (const text of ['s3cret\ud800', '\udc00s3cret']) {
+          assert.throws(() => protector.encrypt(text), (e: unknown) => e instanceof InvalidArgumentError && !e.message.includes('s3cret'));
+        }
+        assert.equal(unprotect(protector, protector.encrypt('\ud83d\ude00')), '\ud83d\ude00');
         assert.throws(() => ring.add(1, newKey().key), DuplicateVersionError);
         assert.throws(() => ring.get(2), KeyNotFoundError);
       } finally {

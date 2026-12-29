@@ -1,4 +1,5 @@
 import type { VaultConnectionOptions } from '@runsecure/hkdfguard-integration-hashicorpvault';
+import type { SecretPipelineWriterOptions } from '@runsecure/hkdfguard-pipeline';
 
 /** The version of a KV secrets engine, which decides its read path and response shape. */
 export const VaultKvVersion = {
@@ -23,7 +24,7 @@ export type VaultKvVersion = (typeof VaultKvVersion)[keyof typeof VaultKvVersion
  * For mutual TLS give `tls` a PEM certificate and key: a password-protected PKCS#12 key store's
  * password is protected by a key ring, which a pipeline doesn't have yet.
  */
-export interface HashiCorpVaultPipelineOptions extends VaultConnectionOptions {
+export interface HashiCorpVaultPipelineOptions extends VaultConnectionOptions, SecretPipelineWriterOptions {
   /** The engine's version. Default {@link VaultKvVersion.v2}. */
   readonly kvVersion?: VaultKvVersion;
 

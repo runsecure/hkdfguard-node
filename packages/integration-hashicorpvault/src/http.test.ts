@@ -13,6 +13,7 @@ import {
   type VaultConnectionOptions,
 } from './connection.js';
 import { VaultRequestError } from './errors.js';
+import { withPollution } from './fake-vault.test-support.js';
 import {
   checkProtectedToken, chunksOf, copyTokenWithin, decryptToken, getTokenWithin, httpsAgentFor, isTransient, markTransient, putProtectedToken, putToken, runWithin, sendAttempt,
   vaultHeaders, VaultConnector, withRetries,
@@ -442,5 +443,31 @@ describe('agents and tokens', () => {
   it('takes a non-empty string as a protected token, and nothing else', () => {
     assert.equal(checkProtectedToken('protected'), 'protected');
     for (const token of ['', undefined, null, 42, {}]) assert.throws(() => checkProtectedToken(token), invalidToken);
+  });
+});
+
+describe('what an integration may reach', () => {
+  it('refuses http on loopback too with requireHttps', () => {
+    assert.throws(() => apiBase('http://127.0.0.1:8200', 'a token', { requireHttps: true }), /requireHttps is set/);
+    assert.equal(apiBase('https://127.0.0.1:8200', 'a token', { requireHttps: true }).https, true);
+    assert.throws(() => checkConnectionOptions({ requireHttps: 1 as never }, 'secret'), InvalidArgumentError);
+  });
+
+  it("refuses a mount path that reaches Vault's own API", () => {
+    for (const mountPath of ['sys', 'Auth', 'identity/x', 'admin/sys', 'a/b/AUTH/c']) {
+      assert.throws(() => checkConnectionOptions({ mountPath }, 'secret'), /Vault's own API/, mountPath);
+    }
+    for (const mountPath of ['system', 'kv/authn', 'transit']) assert.equal(checkConnectionOptions({ mountPath }, 'secret').mountPath, mountPath);
+    assert.equal(checkConnectionOptions({ mountPath: 'team/sys', allowReservedMountSegments: true }, 'secret').mountPath, 'team/sys');
+    assert.throws(() => checkConnectionOptions({ mountPath: 'sys/team', allowReservedMountSegments: true }, 'secret'), /Vault's own API/);
+  });
+
+  it('connects where it was told, whatever a polluted Object.prototype holds', async () => {
+    const connector = await startServer((request, response) => response.end(request.url));
+    for (const pollution of [{ socketPath: '/nonexistent/hkdfguard.sock' }, { host: '127.0.0.2' }, { lookup: () => assert.fail('ran') }]) {
+      const body = await withPollution(pollution, () => sendAttempt(() => connector.request('GET', '/v1/a', vaultHeaders(undefined)), undefined, bodyOf, 5_000,
+        undefined, 'timed out'));
+      assert.equal(body, '/v1/a');
+    }
   });
 });

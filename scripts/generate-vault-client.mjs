@@ -47,11 +47,11 @@ const KNOWN_TAGS = new Map([
 ]);
 
 // Names generated code uses itself, so a parameter can't take them.
-const RESERVED_PARAMETER_NAMES = new Set(['options', 'request', 'requestPath', 'query', 'sender']);
+const RESERVED_PARAMETER_NAMES = new Set(['options', 'request', 'requestPath', 'query', 'sender', 'own', 'extra']);
 // VaultRequestOptions' own members, so an optional query parameter - one of the options too - can't take them.
 const RESERVED_OPTION_NAMES = new Set([
   'token', 'namespace', 'mfaCredentials', 'responseWrappingTtlMs', 'customHeaders', 'requestCallbacks', 'responseCallbacks', 'mountPath',
-  'queryParameters', 'replicationForwardingMode', 'signal',
+  'allowReservedMountSegments', 'queryParameters', 'replicationForwardingMode', 'signal',
 ]);
 // Words an identifier can't be, in strict-mode TypeScript.
 const KEYWORDS = new Set([
@@ -414,7 +414,10 @@ function apiFile(spec, tag, operations) {
   if (body.includes('escapePathSegment(')) helpers.push('escapePathSegment');
   if (body.includes('escapeSingleSegment(')) helpers.push('escapeSingleSegment');
   if (body.includes('formatQueryValue(')) helpers.push('formatQueryValue');
-  if (body.includes('mountPathOr(')) helpers.push('mountPathOr');
+  if (body.includes('escapeSecretPath(')) helpers.push('escapeSecretPath');
+  if (/\bmountPathOr\(/.test(body)) helpers.push('mountPathOr');
+  if (body.includes('secretsMountPathOr(')) helpers.push('secretsMountPathOr');
+  if (body.includes('splitRequestOptions(')) helpers.push('splitRequestOptions');
   code += importNames('../sender.js', helpers.sort((a, b) => compare(a.replace('type ', ''), b.replace('type ', ''))));
   if (schemas.size > 0) code += importNames('./schema.js', [...schemas].sort(compare));
   code += '\n' + jsdoc(`${doc(tagSummary(tag))} Reached through \`VaultClient.${camel(tag)}\`.`, '');
@@ -512,14 +515,17 @@ function method(operation, schemas) {
   let text = jsdoc(`${summaryDoc}\n\n${remarks}\n\n${parameterDocs.join('\n')}`, '  ');
   text += def(`  async ${methodName(operation)}`, signature, `Promise<VaultResponse<${responseType}> | undefined>`);
   if (requestType !== undefined) text += "    if (request === undefined || request === null) throw new TypeError('request must not be undefined.');\n";
-  text += assignment('const requestPath', pathExpression(operation, mount, paths));
-  text += `    const query = queryParameters(options);\n`;
+  // An operation's own optional parameters come in the options too: read from their own members only, as the rest are.
+  const given = optional.length === 0 ? 'options' : 'own';
+  if (optional.length > 0) text += `    const [own, extra] = splitRequestOptions(options, [${optional.map((q) => literal(q.name)).join(', ')}]);\n`;
+  text += assignment('const requestPath', pathExpression(operation, mount, paths, given));
+  text += `    const query = queryParameters(${given});\n`;
   if (lists) text += "    query.push(['list', 'true']);\n";
   for (const q of required) text += `    query.push([${literal(q.parameter.name)}, formatQueryValue(${q.name})]);\n`;
   for (const q of optional) {
-    text += `    if (options?.${q.name} !== undefined) query.push([${literal(q.parameter.name)}, formatQueryValue(options.${q.name})]);\n`;
+    text += `    if (extra.${q.name} !== undefined) query.push([${literal(q.parameter.name)}, formatQueryValue(extra.${q.name})]);\n`;
   }
-  const call = `this.#sender[SEND](${literal(operation.method)}, requestPath, ${writer ?? 'undefined'}, query, options, ${reader})`;
+  const call = `this.#sender[SEND](${literal(operation.method)}, requestPath, ${writer ?? 'undefined'}, query, ${given}, ${reader})`;
   text += `    return ${call};\n  }\n`;
   return text;
 }
@@ -551,10 +557,11 @@ function param(operation, parameter, names, reserved) {
  */
 const MULTI_SEGMENT_PARAMETERS = new Set(['path']);
 
-function pathExpression(operation, mount, paths) {
+function pathExpression(operation, mount, paths, options) {
   // "/v1" + the path, its placeholders filled in - each escaped as one segment, the mount path
   // with options' or the default - as vault-client-go's strings.Replace(..., url.PathEscape(...)).
   const parts = [];
+  let afterSecretsMount = false;
   let text = '/v1';
   for (const match of `${operation.path}{}`.matchAll(PLACEHOLDER)) {
     text += match[1];
@@ -563,14 +570,20 @@ function pathExpression(operation, mount, paths) {
     if (text !== '') parts.push(literal(text));
     text = '';
     if (mount !== undefined && placeholder === mount.name) {
-      parts.push(`escapePathSegment(mountPathOr(options, ${literal(mountDefault(operation, mount))}))`);
+      // Straight under /v1 the mount is a secrets engine's, whose path may not reach Vault's own APIs;
+      // an auth method's comes after /auth.
+      const secrets = parts.length === 1 && parts[0] === literal('/v1/');
+      parts.push(`escapePathSegment(${secrets ? 'secretsMountPathOr' : 'mountPathOr'}(${options}, ${literal(mountDefault(operation, mount))}))`);
+      afterSecretsMount = secrets;
       continue;
     }
     const parameter = paths.find((p) => p.parameter.name === placeholder);
     if (parameter === undefined) throw new Error(`Operation ${operation.id}'s path ${operation.path} has a placeholder {${placeholder}} with no parameter.`);
     // A placeholder that may span segments keeps its '/'s; any other names one item, and refuses one.
+    // Straight after a secrets engine's mount, such a path is checked as the mount path is.
+    const straightAfterMount = afterSecretsMount && parts.length === 3 && parts[2] === literal('/');
     parts.push(MULTI_SEGMENT_PARAMETERS.has(placeholder)
-      ? `escapePathSegment(${parameter.name})`
+      ? straightAfterMount ? `escapeSecretPath(${parameter.name}, ${options})` : `escapePathSegment(${parameter.name})`
       : `escapeSingleSegment(${parameter.name}, ${literal(placeholder)})`);
   }
   if (text !== '') parts.push(literal(text));

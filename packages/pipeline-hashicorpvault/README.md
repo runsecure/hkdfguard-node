@@ -34,9 +34,15 @@ try {
 // ChaCha20Poly1305), and close the protector: see the pipeline package's README, "Deliver the DEK".
 ```
 
-A missing secret or key rejects with `SecretsNotFoundError` once every secret has been read, the
-rest kept; Vault's refusals with `VaultRequestError`; a response that isn't Vault's JSON with
+A missing secret or key rejects with `SecretsNotFoundError` once every secret has been read, and
+nothing can be written until a pull finds them all, unless the options hold `allowPartial: true`; Vault's refusals with `VaultRequestError`; a response that isn't Vault's JSON with
 `InvalidSecretDataError`. See the module documentation (`src/index.ts`) for the details.
+
+A mount path with a segment `sys`, `auth` or `identity` is refused, as is such a segment in the name
+of a KV version 1 secret: the request could reach Vault's own API. Set
+`allowReservedMountSegments` if a mount of yours is really named so below its first segment,
+which is refused regardless.
+`requireHttps` refuses plain http on loopback too.
 
 Secret names follow the pipeline's naming rules: a name that holds `__`, has `_` beside `/` or `#`,
 has an empty part, or has `/` or `#` in its key is refused. Where several runs or writers share a

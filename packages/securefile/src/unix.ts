@@ -92,6 +92,20 @@ export function macAclWriters(entries: readonly MacAclEntry[]): AclWriter[] {
     }));
 }
 
+/**
+ * Whom the access control list of the folder at `path` lets change it - and, with `contents`, what
+ * is created in it: on macOS an entry can apply only to that, giving an account rights to every new
+ * file. On Linux a folder's default ACL can't: the mode a file is created with masks it.
+ * @throws KeyFileError 'EACCES' when the ACL can't be read or understood
+ * @throws UnsupportedPlatformError the add-on isn't built
+ */
+export function unixAclWriters(path: string, contents: boolean, addon: UnixAddon = unixAddon(), platform: string = process.platform): readonly AclWriter[] {
+  if (platform !== 'darwin' || !contents) return aclWriters(path, addon, platform);
+  const entries = addon.extendedAcl!(path);
+  if (typeof entries === 'number') throw untrusted(path, `the access control list of '${path}' could not be read (errno ${entries})`);
+  return entries === null ? [] : macAclWriters(entries.map((entry) => ({ ...entry, inheritOnly: false })));
+}
+
 /** The kernel's own limit on symbolic links followed in one lookup. */
 export const MAX_SYMBOLIC_LINKS = 40;
 
