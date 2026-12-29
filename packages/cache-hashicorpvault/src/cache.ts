@@ -24,8 +24,9 @@ const OWN_OPTIONS = ['kvVersion', 'defaultKey', 'logger', 'missLifetimeMs', 'clo
  * isn't cached. Paths are matched exactly, as Vault matches them, and so are keys. A path that isn't
  * one - segments of ASCII letters, digits, '-', '_' and '.', no segment "." or "..", at most
  * {@link MAX_SECRET_NAME_LENGTH} characters, such as the configuration path "ConnectionStrings:Admin"
- * - is reported missing without a call. So, with KV version 1, is one with a segment sys, auth or
- * identity, which would call Vault's own API if the mount path were really a namespace, unless
+ * - is reported missing without a call. With KV version 1, a path with a segment sys, auth or
+ * identity, which would call Vault's own API if the mount path were really a namespace, rejects with
+ * an InvalidArgumentError, also without a call, unless
  * {@link HashiCorpVaultSecretCacheOptions.allowReservedMountSegments}.
  *
  * A secret that doesn't exist (404 with no errors, as Vault answers), whose latest version is
@@ -179,11 +180,17 @@ export class HashiCorpVaultSecretCache extends RemoteSecretCache {
   }
 
   protected override isValidName(name: string): boolean {
-    return HashiCorpVaultSecretCache.isValidSecretName(name) && (!this.#checksReserved || isAllowedSecretPathAfterMount(name));
+    return HashiCorpVaultSecretCache.isValidSecretName(name);
   }
 
   protected override async fetch(name: string, sink: SecretValueSink, signal?: AbortSignal): Promise<void> {
     this.#ensureOpen();
+    // A failure, not a missing secret: the engine may well hold it, and a collection told it is missing
+    // would answer with a later source's value. Before the token is asked for, so nothing is sent.
+    if (this.#checksReserved && !isAllowedSecretPathAfterMount(name)) {
+      throw new InvalidArgumentError(`The secret's path (${name.length} characters) has the segment sys, auth or identity, which is Vault's own API if the `
+        + 'mount path before it is a namespace; set allowReservedMountSegments if the mount path really is a secrets engine.');
+    }
     // Asked for once per fetch; a provider's failure is its own to retry, so isn't retried here.
     const protectedToken = await getTokenWithin(this.#tokenProvider, this.#timeoutMs, signal);
     // A failed attempt has handed nothing to sink: the body is read whole before anything is parsed

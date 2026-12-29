@@ -1353,7 +1353,7 @@ describe('HashiCorpVaultSecretCache: what it may reach', () => {
     create('https://127.0.0.1:8200', { requireHttps: true, mountPath: 'admin/sys', allowReservedMountSegments: true }).close();
   });
 
-  it('reports a KV version 1 path that would be Vault\'s own API missing, without a request', async (t) => {
+  it('refuses a KV version 1 path that would be Vault\'s own API, without a request', async (t) => {
     const vault = await FakeVault.start('admin', VaultKvVersion.v1);
     t.after(() => vault.close());
     vault.set('sys/policies', 'v');
@@ -1361,8 +1361,22 @@ describe('HashiCorpVaultSecretCache: what it may reach', () => {
     const guarded = create(vault.address, { mountPath: 'admin', kvVersion: VaultKvVersion.v1, retryDelayMs: 0 });
     const allowing = create(vault.address, { mountPath: 'admin', kvVersion: VaultKvVersion.v1, allowReservedMountSegments: true, retryDelayMs: 0 });
     t.after(() => { guarded.close(); allowing.close(); });
-    for (const name of ['sys/policies', 'team/auth/x', 'SYS/policies']) assert.equal(await guarded.decrypt(name, new Uint8Array(16)), 0, name);
-    assert.deepEqual(vault.reads, []);
+    // An error, not a missing secret: a collection doesn't go on to answer from a later source.
+    let asked = 0;
+    const later = {
+      decrypt: async () => { asked++; return 1; },
+      maxDecryptedLength: async () => { asked++; return 16; },
+    };
+    const collection = new ProtectedCacheCollection(guarded, later);
+    for (const name of ['sys/policies', 'team/auth/x', 'SYS/policies', 'identity#key']) {
+      for (const cache of [guarded, collection]) {
+        await assert.rejects(cache.decrypt(name, new Uint8Array(16)),
+          (error) => error instanceof InvalidArgumentError && /allowReservedMountSegments/.test(error.message), name);
+      }
+    }
+    assert.equal(asked, 0);
+    assert.equal(await guarded.decrypt('system/policies', new Uint8Array(16)), 0); // only a whole segment
+    assert.deepEqual(vault.reads, ['system/policies']);
     assert.equal(await allowing.decrypt('sys/policies', new Uint8Array(16)), 1);
   });
 });

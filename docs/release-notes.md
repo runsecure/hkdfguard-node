@@ -160,6 +160,8 @@ unchanged; the repository's compatibility corpora check it.
 - **Vault: a request can't be steered to Vault's own API.** A mount path with `sys`, `auth` or
   `identity` as any segment, not only the first, is refused, and so is a KV version 1 secret path with
   one, unless `allowReservedMountSegments` is set. It never allows one as a mount path's first segment.
+  The cache rejects a lookup of such a secret path with `InvalidArgumentError`; it doesn't report it
+  missing, so a collection doesn't go on to a later source.
 - **Vault: the environment can't choose the CA unasked.** `VAULT_CACERT`, `VAULT_CAPATH` and
   `VAULT_CACERT_BYTES` are refused by `fromEnvironment` without `allowCaFromEnvironment: true`, and
   warned of (`HKDFGUARD_VAULT_CA_FROM_ENVIRONMENT`) with it.
