@@ -293,13 +293,16 @@ export function readLink(path: string): string | undefined {
 }
 
 /**
- * The Linux filesystems a trusted file is never read from, by statfs's f_type: network and host-share
- * filesystems whose own access control - an NFSv4 ACL, a share's permissions on its server, the
- * host's for a virtual machine's share (9p, as WSL2's /mnt/c, and VirtualBox's vboxsf) - isn't what
- * lstat and the POSIX ACL show, so an account the checks never see could write there. (Windows
- * refuses every drive but a local fixed one for the same reason.) A filesystem that keeps POSIX
- * permissions and ACLs itself - CephFS, Lustre - and FUSE, which a rootless container's own root can
- * be, aren't among them; but FUSE is only accepted when root mounted it (see {@link FUSE}).
+ * The Linux filesystems a trusted file is never read from, by statfs's f_type (linux/magic.h, and
+ * the out-of-tree drivers' own): those whose files another machine holds or can write, so that an
+ * account the checks never see could change one. They are network filesystems, whose own access
+ * control - an NFSv4 ACL, a share's permissions on its server - isn't what lstat and the POSIX ACL
+ * show; cluster filesystems, and disks several machines share (OCFS2, GFS2), which may keep POSIX
+ * permissions, but where root on any of those machines can write; and the folders a virtual machine
+ * shares with its host (9p, as WSL2's /mnt/c, vboxsf, vmhgfs, prl_fs). (Windows refuses every drive
+ * but a local fixed one for the same reason.) Any type not listed counts as local. FUSE, which a
+ * rootless container's own root can be, isn't among them, but is only accepted when root mounted it
+ * (see {@link FUSE}). The other language bindings refuse the same types.
  *
  * Docker Desktop's bind mounts (type "fakeowner", 0x6a656a63, on macOS hosts) are accepted, by
  * decision D22: inside the container a host folder's files read as root's, whoever owns them on the
@@ -309,6 +312,10 @@ export function readLink(path: string): string | undefined {
 export const NETWORK_FILESYSTEMS: ReadonlyMap<number, string> = new Map([
   [0x6969, 'NFS'], [0xff534d42, 'CIFS (SMB)'], [0xfe534d42, 'SMB2'], [0x517b, 'SMB'], [0x564c, 'NCP'], [0x5346414f, 'AFS'],
   [0x6b414653, 'AFS (kAFS)'], [0x73757245, 'Coda'], [0x01021997, '9P'], [0x786f4256, 'VirtualBox shared folder (vboxsf)'],
+  [0xbacbacbc, 'VMware shared folder (vmhgfs)'], [0x7c7c6673, 'Parallels shared folder (prl_fs)'],
+  [0x00c36400, 'CephFS'], [0x0bd00bd0, 'Lustre'], [0x47504653, 'GPFS'], [0x19830326, 'BeeGFS'], [0x7461636f, 'OCFS2'],
+  [0x01161970, 'GFS2'], [0x20030528, 'OrangeFS'], [0xaad7aaea, 'PanFS'], [0xbeefdead, 'StorNext (SNFS)'], [0x61636673, 'ACFS'],
+  [0x013111a8, 'Ibrix'],
 ]);
 
 /**
@@ -430,7 +437,7 @@ export function verifyLocalFilesystem(path: string, resolved: string, typeOf: (p
     // f_type is a signed word where long is 32 bits: compared as the unsigned value the kernel defines.
     const network = NETWORK_FILESYSTEMS.get(type >>> 0);
     if (network !== undefined) {
-      throw untrusted(path, `'${item}' is on ${network}, a network filesystem whose own access control the checks can't see; `
+      throw untrusted(path, `'${item}' is on ${network}, a filesystem other machines can write, by access control the checks can't see; `
         + 'trusted files are only read from a local filesystem');
     }
     if (type >>> 0 === FUSE) verifyFuseMount(path, item, mountOf);

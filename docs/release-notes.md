@@ -432,6 +432,12 @@ unchanged; the repository's compatibility corpora check it.
 - **Trusted files aren't read from 9P, VirtualBox shared folders or kAFS.** These hold files whose
   write access the host or server decides, not the owner, mode and ACL the checks read. WSL2's
   `/mnt/c` is 9P. They join NFS, SMB and the others already refused.
+- **Nor are they read from cluster filesystems, disks several machines share, or VMware and Parallels
+  shared folders.** These are CephFS, Lustre, GPFS, BeeGFS, OCFS2, GFS2, OrangeFS, PanFS, StorNext, ACFS,
+  Ibrix, vmhgfs and prl_fs. Root on another machine, or the virtual machine's host, can write there,
+  which the checks can't see. The other language bindings refuse the same types. **This breaks an
+  application that reads secret or certificate files from one of them**, such as a CephFS volume in
+  Kubernetes: it now gets a `KeyFileError` with code `EACCES`. Move the files to a local filesystem.
 - **Options with an unknown name are refused, not dropped.** A typo left a safe default in place
   of what was meant, with no error. `"EphemeralKeysStorage": "Native"` kept DEKs in process memory.
   A certificate's `Thumbprint` or `Issuer`, spelt as configuration spells them but given in code,

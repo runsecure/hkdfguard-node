@@ -424,6 +424,13 @@ describe('verifyLocalFilesystem', () => {
     for (const [type, name] of [[0x01021997, '9P'], [0x786f4256, 'vboxsf'], [0x6b414653, 'kAFS']] as const) {
       refused(() => verifyLocalFilesystem(KEY_FILE, KEY_FILE, () => type), 'EACCES', name);
     }
+    // Security review X-1: every type the other bindings refuse, by its number, so that one dropped
+    // from the list, or mistyped there, fails.
+    assert.deepEqual([...NETWORK_FILESYSTEMS.keys()].sort((a, b) => a - b), [
+      0x517b, 0x564c, 0x6969, 0x00c36400, 0x01021997, 0x01161970, 0x013111a8, 0x0bd00bd0, 0x19830326, 0x20030528, 0x47504653,
+      0x5346414f, 0x61636673, 0x6b414653, 0x73757245, 0x7461636f, 0x786f4256, 0x7c7c6673, 0xaad7aaea, 0xbacbacbc, 0xbeefdead,
+      0xfe534d42, 0xff534d42,
+    ]);
     // As a 32-bit long gives CIFS's magic number: negative.
     refused(() => verifyLocalFilesystem(KEY_FILE, KEY_FILE, () => 0xff534d42 | 0), 'EACCES', 'is on CIFS (SMB)');
   });

@@ -510,7 +510,10 @@ one that can rewrite its own secrets can be made to roll one back. A file is ref
 `EPERM`, when the file or any folder on its path is on a volume that an ordinary user mounted, or
 on a network filesystem (refused with `EACCES`). On such volumes, what the checks read is decided
 by a server, a user's disk image or FUSE daemon, or a virtual machine's host. This covers:
-- on Linux, FUSE that root didn't mount, and a host-shared virtiofs folder;
+- on Linux, network filesystems (NFS, SMB, AFS and the like), cluster filesystems and disks several
+  machines share (CephFS, Lustre, GPFS, BeeGFS, OCFS2, GFS2 and the like), and a virtual machine
+  host's shared folders (9P, vboxsf, vmhgfs, prl_fs, virtiofs);
+- on Linux, FUSE that root didn't mount;
 - on macOS, a volume whose owner isn't root, such as a disk image attached with
   `hdiutil attach -owners on` or a macFUSE volume.
 
