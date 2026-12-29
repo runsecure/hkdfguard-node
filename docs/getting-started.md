@@ -97,10 +97,10 @@ optional. Before installing, check each downloaded package's build provenance:
 
 ```sh
 gh attestation verify <package file> --repo <the native repository> \
-  --signer-workflow <the native repository>/.github/workflows/release.yml --source-ref refs/tags/<tag>
+  --signer-workflow <the native repository>/.github/workflows/release.yml --source-ref refs/heads/main
 ```
 
-`<tag>` is the release you downloaded. Without the workflow and the tag, an attestation made by any
+0.9.4 was released from its tag: use `--source-ref refs/tags/v0.9.4` for it. Without the workflow and the branch, an attestation made by any
 workflow of that repository, on any branch, would pass.
 
 After installing, and again whenever you need to know the host hasn't been tampered with, check the

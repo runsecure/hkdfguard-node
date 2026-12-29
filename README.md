@@ -288,8 +288,8 @@ path must have been found in a trusted location. The Linux library is not
 content-pinned: the loader enforces where it and its dependencies come from, not what they contain,
 so verifying the packages when you install them is a required production step, not an optional
 one. Check the downloaded package's build-provenance attestation
-(`gh attestation verify <file> --repo <the native repository> --signer-workflow <the native repository>/.github/workflows/release.yml --source-ref refs/tags/<tag>`,
-`<tag>` being the release you downloaded) before installing it, and the
+(`gh attestation verify <file> --repo <the native repository> --signer-workflow <the native repository>/.github/workflows/release.yml --source-ref refs/heads/main`,
+or `--source-ref refs/tags/v0.9.4` for 0.9.4, which was released from its tag) before installing it, and the
 installed files against the package manager's checksums (`dpkg --verify hkdfguard libhkdfguard1`,
 or `rpm -V` on an RPM distribution) after, and again whenever the host's integrity is in question;
 both print nothing when every file matches. See
