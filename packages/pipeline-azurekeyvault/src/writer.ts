@@ -1,5 +1,5 @@
 import { SecretClient, type SecretClientOptions } from '@azure/keyvault-secrets';
-import { HkdfGuardError, InvalidArgumentError, wipe, type PipelineDataProtector } from '@runsecure/hkdfguard-abstractions';
+import { HkdfGuardError, InvalidArgumentError, wipe, type PipelineValueEncryptor } from '@runsecure/hkdfguard-abstractions';
 import { JsonReader, JsonToken, MalformedJsonError, ownOptions, ownTlsSettings, unverifiedTlsReason } from '@runsecure/hkdfguard-abstractions/internal';
 import { InvalidSecretDataError, SecretPipelineWriter, type SecretPipelineWriterOptions, type SecretRequest } from '@runsecure/hkdfguard-pipeline';
 import { Capture, captureWithin, secretCapturePolicy } from './capture.js';
@@ -74,7 +74,7 @@ export class AzureKeyVaultSecretPipelineWriter extends SecretPipelineWriter {
   /**
    * @param vaultUrl the vault to read secrets from: `https://{vault}.vault.azure.net/`
    * @param credential authenticates every call to Key Vault, e.g. a managed or workload identity
-   * @param protector encrypts every value read. Owned by the caller: the writer never closes it.
+   * @param protector encrypts every value read: a PipelineDataProtector or a PipelineAgent. Owned by the caller: the writer never closes it.
    * @param secretNames the secrets to pull, each a secret name with the key to read after '#' if
    *   any. Copied: a later change to the array isn't seen.
    * @param options the writer's SecretClient's options
@@ -86,7 +86,7 @@ export class AzureKeyVaultSecretPipelineWriter extends SecretPipelineWriter {
    *   sets an option the writer refuses
    */
   constructor(
-    vaultUrl: string, credential: KeyVaultCredential, protector: PipelineDataProtector, secretNames: readonly string[],
+    vaultUrl: string, credential: KeyVaultCredential, protector: PipelineValueEncryptor, secretNames: readonly string[],
     options: AzureKeyVaultSecretPipelineWriterOptions = {},
   ) {
     if (typeof options !== 'object' || options === null) throw new TypeError('AzureKeyVaultSecretPipelineWriter options must be an object.');

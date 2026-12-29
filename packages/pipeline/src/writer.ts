@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, parse, resolve, sep } from 'node:p
 import type { Writable } from 'node:stream';
 import {
   ClosedError, HkdfGuardError, InvalidArgumentError, wipe,
-  type PipelineDataProtector, type SecretPipelineWriter as SecretPipelineWriterContract, type WriteProtectedSecretFilesOptions,
+  type PipelineValueEncryptor, type SecretPipelineWriter as SecretPipelineWriterContract, type WriteProtectedSecretFilesOptions,
 } from '@runsecure/hkdfguard-abstractions';
 import { isWritable, JsonReader, JsonToken, MalformedJsonError, optionalSwitch, ownOptions, writeChunks } from '@runsecure/hkdfguard-abstractions/internal';
 import { FilePerSecretCache, InvalidSecretDataError } from '@runsecure/hkdfguard-cache';
@@ -97,7 +97,7 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
   /** Replaces each '/' and '#' of a secret name in its file name. */
   static readonly FILE_NAME_SEPARATOR = FILE_NAME_SEPARATOR;
 
-  readonly #protector: PipelineDataProtector;
+  readonly #protector: PipelineValueEncryptor;
 
   // The secrets to pull, by the store's name: each is read once, for its whole value and its keys.
   readonly #requests = new Map<string, SecretRequest[]>();
@@ -114,7 +114,7 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
   #closed = false;
 
   /**
-   * @param protector encrypts every value read. Owned by the caller: the writer never closes it.
+   * @param protector encrypts every value read: a PipelineDataProtector or a PipelineAgent. Owned by the caller: the writer never closes it.
    * @param secretNames the secrets to pull, each a name with the key to read after '#' if any.
    *   Copied: a later change to the array isn't seen.
    * @param isValidSecretName whether the store can hold a secret by a name, before any '#'
@@ -129,7 +129,7 @@ export abstract class SecretPipelineWriter implements SecretPipelineWriterContra
    *   unknown member, or its allowPartial isn't a boolean
    */
   protected constructor(
-    protector: PipelineDataProtector, secretNames: readonly string[], isValidSecretName: (name: string) => boolean, defaultKey?: string,
+    protector: PipelineValueEncryptor, secretNames: readonly string[], isValidSecretName: (name: string) => boolean, defaultKey?: string,
     options: SecretPipelineWriterOptions = {},
   ) {
     if (protector === undefined || protector === null) throw new TypeError('protector must not be undefined.');

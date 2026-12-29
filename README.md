@@ -183,6 +183,7 @@ interface; the `pipeline-*` writers use `pipeline`, which uses `cache` only for
 | `@runsecure/hkdfguard-native-interop` | HkdfGuard.Native.Interop | Loads the OS's native HkdfGuard library (TPM2, Secure Enclave, Platform Crypto Provider), with its load protections, and binds its C API: `HkdfGuardNative`, `Status`, `NativeCapabilities`, `hardenProcess`, `NativeSessionMemory`, `allowMacUserInstall` |
 | `@runsecure/hkdfguard-native` | HkdfGuard.Native | `NativeCryptoProviderFactory` (key files and native ephemeral keys, the DEK held in the native library), `NativeCryptoProvider`, `NativeSecretSource` (passwords from `hkdfguard protect` files, Linux) and `NativeKeyError` |
 | `@runsecure/hkdfguard-cryptoprovider-managed` | HkdfGuard.CryptoProvider.Managed | In-memory keys: `ManagedCryptoProviderFactory` for managed ephemeral keys, and the pipeline's `PipelineDataProtector` (whose `writeDek` writes its key to `hkdfguard wrap` or `seal-dek` from a buffer zeroed once written), each AES-256-GCM or ChaCha20-Poly1305 |
+| `@runsecure/hkdfguard-cryptoprovider-pipelineagent` | (Node, Python and Go only) | `PipelineAgent`: a pipeline's secrets encrypted by the native `hkdfguard-pipeline` agent, so the DEK never enters Node. Linux only |
 | `@runsecure/hkdfguard-dek` | HkdfGuard.DataEncryptionKey, HkdfGuard.Options | Key rings with rotation, data protectors, the stored format, `buildKeyRing`, and options read from an `appsettings.json` section |
 | `@runsecure/hkdfguard-securefile` | HkdfGuard.SecureFile | `readTrustedFile`, `readTrustedFileSync` and `readTrustedFileWith`: the native library's location checks, for files that aren't key files (secret files, certificates), with a caller-chosen size limit, read at most one byte past it. On Linux and macOS each path's access control list is checked as well as its permission bits, through the package's own add-on |
 | `@runsecure/hkdfguard-cache` | HkdfGuard.Cache | Protected caches, pull-through `CacheSource`s and collections; `FilePerSecretCache` over a trusted local folder of one already-encrypted file per secret; `RemoteSecretCache`, `SecretValueSink`, `SecretJsonBody` for caches over a secret store. Depends on `securefile` |
@@ -665,6 +666,12 @@ delivered to the host's `hkdfguard wrap` once the files are written (see
 [Deliver a DEK](docs/how-to/deliver-a-dek.md)). The writers never depend on the
 runtime `cache-*` packages.
 
+On a Linux runner the DEK can stay out of Node altogether.
+`@runsecure/hkdfguard-cryptoprovider-pipelineagent`'s `PipelineAgent` goes where the protector does, and has
+the native `hkdfguard-pipeline` tool generate the DEK in locked memory, encrypt each value and seal the
+DEK to the hosts. See
+[Keep the DEK out of the pipeline's process](docs/how-to/deliver-a-dek.md#keep-the-dek-out-of-the-pipelines-process-linux).
+
 A name is a secret's name, optionally followed by `#` and a key: `prod/app#password` is the
 `password` member of the JSON object `prod/app` holds, written as `prod__app__password` (each `/`
 and `#` becomes `__`) and bound to that file name, so it decrypts as that name in
@@ -895,6 +902,15 @@ direct binding calls, too-small buffers, tampered values, another service's payl
 `installed native library` suite in `native.test.ts`; the gating all of them use is in
 `src/installed.test-support.ts`.
 
+**Pipeline agent:** `@runsecure/hkdfguard-cryptoprovider-pipelineagent` is tested end to end against the
+real `hkdfguard-pipeline` (`pipeline-agent.test.ts` in `packages/integration`), on Linux. The tests need
+no installed library or provisioned service, only a checkout of `hkdfguard-native-linux` and Rust to
+build it with. `scripts/check.sh` reports them as skipped; this runs them:
+
+```sh
+scripts/check-pipeline-agent.sh ../hkdfguard-native-linux
+```
+
 `packages/integration` holds the end-to-end tests over the real native library - the port of the
 .NET `NativeEndToEndTests`: key files (`native-keyfiles.test.ts`), native ephemeral keys and their
 rotation (`native-ephemeral.test.ts`), a pipeline's values read back on the host under each
@@ -929,8 +945,10 @@ The **CI** workflow (`.github/workflows/ci.yml`) runs on every push to `main` or
 pull request, and on demand. It calls the reusable `build.yml`, which runs `scripts/check.sh` on
 Ubuntu, macOS (Apple silicon) and Windows - so the native add-on is compiled by each platform's own
 C toolchain. GitHub's runners have no HkdfGuard native library, so the native round trips are
-reported as skipped there; a self-hosted runner with a provisioned test service runs them too. No
-secrets, no write permissions.
+reported as skipped there; a self-hosted runner with a provisioned test service runs them too. Its
+`pipeline-agent` job runs `scripts/check-pipeline-agent.sh` against a commit of `hkdfguard-native-linux`
+pinned in `build.yml`. Nothing moves that commit automatically: when `hkdfguard-pipeline` changes, update
+it there, so that CI tests the agent against the new tool. No secrets, no write permissions.
 
 Every package is released together, at one version. A release is started by hand from `main`,
 never by pushing a tag:

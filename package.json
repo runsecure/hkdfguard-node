@@ -13,6 +13,7 @@
     "packages/native",
     "packages/integration-hashicorpvault",
     "packages/dek",
+    "packages/cryptoprovider-pipelineagent",
     "packages/cache",
     "packages/cache-awssecretsmanager",
     "packages/cache-azurekeyvault",

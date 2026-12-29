@@ -256,6 +256,72 @@ clock passes the earlier envelope's time. The refusal says when that is. A pipel
 delivery after such a refusal must wait at least that long. Keep the sealing machine's clock
 right, and deliver a service's envelopes in the order they were sealed.
 
+### Keep the DEK out of the pipeline's process (Linux)
+
+In the steps above the DEK is in the Node process's memory, which Node can't lock. On a Linux runner,
+the native library's `hkdfguard-pipeline` tool (0.9.5 or later) can hold it instead: an agent process
+generates the DEK in locked memory, encrypts each value Node sends it, and seals the DEK to your hosts
+itself. This replaces step 2 and the sealing above. The host's side is the same.
+
+You need:
+
+- `@runsecure/hkdfguard-cryptoprovider-pipelineagent`, in the place of
+  `@runsecure/hkdfguard-cryptoprovider-managed`.
+- `hkdfguard-pipeline` on the runner. The
+  [installation guide](https://github.com/runsecure/hkdfguard-native-linux/blob/main/docs/installation.md)
+  puts it in `/usr/local/bin`; otherwise pass `toolPath`.
+- 4 MiB of lockable memory (`ulimit -l`; `docker run --ulimit memlock=...`).
+- `$XDG_RUNTIME_DIR`, or as `agentFolder` another folder that only this user can change, all the way up.
+  Nothing beneath `/tmp` will do.
+- A hosts file, committed and changed only through review, since it decides who can read the release:
+
+  ```toml
+  # deploy/hosts.toml
+  [[hosts]]
+  name = "orders-01"
+  encapsulation_key = "orders.ek"   # relative to this file
+  fingerprint = "<64 hex>"          # what delivery-key create printed on the host
+  ```
+
+```ts
+import { AeadAlgorithm } from '@runsecure/hkdfguard-abstractions';
+import { PipelineAgent } from '@runsecure/hkdfguard-cryptoprovider-pipelineagent';
+import { AwsSecretsManagerSecretPipelineWriter } from '@runsecure/hkdfguard-pipeline-awssecretsmanager';
+
+const agent = await PipelineAgent.start({
+  serviceName: 'com.company.orders', hostsFile: 'deploy/hosts.toml', keyVersion,
+  algorithm: AeadAlgorithm.Aes256Gcm, // or AeadAlgorithm.ChaCha20Poly1305
+});
+try {
+  const writer = AwsSecretsManagerSecretPipelineWriter.create(agent,
+    ['prod/orders#db-password', 'prod/orders#api-key']);
+  try {
+    await writer.pullSecrets();
+    await writer.writeJsonSecrets('out/secrets.json');
+  } finally {
+    await writer.close();
+  }
+
+  // Last: the agent ends with its one export. out/release must not exist yet.
+  const release = await agent.exportSealed('out/release', {
+    expiresInMs: 15 * 60_000,
+    signingKeyFile: 'signer.key', // or signerPublicKeyFile, to sign with a KMS or HSM
+  });
+  for (const host of release.hosts) {
+    // deliver host.envelopeFile and out/secrets.json to host.name, and run hkdfguard wrap there, as above
+  }
+} finally {
+  await agent.close();
+}
+```
+
+`close` without an export ends the agent and wipes the DEK. In step 4, take the entry's values from
+`agent.keyVersion` and `agent.algorithm`.
+
+> **Security:** a secret's name is an argument of the tool's, which other accounts on the runner may be
+> able to read while it runs, and `out/release/manifest.json` lists every name. Its value goes only to the
+> tool's standard input.
+
 ## 3b. Deliver it in plaintext
 
 Where the host can't take envelopes, pipe the DEK straight to `wrap` on the host. Over SSH:
@@ -356,6 +422,8 @@ the host, the DEK never enters the application's memory.
 | ... `ENVELOPE_REPLAYED` | An envelope as new or newer was already accepted for this service | Wait until the time the message names, then seal and deliver again |
 | `InvalidArgumentError` (`ERR_HKDFGUARD_ALGORITHM_CONFLICT`) | The same key file is configured under two algorithms in one process | Configure each key file with the one algorithm the pipeline used |
 | `AuthenticationFailedError` naming a version and an algorithm | The configured algorithm isn't the one the pipeline used, or the values and the key file come from different runs | Deploy the pipeline's `KeyFiles` entry with its key file and values |
+| `PipelineToolError` starting a `PipelineAgent`, naming `--agent-dir` or `RLIMIT_MEMLOCK` | The agent's folder, or one above it, can be changed by others (`/tmp` always can), or too little memory can be locked | Pass a private `agentFolder`; raise the limit |
+| `InvalidFormatError` from `pullSecrets`, with a `PipelineAgent` | The value is over the 4096-character format limit, so no host could read it | Shorten it, or raise the limit in `formatProvider` and on every host |
 
 The native library's [troubleshooting guide](https://github.com/runsecure/hkdfguard-native-linux/blob/main/docs/troubleshooting.md)
 lists every status and envelope reason code.

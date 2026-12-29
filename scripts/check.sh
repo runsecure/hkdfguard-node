@@ -29,6 +29,7 @@
 # reported as skipped unless this host has a provisioned test service and, for key files, a test
 # folder beneath the key file roots; see packages/native-interop/scripts. The native package's own
 # tests run against a stand-in for the library, everywhere.
+# The pipeline agent's end-to-end tests are skipped here: scripts/check-pipeline-agent.sh runs them.
 # Each secret cache's integration tests (packages/cache-*) are reported as skipped unless its secret
 # is named; see docs/how-to/run-*-cache-integration-tests.md.
 

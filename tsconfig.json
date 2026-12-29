@@ -65,6 +65,9 @@
       "path": "packages/cryptoprovider-managed"
     },
     {
+      "path": "packages/cryptoprovider-pipelineagent"
+    },
+    {
       "path": "packages/integration-configurationresolver"
     },
     {

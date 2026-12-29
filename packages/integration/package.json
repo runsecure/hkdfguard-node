@@ -10,6 +10,7 @@
     "@runsecure/hkdfguard-abstractions": "0.9.4",
     "@runsecure/hkdfguard-cache": "0.9.4",
     "@runsecure/hkdfguard-cryptoprovider-managed": "0.9.4",
+    "@runsecure/hkdfguard-cryptoprovider-pipelineagent": "0.9.4",
     "@runsecure/hkdfguard-dek": "0.9.4",
     "@runsecure/hkdfguard-encryptedconfig": "0.9.4",
     "@runsecure/hkdfguard-native": "0.9.4",

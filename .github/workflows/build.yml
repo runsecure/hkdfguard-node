@@ -54,3 +54,57 @@ jobs:
       - name: Check every package
         shell: bash
         run: scripts/check.sh
+
+  # The end-to-end tests the job above skips for want of hkdfguard-pipeline: builds the real tool and runs them.
+  pipeline-agent:
+    name: pipeline agent, with the native tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # A commit, not a branch, so that a change there can't fail (or alter) a build here, a release's
+      # included. Nothing moves it by itself: Dependabot doesn't. Move it when hkdfguard-pipeline
+      # changes, and to the release's commit once a release has the tool.
+      - name: Check out hkdfguard-native-linux
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: runsecure/hkdfguard-native-linux
+          ref: 53667edaa6f2be69254e6da71a3cddf22e902a15 # 0.9.5, before its release
+          path: native-linux
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: .nvmrc
+          check-latest: false
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      # As scripts/check.sh does: no dependency's lifecycle script runs, only the one add-on build the test needs.
+      - name: Install the packages
+        run: |
+          npm ci --ignore-scripts
+          npm run install --ignore-scripts --workspace packages/securefile
+
+      - name: Install the Rust toolchain hkdfguard-native-linux pins
+        working-directory: native-linux
+        run: rustup toolchain install
+
+      # The agent accepts only a folder that nobody but this user or root can change, all the way up.
+      # One beneath / is that whatever the runner's home folder allows.
+      - name: Make a private folder for the tests
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 /hkdfguard-tests
+
+      - name: Test the agent against the native tools
+        env:
+          HKDFGUARD_TEST_TMPDIR: /hkdfguard-tests
+        run: |
+          echo "RLIMIT_MEMLOCK: $(ulimit -l) KiB (the agent needs 4096)"
+          scripts/check-pipeline-agent.sh native-linux

@@ -1,5 +1,5 @@
 import { GetSecretValueCommand, SecretsManagerClient, type SecretsManagerClientConfig } from '@aws-sdk/client-secrets-manager';
-import { HkdfGuardError, wipe, type PipelineDataProtector } from '@runsecure/hkdfguard-abstractions';
+import { HkdfGuardError, wipe, type PipelineValueEncryptor } from '@runsecure/hkdfguard-abstractions';
 import { JsonReader, JsonToken, MalformedJsonError } from '@runsecure/hkdfguard-abstractions/internal';
 import { InvalidSecretDataError, SecretPipelineWriter, type SecretPipelineWriterOptions, type SecretRequest } from '@runsecure/hkdfguard-pipeline';
 import { SecretCapture } from './capture.js';
@@ -60,7 +60,7 @@ export class AwsSecretsManagerSecretPipelineWriter extends SecretPipelineWriter 
 
   /**
    * A writer reading through a client the caller created, and destroys.
-   * @param protector encrypts every value read. Owned by the caller: the writer never closes it.
+   * @param protector encrypts every value read: a PipelineDataProtector or a PipelineAgent. Owned by the caller: the writer never closes it.
    * @param secretNames the secrets to pull, each a secret name with the key to read after '#' if
    *   any. Copied: a later change to the array isn't seen.
    * @param client the Secrets Manager client every call is made through (a `SecretsManagerClient`:
@@ -71,7 +71,7 @@ export class AwsSecretsManagerSecretPipelineWriter extends SecretPipelineWriter 
    *   Secrets Manager can't hold (with a key), one whose file name isn't one FilePerSecretCache can
    *   read, or two with the same file name, in any case
    */
-  constructor(protector: PipelineDataProtector, secretNames: readonly string[], client: GetSecretValueClient, options: SecretPipelineWriterOptions = {}) {
+  constructor(protector: PipelineValueEncryptor, secretNames: readonly string[], client: GetSecretValueClient, options: SecretPipelineWriterOptions = {}) {
     super(protector, secretNames, AwsSecretsManagerSecretPipelineWriter.isValidSecretName, undefined, options);
     if (typeof client !== 'object' || client === null || typeof client.send !== 'function') {
       throw new TypeError('client must be a Secrets Manager client (a SecretsManagerClient from @aws-sdk/client-secrets-manager).');
@@ -89,7 +89,7 @@ export class AwsSecretsManagerSecretPipelineWriter extends SecretPipelineWriter 
    * @throws as the constructor
    */
   static create(
-    protector: PipelineDataProtector, secretNames: readonly string[], config: SecretsManagerClientConfig = {}, options: SecretPipelineWriterOptions = {},
+    protector: PipelineValueEncryptor, secretNames: readonly string[], config: SecretsManagerClientConfig = {}, options: SecretPipelineWriterOptions = {},
   ): AwsSecretsManagerSecretPipelineWriter {
     const client = new SecretsManagerClient(config);
     try {

@@ -155,20 +155,27 @@ export interface DataProtector {
 }
 
 /**
+ * What a {@link SecretPipelineWriter} encrypts secrets with: a {@link PipelineDataProtector}, whose DEK is
+ * in this process, or @runsecure/hkdfguard-cryptoprovider-pipelineagent's PipelineAgent, whose DEK never is.
+ */
+export interface PipelineValueEncryptor {
+  /**
+   * Encrypts `plaintext` bound to `secretIdentifier`, via configurationAad, and formats the result. The
+   * caller's plaintext is not zeroed.
+   * @throws InvalidArgumentError plaintext is a string holding half of a surrogate pair, which has no UTF-8
+   */
+  encrypt(plaintext: Uint8Array | string, secretIdentifier: string): string;
+}
+
+/**
  * A short-lived protector for a pipeline that must encrypt secrets before a durable KEK exists. Each
  * value is bound to its secret identifier - the configuration key it will be stored under - via
  * configurationAad, so once this key is wrapped and registered at keyVersion, encrypted
  * configuration reveals it. close() zeroes the key.
  */
-export interface PipelineDataProtector {
+export interface PipelineDataProtector extends PipelineValueEncryptor {
   /** The version stamped on every value. */
   readonly keyVersion: number;
-
-  /**
-   * Encrypts `plaintext` bound to `secretIdentifier` and formats the result.
-   * @throws InvalidArgumentError plaintext is a string holding half of a surrogate pair, which has no UTF-8
-   */
-  encrypt(plaintext: Uint8Array | string, secretIdentifier: string): string;
 
   /** Decrypts a value encrypted for `secretIdentifier` into `result`, returning the number of bytes written. */
   decrypt(encrypted: string, secretIdentifier: string, result: Uint8Array): number;
@@ -212,7 +219,7 @@ export interface WriteProtectedSecretFilesOptions {
 /**
  * The end of a provisioning pipeline that delivers secrets from a secret store as one encrypted file
  * per secret - the folder layout FilePerSecretCache reads at runtime - before a durable KEK exists.
- * An implementation is given the secrets to pull and a {@link PipelineDataProtector} when it is
+ * An implementation is given the secrets to pull and a {@link PipelineValueEncryptor} when it is
  * created; {@link pullSecrets} reads each secret and encrypts it at once, bound to its file name,
  * keeping only the encrypted value; {@link writeProtectedSecretFiles} then writes one file per
  * secret, or {@link writeJsonSecrets} one JSON file of them all - each also to a stream

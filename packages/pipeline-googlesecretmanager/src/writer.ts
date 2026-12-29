@@ -1,7 +1,7 @@
 import { randomInt } from 'node:crypto';
 import { stringify } from 'node:querystring';
 import { protos, SecretManagerServiceClient } from '@google-cloud/secret-manager';
-import { InvalidArgumentError, type PipelineDataProtector } from '@runsecure/hkdfguard-abstractions';
+import { InvalidArgumentError, type PipelineValueEncryptor } from '@runsecure/hkdfguard-abstractions';
 import { abortReason, crc32c, delay as sleep, ownOptions, untilAborted } from '@runsecure/hkdfguard-abstractions/internal';
 import { InvalidSecretDataError, SecretPipelineWriter, type SecretPipelineWriterOptions, type SecretRequest } from '@runsecure/hkdfguard-pipeline';
 import { ResponseCapture, type AccessedSecretVersion } from './capture.js';
@@ -123,7 +123,7 @@ export class GoogleSecretManagerSecretPipelineWriter extends SecretPipelineWrite
    * A writer reading through a client the caller created, and closes.
    * @param client e.g. `new SecretManagerServiceClient()`; it must use gRPC (the default)
    * @param projectId the project whose secrets are read: its ID or number
-   * @param protector encrypts every value read. Owned by the caller: the writer never closes it.
+   * @param protector encrypts every value read: a PipelineDataProtector or a PipelineAgent. Owned by the caller: the writer never closes it.
    * @param secretNames the secrets to pull, each a secret ID with the key to read after '#' if any.
    *   Copied: a later change to the array isn't seen.
    * @throws TypeError protector or secretNames is missing
@@ -134,7 +134,7 @@ export class GoogleSecretManagerSecretPipelineWriter extends SecretPipelineWrite
    *   the same file name, in any case
    */
   constructor(
-    client: SecretManagerServiceClient, projectId: string, protector: PipelineDataProtector, secretNames: readonly string[],
+    client: SecretManagerServiceClient, projectId: string, protector: PipelineValueEncryptor, secretNames: readonly string[],
     options: GoogleSecretManagerSecretPipelineWriterOptions = {},
   ) {
     options = ownOptions(options, ['timeoutMs', 'allowPartial'], 'GoogleSecretManagerSecretPipelineWriterOptions');
@@ -157,7 +157,7 @@ export class GoogleSecretManagerSecretPipelineWriter extends SecretPipelineWrite
    * @throws TypeError as the constructor
    */
   static create(
-    projectId: string, protector: PipelineDataProtector, secretNames: readonly string[], options: GoogleSecretManagerSecretPipelineWriterCreateOptions = {},
+    projectId: string, protector: PipelineValueEncryptor, secretNames: readonly string[], options: GoogleSecretManagerSecretPipelineWriterCreateOptions = {},
   ): GoogleSecretManagerSecretPipelineWriter {
     checkProjectId(projectId);
     options = ownOptions(options, ['clientOptions', 'timeoutMs', 'allowPartial'],

@@ -91,6 +91,10 @@ export async function provision(writer: SecretPipelineWriter, folder: string): P
 
 ## Deliver the DEK
 
+On Linux, `@runsecure/hkdfguard-cryptoprovider-pipelineagent`'s `PipelineAgent` can go where the protector does:
+the native `hkdfguard-pipeline` tool then holds the DEK and seals it to the hosts, and it never enters
+Node. The rest of this section is for a `PipelineDataProtector`.
+
 `PipelineDataProtector` (in `@runsecure/hkdfguard-cryptoprovider-managed`) makes a new DEK for each
 run. That DEK exists only in the pipeline's memory until the host wraps it, so never write it to a
 secret store, a pipeline variable, an artifact, a cache or a log. `writeDek` writes it, as base64

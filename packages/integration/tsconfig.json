@@ -6,6 +6,7 @@
     { "path": "../abstractions" },
     { "path": "../cache" },
     { "path": "../cryptoprovider-managed" },
+    { "path": "../cryptoprovider-pipelineagent" },
     { "path": "../dek" },
     { "path": "../encryptedconfig" },
     { "path": "../native" },

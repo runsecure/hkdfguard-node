@@ -1,5 +1,5 @@
 import type { IncomingMessage } from 'node:http';
-import { ClosedError, InvalidArgumentError, wipe, type PipelineDataProtector } from '@runsecure/hkdfguard-abstractions';
+import { ClosedError, InvalidArgumentError, wipe, type PipelineValueEncryptor } from '@runsecure/hkdfguard-abstractions';
 import { JsonReader, JsonToken, MalformedJsonError } from '@runsecure/hkdfguard-abstractions/internal';
 import {
   apiBase, checkConnectionOptions, chunksOf, copyTokenWithin, isAllowedSecretPathAfterMount, isValidPath, MAX_ERROR_BODY_LENGTH, MAX_TOKEN_LENGTH,
@@ -65,7 +65,7 @@ export class HashiCorpVaultSecretPipelineWriter extends SecretPipelineWriter {
    *   VAULT_ADDR. Must be https, except on a loopback address. A path, if any, is kept as a prefix.
    * @param tokenSource supplies the token every read is made with. Owned by the caller: the writer
    *   never closes it.
-   * @param protector encrypts every value read. Owned by the caller: the writer never closes it.
+   * @param protector encrypts every value read: a PipelineDataProtector or a PipelineAgent. Owned by the caller: the writer never closes it.
    * @param secretNames the secrets to pull, each a path with the key to read after '#' if any.
    *   Copied: a later change to the array isn't seen.
    * @param options the KV engine read and how to reach it; omitted for KV version 2 at "secret",
@@ -81,7 +81,7 @@ export class HashiCorpVaultSecretPipelineWriter extends SecretPipelineWriter {
    *   retry count that isn't 3-10 or a retry delay that isn't zero to 10 seconds, agent and tls both set
    */
   constructor(
-    address: string | URL, tokenSource: VaultTokenSource, protector: PipelineDataProtector, secretNames: readonly string[],
+    address: string | URL, tokenSource: VaultTokenSource, protector: PipelineValueEncryptor, secretNames: readonly string[],
     options: HashiCorpVaultPipelineOptions = {},
   ) {
     if (options === null || typeof options !== 'object') throw new TypeError('options must be a HashiCorpVaultPipelineOptions object.');

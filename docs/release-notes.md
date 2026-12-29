@@ -37,6 +37,7 @@ ChaCha20-Poly1305. This release matches the .NET port's 0.9.4: values, key files
 | `@runsecure/hkdfguard-native` | **New.** `NativeCryptoProviderFactory` (key files and native ephemeral keys), `NativeCryptoProvider`, `NativeSecretSource` and `NativeKeyError` |
 | `@runsecure/hkdfguard-native-interop` | **Renamed** from `@runsecure/hkdfguard-keywrapping-native-v1`. Loads the native library, with its load protections, and binds its C API: `HkdfGuardNative`, `Status`, `NativeCapabilities`, `hardenProcess`, `allowMacUserInstall`. `NativeKeyWrapperV1` is gone |
 | `@runsecure/hkdfguard-cryptoprovider-managed` | **Renamed** from `@runsecure/hkdfguard-cryptoprovider-aesgcm256`. In-memory keys: `ManagedCryptoProviderFactory`, `InMemoryCryptoProvider`, and `PipelineDataProtector` (was `AesGcmPipelineDataProtector`) |
+| `@runsecure/hkdfguard-cryptoprovider-pipelineagent` | **New.** `PipelineAgent`: on Linux, a pipeline's secrets encrypted and its DEK sealed by the native `hkdfguard-pipeline` tool (0.9.5 or later), so the DEK never enters Node |
 | `@runsecure/hkdfguard-keywrapping-awskms`, `-azurekeyvault`, `-googlekms`, `-hashicorpvault` | **Removed.** A DEK from any secret store's pipeline is delivered to the host and wrapped there. See [Deliver a DEK from a pipeline to a host](how-to/deliver-a-dek.md) |
 
 The removed and renamed packages are deprecated on npm, each pointing to its replacement. For
