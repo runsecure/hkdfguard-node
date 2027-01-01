@@ -355,7 +355,7 @@ describe('HashiCorpVaultSecretCache: reading', () => {
     assert.equal(await decryptString(cache, 'myapp/db'), 'default');
     assert.equal(await decryptOf(cache, 'missing'), 0);
     assert.equal(await cache.maxDecryptedLength('missing'), undefined);
-    assert.deepEqual(vault.reads, ['myapp/db', 'missing', 'missing']);
+    assert.deepEqual(vault.reads, ['myapp/db', 'missing']);
   });
 
   it('aborts the provider\'s signal when the lookup waiting for the token is aborted', async () => {
@@ -818,9 +818,19 @@ describe('HashiCorpVaultSecretCache: what Vault answers', () => {
     assert.deepEqual(vault.reads, ['myapp/Db', 'myapp/db', 'MYAPP/DB']);
   });
 
-  it('reports a missing secret as 0, and looks it up again until it exists', async () => {
+  it('reports a missing secret as 0, and remembers it for a while', async () => {
     const vault = await startVault();
     const cache = create(vault);
+
+    assert.equal(await decryptOf(cache, 'later'), 0);
+    vault.set('later', 'now here');
+    assert.equal(await decryptOf(cache, 'later'), 0);
+    assert.equal(vault.reads.length, 1);
+  });
+
+  it('looks a missing secret up again until it exists when misses are not remembered', async () => {
+    const vault = await startVault();
+    const cache = create(vault, { missLifetimeMs: 0 });
 
     assert.equal(await decryptOf(cache, 'later'), 0);
     assert.equal(await cache.maxDecryptedLength('later'), undefined);
@@ -850,7 +860,8 @@ describe('HashiCorpVaultSecretCache: what Vault answers', () => {
     }
   });
 
-  for (const body of ['not json', '["value"]', '{"data":{"data":{"value":"a","value":"b"}}}', '{"data":{"data":{"k":"a","k":"b"}}}', '']) {
+  for (const body of ['not json', '["value"]', '{"data":{"data":{"value":"a","value":"b"},"metadata":{}}}',
+    '{"data":{"data":{"k":"a","k":"b"},"metadata":{}}}', '']) {
     it(`refuses a response that can't be trusted (${JSON.stringify(body)}), and doesn't retry it`, async () => {
       const vault = await startVault();
       const cache = create(vault);
@@ -861,9 +872,40 @@ describe('HashiCorpVaultSecretCache: what Vault answers', () => {
     });
   }
 
+  // Vault answers 200 only with its envelope, so none of these is a missing secret.
+  for (const [kvVersion, body, missing] of [
+    [VaultKvVersion.v2, '{}', 'data.metadata'], [VaultKvVersion.v2, '{"data":null}', 'data.metadata'],
+    [VaultKvVersion.v2, '{"data":{"data":{"value":"proxied"}}}', 'data.metadata'], [VaultKvVersion.v2, '{"message":"ok"}', 'data.metadata'],
+    [VaultKvVersion.v1, '{}', 'data'], [VaultKvVersion.v1, '{"data":null}', 'data'],
+  ] as const) {
+    it(`refuses a KV version ${kvVersion} 200 without Vault's data (${body}), so a collection doesn't go on`, async () => {
+      const vault = await startVault('secret', kvVersion);
+      vault.answer = { status: 200, body };
+      let asked = 0;
+      const later = {
+        async decrypt() { asked++; return 1; },
+        async maxDecryptedLength() { asked++; return 1; },
+      };
+      const collection = new ProtectedCacheCollection(create(vault, { kvVersion }), later);
+      await assert.rejects(decryptOf(collection, 'item'), (e: unknown) =>
+        e instanceof InvalidSecretDataError && e.message.includes(`no '${missing}' object`));
+      assert.equal(asked, 0);
+      assert.equal(vault.reads.length, 1);
+    });
+  }
+
+  it('reports a 200 with metadata and null data missing', async () => {
+    const vault = await startVault();
+    vault.answer = { status: 200, body: '{"data":{"data":null,"metadata":{"version":3}}}' };
+    assert.equal(await decryptOf(create(vault), 'item'), 0);
+  });
+
   const otherAnswers: [Answer, string][] = [
     [{ status: 404, body: '{"errors":["no handler for route \\"nope/data/item\\". route entry not found."]}' }, 'no handler for route'],
     [{ status: 404, body: '<html>Not Found</html>' }, 'Vault answered 404'],
+    // A KV version 2 mount read at a version 1 path (kvVersion wrong), and a gateway's JSON: neither is a missing secret.
+    [{ status: 404, body: '{"data":null,"warnings":["Invalid path for a versioned K/V secrets engine."]}' }, '404 NotFound: Invalid path for a versioned K/V'],
+    [{ status: 404, body: '{"message":"no route"}' }, 'Vault answered 404 NotFound'],
     [{ status: 503, body: '{"errors":["Vault is sealed"]}' }, 'Vault is sealed'],
     [{ status: 500, body: '["internal"]' }, 'Vault answered 500'],
     [{ status: 500, body: '{"errors":"internal"}' }, 'Vault answered 500'],
@@ -1158,6 +1200,18 @@ describe('HashiCorpVaultSecretCache: construction', () => {
     });
   }
 
+  it("reads no option from a polluted Object.prototype: one there can't choose the TLS or the engine", () => {
+    // Each would be refused if it were read: tls isn't an object, and there is no KV version 9.
+    for (const [name, value] of [['tls', 'polluted'], ['agent', 'polluted'], ['kvVersion', 9], ['defaultKey', '']] as const) {
+      Object.defineProperty(Object.prototype, name, { value, configurable: true, writable: true });
+      try {
+        assert.doesNotThrow(() => newCache('https://vault.example.com'), name);
+      } finally {
+        delete (Object.prototype as Record<string, unknown>)[name];
+      }
+    }
+  });
+
   it('rejects a missing argument', async () => {
     const vault = await startVault();
     const ring = makeRing();
@@ -1206,7 +1260,7 @@ describe('HashiCorpVaultSecretCache: construction', () => {
         return (HttpsAgent.prototype as unknown as { createConnection: (o: unknown, c: unknown) => Socket }).createConnection.call(this, options, callback);
       }
     }
-    const agent = new RecordingAgent();
+    const agent = new RecordingAgent({ rejectUnauthorized: true });
     cleanups.push(() => agent.destroy());
     // The fake speaks plain http, so the handshake fails - after the agent was asked to make it.
     const cache = create(vault, { address: `https://127.0.0.1:${vault.port}/`, agent });
@@ -1220,6 +1274,18 @@ describe('HashiCorpVaultSecretCache: construction', () => {
 // --- StaticVaultToken --------------------------------------------------------------------------
 
 describe('StaticVaultToken', () => {
+  it('given to a cache outlives the key it was protected under', async () => {
+    const vault = await startVault();
+    vault.setData('first', { value: 'one' });
+    vault.setData('second', { value: 'two' });
+    const ring = makeRing();
+    const cache = create(vault, { ring });
+    assert.equal(await decryptString(cache, 'first'), 'one');
+    ring.add(2, new RecordingKey());
+    await ring.remove(1);
+    assert.equal(await decryptString(cache, 'second'), 'two');
+  });
+
   for (const token of ['', 'hvs.with space', 'hvs.line\nbreak', 'café', new Uint8Array(0), new Uint8Array([0x68, 0x20, 0x76])]) {
     it(`protect rejects a token that can't be sent (${JSON.stringify(typeof token === 'string' ? token : [...token])})`, () => {
       const protector = makeRing().createProtector(TOKEN_PURPOSE);
@@ -1271,5 +1337,46 @@ describe('StaticVaultToken', () => {
 
     assert.equal(await decryptString(cache, 'item'), 'value');
     assert.deepEqual(vault.tokens, [FakeVault.TOKEN]);
+  });
+});
+
+describe('HashiCorpVaultSecretCache: what it may reach', () => {
+  const create = (address: string, options: HashiCorpVaultSecretCacheOptions) => {
+    const ring = makeRing();
+    const tokenProtector = ring.createProtector(HashiCorpVaultSecretCache.TOKEN_PURPOSE);
+    return new HashiCorpVaultSecretCache(address, StaticVaultToken.protect(tokenProtector, FakeVault.TOKEN), tokenProtector, ring, options);
+  };
+
+  it('refuses http on loopback with requireHttps, and a mount path that is Vault\'s own API', () => {
+    assert.throws(() => create('http://127.0.0.1:8200', { requireHttps: true }), /requireHttps is set/);
+    assert.throws(() => create('http://127.0.0.1:8200', { mountPath: 'admin/sys' }), /Vault's own API/);
+    create('https://127.0.0.1:8200', { requireHttps: true, mountPath: 'admin/sys', allowReservedMountSegments: true }).close();
+  });
+
+  it('refuses a KV version 1 path that would be Vault\'s own API, without a request', async (t) => {
+    const vault = await FakeVault.start('admin', VaultKvVersion.v1);
+    t.after(() => vault.close());
+    vault.set('sys/policies', 'v');
+    vault.set('team/auth/x', 'v');
+    const guarded = create(vault.address, { mountPath: 'admin', kvVersion: VaultKvVersion.v1, retryDelayMs: 0 });
+    const allowing = create(vault.address, { mountPath: 'admin', kvVersion: VaultKvVersion.v1, allowReservedMountSegments: true, retryDelayMs: 0 });
+    t.after(() => { guarded.close(); allowing.close(); });
+    // An error, not a missing secret: a collection doesn't go on to answer from a later source.
+    let asked = 0;
+    const later = {
+      decrypt: async () => { asked++; return 1; },
+      maxDecryptedLength: async () => { asked++; return 16; },
+    };
+    const collection = new ProtectedCacheCollection(guarded, later);
+    for (const name of ['sys/policies', 'team/auth/x', 'SYS/policies', 'identity#key']) {
+      for (const cache of [guarded, collection]) {
+        await assert.rejects(cache.decrypt(name, new Uint8Array(16)),
+          (error) => error instanceof InvalidArgumentError && /allowReservedMountSegments/.test(error.message), name);
+      }
+    }
+    assert.equal(asked, 0);
+    assert.equal(await guarded.decrypt('system/policies', new Uint8Array(16)), 0); // only a whole segment
+    assert.deepEqual(vault.reads, ['system/policies']);
+    assert.equal(await allowing.decrypt('sys/policies', new Uint8Array(16)), 1);
   });
 });

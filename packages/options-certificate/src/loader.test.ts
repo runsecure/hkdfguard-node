@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { constants, publicEncrypt, verify, X509Certificate } from 'node:crypto';
+import { constants, createHash, generateKeyPairSync, publicEncrypt, verify, X509Certificate } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -13,6 +13,8 @@ import {
   InvalidCertificateOptionsError, KeyFileError, KeyFileTrust, NativeProviderRequiredError, NoPasswordSourceError, NoPrivateKeyError, PasswordNotFoundError,
   UnsupportedCertificateError, WrongPasswordError, type CertificateOptions,
 } from './index.js';
+import type { Decryption } from './keys.js';
+import { ProviderKeySource } from './loaded.js';
 
 // Where the files the tests write go: a folder readTrustedFile trusts, or none, with the file tests skipped.
 const { directory, skip, cleanUp } = trustedDirectory('hkdfguard-certificate-test-');
@@ -80,6 +82,19 @@ describe('CertificateOptionsLoader from a store', () => {
     await loaded.close();
   });
 
+  // Security review L18: the provider key source left the refusal to Node's implicit-rejection check,
+  // which a provider ignoring the parameter, or --security-revert=CVE-2023-46809, gets past. Here the
+  // source is over a key Node can decrypt PKCS #1 v1.5 with, as such a provider would let it.
+  it('refuses RSA PKCS #1 v1.5 decryption with a provider key itself, before the key sees the ciphertext', async () => {
+    const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const source = new ProviderKeySource('tpm2', privateKey, Buffer.from('-----BEGIN TSS2 PRIVATE KEY-----\n-----END TSS2 PRIVATE KEY-----\n'));
+    const pkcs1 = publicEncrypt({ key: publicKey, padding: constants.RSA_PKCS1_PADDING }, Buffer.from('secret'));
+    await assert.rejects(source.decrypt(pkcs1, { scheme: 'pkcs1', hash: 'sha256', label: Buffer.alloc(0) } satisfies Decryption),
+      (e: unknown) => e instanceof UnsupportedCertificateError && /provider 'tpm2'/.test((e as Error).message) && /Bleichenbacher/.test((e as Error).message));
+    const oaep = publicEncrypt({ key: publicKey, oaepHash: 'sha256' }, Buffer.from('secret'));
+    assert.equal((await source.decrypt(oaep, { scheme: 'oaep', hash: 'sha256', label: Buffer.alloc(0) } satisfies Decryption)).toString(), 'secret');
+  });
+
   it('refuses RSA PKCS #1 v1.5 decryption with a store key, before the store sees the ciphertext', async () => {
     const certificateEntry = entry(-1, 30);
     const loaded = await loader({ platform, store: new FakeStore([certificateEntry]) }).load(storeOptions());
@@ -119,6 +134,31 @@ describe('CertificateOptionsLoader from a store', () => {
       (error: Error) => error instanceof CertificateNotFoundError && /2 certificate\(s\) .* are all expired, not yet valid, or without a private key/.test(error.message));
     await assert.rejects(loader({ platform, store: new FakeStore([entry(-30, -1)]) }).load(storeOptions(SUBJECT, false)),
       /are all expired or not yet valid\.$/);
+  });
+
+  it('chooses a store certificate only by every pin given - Issuer and Thumbprint - and by the subject alone without them', async () => {
+    const caKey = rsaKey();
+    const ours = entry(-1, 30, { issuer: { key: caKey, name: 'CN=Contoso Issuing CA, O=Contoso' } });
+    const theirs = entry(-1, 400, { issuer: { key: rsaKey(), name: 'CN=Other CA' } }); // expires later: chosen without a pin
+    const sha256 = createHash('sha256').update(ours.der).digest('hex');
+    const sha1 = createHash('sha1').update(ours.der).digest('hex');
+    const pick = async (options: CertificateOptions) => {
+      const loaded = await loader({ platform, store: new FakeStore([theirs, ours]) }).load(options);
+      await loaded.close();
+      return loaded.certificate.raw;
+    };
+    assert.ok((await pick(storeOptions())).equals(theirs.der));
+    assert.ok((await pick({ windows: { subject: SUBJECT, issuer: 'cn=contoso issuing ca, o=CONTOSO' } })).equals(ours.der));
+    // Upper case, with separators and the mark a certificate viewer's copy brings, SHA-256 or SHA-1; no subject needed.
+    const spaced = '\u200e' + sha256.toUpperCase().match(/../g)!.join(' ');
+    assert.ok((await pick({ windows: { subject: SUBJECT }, thumbprint: spaced })).equals(ours.der));
+    assert.ok((await pick({ windows: {}, thumbprint: sha1.match(/../g)!.join(':') })).equals(ours.der));
+    // A pin no certificate meets finds none, whatever else matches - and the message names every pin.
+    await assert.rejects(pick({ windows: { subject: SUBJECT, issuer: 'CN=Contoso Issuing CA' } }), (error: Error) => error instanceof CertificateNotFoundError
+      && error.message === `The LocalMachine My store holds no certificate whose subject is '${SUBJECT}' and issuer is 'CN=Contoso Issuing CA'.`);
+    await assert.rejects(pick({ windows: { subject: 'CN=other' }, thumbprint: sha256 }), (error: Error) => error instanceof CertificateNotFoundError
+      && error.message === `The LocalMachine My store holds no certificate whose subject is 'CN=other' and thumbprint is ${sha256.toUpperCase()}.`);
+    await assert.rejects(pick({ windows: {}, thumbprint: '00'.repeat(32) }), /holds no certificate whose thumbprint is 0{64}\.$/);
   });
 
   it('reads a macOS keychain as a store', async () => {
@@ -238,6 +278,25 @@ describe('CertificateOptionsLoader from a file', { skip }, () => {
     await loaded.close();
   });
 
+  it('holds a PKCS#12 file read for its certificate alone to the same protection, with or without a password', async () => {
+    const key = rsaKey(1);
+    const only = { requirePrivateKey: false };
+    const noMac = write('certs.pfx', pkcs12({ keys: [], certificates: [certificate(key)], certificateEncryption: 'none', mac: 'none' }));
+    const plainKey = (password?: Buffer) => write(password ? 'stray.pfx' : 'stray-nopass.pfx',
+      pkcs12({ keys: [key.privateKey], certificates: [certificate(key)], ...(password ? { password } : {}), keyEncryption: 'none', certificateEncryption: 'none', mac: 'sha256' }));
+    const refused = (pattern: RegExp) => (error: Error) => error instanceof InvalidCertificateFileError && pattern.test(error.message);
+    const withPassword = loader({ passwords: new FakePasswords() });
+    await assert.rejects(withPassword.load(pfxOptions(noMac, 'tls-password', only)), refused(/no integrity MAC/));
+    await assert.rejects(withPassword.load(pfxOptions(plainKey(utf8()), 'tls-password', only)), refused(/isn't encrypted/));
+    await assert.rejects(loader().load(pfxOptions(noMac, null, only)), refused(/no integrity MAC.*AllowUnprotectedPrivateKey/));
+    await assert.rejects(loader().load(pfxOptions(plainKey(), null, only)), refused(/isn't encrypted.*AllowUnprotectedPrivateKey/));
+    for (const path of [noMac, plainKey()]) {
+      const loaded = await loader().load(pfxOptions(path, null, { ...only, allowUnprotected: true }));
+      assert.equal(loaded.hasPrivateKey, false);
+      await loaded.close();
+    }
+  });
+
   it('needs a PKCS#12 password even for the certificate alone', async () => {
     const passwords = new FakePasswords();
     const loaded = await loader({ passwords }).load(pfxOptions(fixture('openssl-aes.pfx'), 'tls-password', { requirePrivateKey: false }));
@@ -331,6 +390,35 @@ describe('CertificateOptionsLoader from a file', { skip }, () => {
       assert.ok(loaded.certificate.raw.equals(der));
       await loaded.close();
     }
+  });
+
+  it('refuses a certificate file that holds a private key too, of any kind, naming the option', async () => {
+    const key = rsaKey();
+    const crt = pem(certificate(key));
+    const encrypted = key.privateKey.export({ format: 'pem', type: 'pkcs8', cipher: 'aes-256-cbc', passphrase: utf8() });
+    const refused = (setting: string) => (error: Error) => error instanceof InvalidCertificateFileError
+      && error.message === `${setting} holds a private key. Give the certificate alone there, and the key in its own file or provider.`;
+    const keyPath = write('own.key', encrypted);
+    for (const privateKey of [encrypted, ...(['pkcs8', 'pkcs1'] as const).map((type) => key.privateKey.export({ format: 'pem', type })),
+      ecKey().privateKey.export({ format: 'pem', type: 'sec1' })]) {
+      for (const combined of [[crt, Buffer.from(privateKey)], [Buffer.from(privateKey), crt]]) {
+        const path = write('combined.pem', Buffer.concat(combined));
+        await assert.rejects(loader({ passwords: new FakePasswords() }).load(pemOptions(path, keyPath)), refused('File.Path'));
+        await assert.rejects(loader().load(pemOptions(path, undefined, null, { requirePrivateKey: false })), refused('File.Path'));
+        await assert.rejects(loader({ platform: 'linux' }).load({ linux: { certificateFile: path }, requirePrivateKey: false }), refused('Linux.CertificateFile'));
+      }
+    }
+  });
+
+  it("refuses a file certificate that isn't the one Thumbprint pins", async () => {
+    const der = certificate(rsaKey());
+    const path = write('pinned.crt', pem(der));
+    const options = pemOptions(path, undefined, null, { requirePrivateKey: false });
+    const loaded = await loader().load({ ...options, thumbprint: createHash('sha256').update(der).digest('hex') });
+    await loaded.close();
+    const other = 'ab'.repeat(20);
+    await assert.rejects(loader().load({ ...options, thumbprint: other }), (error: Error) => error instanceof CertificateNotFoundError
+      && error.message === `The certificate '${SUBJECT}' (thumbprint ${createHash('sha1').update(der).digest('hex').toUpperCase()}) isn't the one Thumbprint pins (${other}).`);
   });
 
   it('refuses a file certificate not valid now, or without its key', async () => {

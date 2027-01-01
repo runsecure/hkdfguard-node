@@ -1,3 +1,4 @@
+import type { RemoteSecretCacheOptions } from '@runsecure/hkdfguard-cache';
 import type { Logger } from '@runsecure/hkdfguard-diagnostics';
 import type { VaultConnectionOptions } from '@runsecure/hkdfguard-integration-hashicorpvault';
 
@@ -19,7 +20,7 @@ export type VaultKvVersion = (typeof VaultKvVersion)[keyof typeof VaultKvVersion
  * those options say; a 404 naming an error isn't retried. Every member is optional; the values are
  * checked by the cache's constructor.
  */
-export interface HashiCorpVaultSecretCacheOptions extends VaultConnectionOptions {
+export interface HashiCorpVaultSecretCacheOptions extends VaultConnectionOptions, RemoteSecretCacheOptions {
   /** The engine's version. Default {@link VaultKvVersion.v2}. */
   readonly kvVersion?: VaultKvVersion;
 

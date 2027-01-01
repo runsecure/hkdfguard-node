@@ -1,4 +1,5 @@
 import { InvalidArgumentError, jsonErrorLocation, jsonKind } from '@runsecure/hkdfguard-abstractions';
+import { asciiLower, configurationMember, duplicateJsonMember, quoteOptionName } from '@runsecure/hkdfguard-abstractions/internal';
 
 /** Which certificate store location a {@link CertificateStoreOptions} opens, as .NET names them. */
 export const StoreLocation = {
@@ -70,6 +71,12 @@ export interface CertificateStoreOptions {
    * case - never as a substring, so "CN=api" doesn't match "CN=api.example.com".
    */
   subject?: string;
+  /**
+   * The certificate's issuer distinguished name, optional: when set, a certificate whose subject is
+   * the one named is chosen only if its issuer is this one too - compared as Subject is. Pins the CA,
+   * so that a certificate another CA in the store's trust issued with the same subject isn't chosen.
+   */
+  issuer?: string;
 }
 
 /**
@@ -86,7 +93,10 @@ export interface CertificateStoreOptions {
 export interface LinuxOpenSslProviderOptions {
   /** The OpenSSL provider that holds the key: "tpm2" (the default) or "pkcs11". */
   provider?: string;
-  /** The key, as the provider names it: a `pkcs11:` URI, or the path to a TPM key blob. */
+  /**
+   * The key, as the provider names it: a `pkcs11:` URI, or the path to a TPM key blob. A URI holding
+   * the token's PIN (`pin-value`) is refused: name the PIN's file with `pin-source=file:...` instead.
+   */
   keyUri?: string;
   /** The certificate, PEM- or DER-encoded, without its key; absolute. */
   certificateFile?: string;
@@ -149,6 +159,12 @@ export interface CertificateOptions {
    * TLS server or client certificate, or used to sign; false for one only to be trusted.
    */
   requirePrivateKey?: boolean;
+  /**
+   * The certificate's SHA-1 (40 hex digits) or SHA-256 (64) thumbprint, optional: when set, the
+   * certificate loaded must be this one - whatever the source. Separators (space, ':', '-') and case
+   * are ignored. With a store source it is chosen by it, and its Subject is then optional.
+   */
+  thumbprint?: string;
 }
 
 // .NET's enum values, as configuration may give them by number.
@@ -164,10 +180,11 @@ const fail = (message: string) => new InvalidArgumentError(message, 'ERR_HKDFGUA
  * Reads {@link CertificateOptions} from a parsed configuration section - an object from JSON, YAML or
  * an environment mapping. Keys match a field ignoring case, so a .NET appsettings.json section
  * ("MacOS", "StoreLocation", "KeyUri", "PasswordSecretName") and camelCase ("macOS", "keyUri") both
- * read. An enum is matched by name ignoring case, or by .NET's number for it; one that is neither is
- * kept as given, for the validator to report. Booleans may be given as strings ("true"), as an
- * environment variable supplies them. A null value leaves its field unset. The result is not
- * validated: the validator, or the loader, does that.
+ * read. Only ASCII case is ignored, as .NET folds, so a look-alike letter (the Kelvin sign for K)
+ * makes an unknown key. An enum is matched by name ignoring case, or by .NET's number for it; one
+ * that is neither is kept as given, for the validator to report. Booleans may be given as strings
+ * ("true"), as an environment variable supplies them. A null value leaves its field unset. The
+ * result is not validated: the validator, or the loader, does that.
  *
  * Unlike .NET's binder, an unknown key is an error, never silently ignored: it is most likely a typo
  * that would otherwise leave a safe default in place of what was meant.
@@ -178,7 +195,7 @@ const fail = (message: string) => new InvalidArgumentError(message, 'ERR_HKDFGUA
  * name the key and the kind of value found, never the value.
  */
 export function certificateOptionsFromObject(settings: unknown, where = 'Certificate'): CertificateOptions {
-  const reader = new SectionReader(settings, where, ['windows', 'macOS', 'linux', 'file', 'requirePrivateKey']);
+  const reader = new SectionReader(settings, where, ['windows', 'macOS', 'linux', 'file', 'requirePrivateKey', 'thumbprint']);
   const options: CertificateOptions = {};
   const windows = reader.read('windows', store);
   if (windows !== undefined) options.windows = windows;
@@ -190,6 +207,8 @@ export function certificateOptionsFromObject(settings: unknown, where = 'Certifi
   if (file !== undefined) options.file = file;
   const requirePrivateKey = reader.read('requirePrivateKey', boolean);
   if (requirePrivateKey !== undefined) options.requirePrivateKey = requirePrivateKey;
+  const thumbprint = reader.read('thumbprint', string);
+  if (thumbprint !== undefined) options.thumbprint = thumbprint;
   return options;
 }
 
@@ -198,8 +217,8 @@ export function certificateOptionsFromObject(settings: unknown, where = 'Certifi
  * appsettings.json, or a nested path such as "Kestrel:Certificate"; "" reads the whole document.
  * Section names match ignoring case; the section itself is read as {@link certificateOptionsFromObject} reads it.
  *
- * @throws InvalidArgumentError ('ERR_HKDFGUARD_INVALID_OPTIONS_JSON') bad JSON, a missing section, or
- * anything certificateOptionsFromObject refuses
+ * @throws InvalidArgumentError ('ERR_HKDFGUARD_INVALID_OPTIONS_JSON') bad JSON, a member named twice
+ * in one object (anywhere in the document), a missing section, or anything certificateOptionsFromObject refuses
  */
 export function certificateOptionsFromJson(document: string, section = 'Certificate'): CertificateOptions {
   let node: unknown;
@@ -208,10 +227,15 @@ export function certificateOptionsFromJson(document: string, section = 'Certific
   } catch (error) {
     throw fail(`Reading certificate options section '${section}': invalid JSON${jsonErrorLocation(error)}.`);
   }
+  // JSON.parse keeps the last of two members of one name. Option names aren't secret, so it's named.
+  const duplicate = duplicateJsonMember(document);
+  if (duplicate !== undefined) throw fail(`Reading certificate options section '${section}': the JSON document names '${duplicate}' more than once in one object.`);
+  let path = '';
   for (const name of section === '' ? [] : section.split(':')) {
-    const child = isObject(node) ? memberIgnoringCase(node, name) : undefined;
+    const child = isObject(node) ? configurationMember(node, name, path === '' ? 'the JSON document' : path, fail) : undefined;
     if (child === undefined) throw fail(`The JSON document has no '${section}' section.`);
     node = child;
+    path = path === '' ? name : `${path}:${name}`;
   }
   return certificateOptionsFromObject(node, section === '' ? 'Certificate' : section);
 }
@@ -222,10 +246,11 @@ class SectionReader {
 
   constructor(settings: unknown, readonly where: string, fields: readonly string[]) {
     if (!isObject(settings)) throw fail(`'${where}' must be an object, got ${jsonKind(settings)}.`);
-    const known = new Map(fields.map((field) => [field.toLowerCase(), field]));
+    // ASCII case only, as .NET's configuration folds: a look-alike letter is another name (security review L33).
+    const known = new Map(fields.map((field) => [asciiLower(field), field]));
     for (const [key, value] of Object.entries(settings)) {
-      const field = known.get(key.toLowerCase());
-      if (field === undefined) throw fail(`'${where}' has an unknown key '${key}'. Known keys: ${fields.map(pascal).join(', ')}.`);
+      const field = known.get(asciiLower(key));
+      if (field === undefined) throw fail(`'${where}' has an unknown key ${quoteOptionName(key)}. Known keys: ${fields.map(pascal).join(', ')}.`);
       if (this.#values.has(field)) throw fail(`'${where}' gives '${pascal(field)}' more than once.`);
       this.#values.set(field, value);
     }
@@ -258,7 +283,7 @@ function enumeration<E extends string>(names: readonly E[], numbers: Record<numb
     if (typeof value !== 'string') throw fail(`'${where}' must be a string, got ${jsonKind(value)}.`);
     const text = value.trim();
     if (/^[+-]?\d+$/.test(text)) return numbers[Number(text)] ?? value;
-    return names.find((name) => name.toLowerCase() === text.toLowerCase()) ?? value; // not one: the validator says so
+    return names.find((name) => asciiLower(name) === asciiLower(text)) ?? value; // not one: the validator says so
   };
 }
 
@@ -267,7 +292,7 @@ const storeName = enumeration(Object.values(StoreName), STORE_NAME_NUMBERS);
 const fileFormat = enumeration(Object.values(CertificateFileFormat), FORMAT_NUMBERS);
 
 function store(value: unknown, where: string): CertificateStoreOptions {
-  const reader = new SectionReader(value, where, ['storeLocation', 'storeName', 'subject']);
+  const reader = new SectionReader(value, where, ['storeLocation', 'storeName', 'subject', 'issuer']);
   const options: CertificateStoreOptions = {};
   const location = reader.read('storeLocation', storeLocation);
   if (location !== undefined) options.storeLocation = location;
@@ -275,6 +300,8 @@ function store(value: unknown, where: string): CertificateStoreOptions {
   if (name !== undefined) options.storeName = name;
   const subject = reader.read('subject', string);
   if (subject !== undefined) options.subject = subject;
+  const issuer = reader.read('issuer', string);
+  if (issuer !== undefined) options.issuer = issuer;
   return options;
 }
 
@@ -308,12 +335,6 @@ function certificateFile(value: unknown, where: string): CertificateFileOptions 
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function memberIgnoringCase(object: Record<string, unknown>, name: string): unknown {
-  const lower = name.toLowerCase();
-  const key = Object.keys(object).find((k) => k.toLowerCase() === lower);
-  return key === undefined ? undefined : object[key];
 }
 
 /** The store location, name and format these options give, with .NET's defaults filled in. */

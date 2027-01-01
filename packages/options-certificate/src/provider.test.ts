@@ -17,7 +17,7 @@ import {
   CertificateOptionsLoader, InvalidCertificateFileError, OpenSslProviderUnavailableError, UnsupportedCertificateError, type CertificateOptions,
 } from './index.js';
 import { decodeBase64, pemBlocks } from './pem.js';
-import { pkcs11UriPem } from './provider.js';
+import { checkProviderKeyFile, pkcs11UriPem } from './provider.js';
 
 // Where the files the tests write go: a folder readTrustedFile trusts, or none, with those tests skipped.
 const { directory, skip, cleanUp } = trustedDirectory('hkdfguard-certificate-provider-');
@@ -72,6 +72,20 @@ describe('Linux OpenSSL provider keys', () => {
     writeFileSync(keyPath, `x-----BEGIN X-----\n${ecKey().privateKey.export({ format: 'pem', type: 'pkcs8' }) as string}x-----END X-----\n`);
     await assert.rejects(loader({ platform: 'linux' }).load({ linux: { keyUri: keyPath, certificateFile: certificatePath } }),
       (error: Error) => error instanceof InvalidCertificateFileError && /holds another BEGIN line/.test(error.message));
+  });
+
+  it("takes a provider key file holding only a provider's keys, and refuses any other label", () => {
+    const block = (label: string) => `-----BEGIN ${label}-----\nAAAA\n-----END ${label}-----\n`;
+    checkProviderKeyFile(Buffer.from(block('TSS2 PRIVATE KEY')), '/k.pem');
+    checkProviderKeyFile(pkcs11UriPem('pkcs11:token=t;object=o;type=private'), '/k.pem');
+    // Labels OpenSSL decodes into the process that no short deny-list names, and others besides.
+    for (const label of ['DSA PRIVATE KEY', 'OPENSSH PRIVATE KEY', 'ANY PRIVATE KEY', 'CERTIFICATE', 'TSS2 KEY BLOB']) {
+      assert.throws(() => checkProviderKeyFile(Buffer.from(block('TSS2 PRIVATE KEY') + block(label)), '/k.pem'),
+        (error: Error) => error instanceof InvalidCertificateFileError
+          && error.message === `'/k.pem' holds a PEM block labelled "${label}", not a key an OpenSSL provider holds: a Linux source's key file holds only `
+            + 'a TSS2 PRIVATE KEY or a PKCS#11 PROVIDER URI.', label);
+    }
+    assert.throws(() => checkProviderKeyFile(Buffer.from(block('PRIVATE KEY')), '/k.pem'), /a key OpenSSL would read into the process/);
   });
 
   it('reads a block only as far as its END line, and none inside another', () => {

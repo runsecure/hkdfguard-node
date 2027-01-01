@@ -3,7 +3,8 @@ import { HkdfGuardError } from '@runsecure/hkdfguard-abstractions';
 /**
  * A pull found no value for one or more of the secrets named - .NET's KeyNotFoundException from
  * PullSecretsAsync: a secret that doesn't exist, has no such key, or whose value there is empty or
- * isn't a value. Every other secret was kept, and can still be written. Names every secret missing,
+ * isn't a value. Every other secret was kept, but the incomplete set is written only by a writer made
+ * with allowPartial: true. Names every secret missing,
  * in the order they were named; never a value.
  */
 export class SecretsNotFoundError extends HkdfGuardError {

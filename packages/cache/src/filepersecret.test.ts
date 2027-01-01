@@ -1,7 +1,8 @@
 import { strict as assert } from 'node:assert';
 import { randomBytes, randomInt } from 'node:crypto';
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { inspect } from 'node:util';
 import { describe, it, type TestContext } from 'node:test';
 import { SpanStatusCode } from '@opentelemetry/api';
 import {
@@ -9,7 +10,7 @@ import {
 } from '@runsecure/hkdfguard-abstractions';
 import { AttributeNames, HkdfGuardTelemetry, MetricNames, SpanNames } from '@runsecure/hkdfguard-diagnostics';
 import { DefaultFormatProvider, KeyRing } from '@runsecure/hkdfguard-dek';
-import { FILE_TOO_LARGE, KeyFileError, KeyFileTrust } from '@runsecure/hkdfguard-securefile';
+import { FILE_TOO_LARGE, INVALID_KEY_FILE, KeyFileError, KeyFileTrust } from '@runsecure/hkdfguard-securefile';
 import {
   capturingLogger, keyFileDirectory, RecordingKey, useMetricRecorder, useSpanRecorder, windowsCurrentUserSid,
 } from '@runsecure/hkdfguard-test-support';
@@ -35,7 +36,7 @@ interface Fixture {
   folder: string;
   trust: KeyFileTrust;
   ring: KeyRing;
-  cache(): FilePerSecretCache;
+  cache(clock?: () => number): FilePerSecretCache;
   /** Writes value to name's file, encrypted as a pipeline or deployer would: bound to that name. */
   write(name: string, value: string, suffix?: string): void;
 }
@@ -49,7 +50,7 @@ function fixture(t: TestContext, ring = ringWith(1)): Fixture | undefined {
     folder,
     trust,
     ring,
-    cache: () => new FilePerSecretCache(folder, trust, ring, new DefaultFormatProvider()),
+    cache: (clock) => new FilePerSecretCache(folder, trust, ring, new DefaultFormatProvider(), undefined, clock),
     write: (name, value, suffix = '') => writeFileSync(join(folder, name), ring.createProtector(configurationPurpose(name)).encrypt(value) + suffix),
   };
 }
@@ -180,31 +181,73 @@ describe('FilePerSecretCache: loading', () => {
     assert.equal(await get(f.cache(), 'item'), 'second');
   });
 
-  it('does not remember a missing secret, so a file added later is found', async (t) => {
+  it('lists the folder at most every five seconds, so a file added later is found within them', async (t) => {
     const f = fixture(t);
     if (f === undefined) return;
-    const cache = f.cache();
+    f.write('old', 'v');
+    let now = 1_000;
+    const cache = f.cache(() => now);
     assert.equal(await cache.decrypt('item', new Uint8Array(16)), 0);
 
     f.write('item', 'value');
+    now += FilePerSecretCache.LISTING_LIFETIME_MS - 1;
+    // Lookups of names that aren't there - whoever chooses them - read the folder no more than once.
+    assert.deepEqual(await Promise.all(Array.from({ length: 50 }, (_, i) => cache.decrypt(`absent-${i}`, new Uint8Array(16)))), Array(50).fill(0));
+    assert.equal(await cache.decrypt('item', new Uint8Array(16)), 0);
+    assert.equal(await get(cache, 'old'), 'v');
+
+    now += 1;
     assert.equal(await get(cache, 'item'), 'value');
   });
 
-  it('caches only so many spellings of one name, however many are looked up', async (t) => {
+  it('refuses a clock that is not a function', (t) => {
     const f = fixture(t);
     if (f === undefined) return;
-    // Ten spellings differing only in case: one file where the filesystem ignores case, ten where it
-    // doesn't - each holding a value bound to the name whatever its case.
-    const spellings = Array.from({ length: 10 }, (_, i) => 'secretname'.slice(0, i) + 'secretname'[i]!.toUpperCase() + 'secretname'.slice(i + 1));
-    for (const spelling of spellings) f.write(spelling, 'value');
-    const cache = f.cache();
-    for (const spelling of spellings) assert.equal(await get(cache, spelling), 'value', spelling);
+    assert.throws(() => f.cache(5 as never), TypeError);
+  });
 
-    // With the files gone, what was cached still answers; a spelling past the limit never was.
-    for (const spelling of spellings) rmSync(join(f.folder, spelling), { force: true });
-    const cached = spellings.slice(0, FilePerSecretCache.MAX_CACHED_SPELLINGS);
-    for (const spelling of cached) assert.equal(await get(cache, spelling), 'value', spelling);
-    for (const spelling of spellings.slice(FilePerSecretCache.MAX_CACHED_SPELLINGS)) await assertMissing(cache, spelling);
+  it('refuses files whose names differ only in case, without naming them', async (t) => {
+    const f = fixture(t);
+    if (f === undefined) return;
+    f.write('db-password', 'one');
+    if (existsSync(join(f.folder, 'DB-Password'))) return t.skip("this folder's filesystem ignores case");
+    f.write('DB-Password', 'two');
+    f.write('other', 'v');
+    let now = 0;
+    const cache = f.cache(() => now);
+    for (const name of ['db-password', 'DB-Password', 'DB-PASSWORD']) {
+      await assert.rejects(get(cache, name), (error: KeyFileError) => error.code === INVALID_KEY_FILE && !/db-password/i.test(error.message));
+    }
+    assert.equal(await get(cache, 'other'), 'v');
+    rmSync(join(f.folder, 'DB-Password'));
+    now = FilePerSecretCache.LISTING_LIFETIME_MS;
+    assert.equal(await get(cache, 'db-password'), 'one');
+  });
+
+  it('finds a file by every spelling of its name, all sharing one cached value', async (t) => {
+    const f = fixture(t);
+    if (f === undefined) return;
+    f.write('Db-Password', 'one');
+    const cache = f.cache();
+    // First by a spelling the folder doesn't hold, so it is found whatever the filesystem.
+    assert.equal(await get(cache, 'DB-PASSWORD'), 'one');
+
+    // Another spelling that read the file again would see the change, or nothing.
+    f.write('Db-Password', 'two');
+    assert.equal(await get(cache, 'db-password'), 'one');
+    rmSync(join(f.folder, 'Db-Password'));
+    for (const name of ['Db-Password', 'dB-pAsSwOrD']) assert.equal(await get(cache, name), 'one', name);
+    await assertMissing(f.cache(), 'Db-Password');
+  });
+
+  it('ignores ASCII case alone', async (t) => {
+    const f = fixture(t);
+    if (f === undefined) return;
+    f.write('key', 'value');
+    const cache = f.cache();
+    assert.equal(await get(cache, 'KEY'), 'value');
+    // The Kelvin sign lower-cases to 'k', but isn't one to the binding.
+    await assertMissing(cache, '\u212aey');
   });
 
   it('reports a missing or empty file as missing', async (t) => {
@@ -243,11 +286,12 @@ describe('FilePerSecretCache: names', () => {
   });
 
   it('refuses Windows device names and a trailing dot, which would name another file or a device', () => {
-    for (const name of ['con', 'CON', 'Nul', 'nul.txt', 'aux', 'prn.key', 'com1', 'COM9.json', 'lpt1', 'LPT3.bin', 'key.', 'a..']) {
+    for (const name of ['con', 'CON', 'Nul', 'nul.txt', 'aux', 'prn.key', 'com1', 'COM9.json', 'lpt1', 'LPT3.bin', 'com0', 'LPT0.txt', 'com\u00b9', 'lpt\u00b3.x',
+      'key.', 'a..']) {
       assert.ok(!FilePerSecretCache.isValidName(name), name);
     }
     // Names that only start like one are names.
-    for (const name of ['console', 'nullable', 'com10', 'com0', 'lpt', 'auxiliary.txt', 'prod__con', 'a.b']) {
+    for (const name of ['console', 'nullable', 'com10', 'lpt00', 'lpt', 'auxiliary.txt', 'prod__con', 'a.b']) {
       assert.ok(FilePerSecretCache.isValidName(name), name);
     }
   });
@@ -301,11 +345,17 @@ describe('FilePerSecretCache: refusals', () => {
     const f = fixture(t);
     if (f === undefined) return;
     f.write('item', 'value');
-    const untrusted = new FilePerSecretCache(f.folder, KeyFileTrust.administratorsOnly, f.ring, new DefaultFormatProvider());
-
     const refused = (e: unknown) => e instanceof KeyFileError && e.code === 'EACCES' && e.message.includes('not trusted');
-    await assert.rejects(untrusted.decrypt('item', new Uint8Array(16)), refused);
-    await assert.rejects(untrusted.maxDecryptedLength('item'), refused);
+    const create = () => new FilePerSecretCache(f.folder, KeyFileTrust.administratorsOnly, f.ring, new DefaultFormatProvider());
+
+    if (process.platform === 'win32') {
+      // On Windows the folder is checked when the cache is made (security review L21).
+      assert.throws(create, refused);
+    } else {
+      const untrusted = create();
+      await assert.rejects(untrusted.decrypt('item', new Uint8Array(16)), refused);
+      await assert.rejects(untrusted.maxDecryptedLength('item'), refused);
+    }
     assert.equal(await get(f.cache(), 'item'), 'value');
   });
 
@@ -345,7 +395,7 @@ describe('FilePerSecretCache: keys', () => {
   it('refuses a value under a key version the ring doesn\'t hold', async (t) => {
     const f = fixture(t);
     if (f === undefined) return;
-    writeFileSync(join(f.folder, 'item'), new DefaultFormatProvider().format({ keyVersion: 7, value: new Uint8Array(randomBytes(40)) }));
+    writeFileSync(join(f.folder, 'item'), new DefaultFormatProvider().format(7, new TextEncoder().encode(randomBytes(40).toString('base64'))));
 
     await assert.rejects(f.cache().decrypt('item', new Uint8Array(64)), KeyNotFoundError);
   });
@@ -384,7 +434,8 @@ describe('FilePerSecretCache: construction', () => {
     writeFileSync(join(folder, 'file'), '');
     for (const missing of [join(folder, 'absent'), join(folder, 'file')]) {
       assert.throws(() => new FilePerSecretCache(missing, trust, ring, format),
-        (e: unknown) => e instanceof KeyFileError && e.code === 'ENOENT' && e.message.includes("doesn't exist"));
+        // On Windows the location check, made first, reports it (security review L21).
+        (e: unknown) => e instanceof KeyFileError && e.code === 'ENOENT' && /doesn't exist|was not found/.test(e.message));
     }
     assert.equal(new FilePerSecretCache(folder, trust, ring, format).folderPath, resolve(folder));
   });
@@ -447,6 +498,7 @@ describe('FilePerSecretCache: telemetry', () => {
         assert.equal(points.get(key), count, result);
       }
 
+      assert.ok(!withEventId(1).some((e) => e.message.includes('failing')));
       const failures = withEventId(2);
       assert.equal(failures.length, 1);
       assert.equal(failures[0]!.message, 'hkdfguard.cache.populate failed.');
@@ -455,6 +507,26 @@ describe('FilePerSecretCache: telemetry', () => {
       await metrics.dispose();
       await spans.dispose();
       restore();
+    }
+  });
+
+  it("names the file in a failure's error, but in no log entry or span while sensitive logging is off", { skip: isWindows || isRoot }, async (t) => {
+    const f = fixture(t);
+    if (f === undefined) return;
+    f.write('db-password', 'value');
+    chmodSync(join(f.folder, 'db-password'), 0o666); // anyone could have written it
+    const { logger, withEventId } = capturingLogger();
+    const spans = useSpanRecorder();
+    try {
+      const cache = new FilePerSecretCache(f.folder, f.trust, f.ring, new DefaultFormatProvider(), logger);
+      // Looked up by another spelling: the error quotes the file's own.
+      await assert.rejects(cache.decrypt('DB-PASSWORD', new Uint8Array(16)), /db-password/);
+      assert.equal(withEventId(2).length, 1);
+      const shown = inspect([withEventId(2), spans.spans().map((s) => [s.status, s.events])], { depth: 9, showHidden: true });
+      assert.match(shown, /\[redacted\]/);
+      assert.doesNotMatch(shown, /db-password/i);
+    } finally {
+      await spans.dispose();
     }
   });
 });

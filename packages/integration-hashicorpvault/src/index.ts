@@ -2,8 +2,8 @@
  * HkdfGuard's integration with HashiCorp Vault - the Node port of the .NET, Java and Python
  * HkdfGuard.Integration.HashiCorpVault libraries: VaultClient, a port of vault-client-go - generic
  * reads and writes, and typed methods generated from Vault's OpenAPI spec - with tokens held only
- * protected by the key ring; and what every HkdfGuard Vault integration (the transit key wrapper,
- * the KV secret cache) shares, through Node's own http and https clients with no third-party
+ * protected by the key ring; and what every HkdfGuard Vault integration (the KV secret cache, the
+ * pipeline writer) shares, through Node's own http and https clients with no third-party
  * dependency:
  *
  *  - VaultTlsOptions: the CA certificates trusted and the client certificate presented - PEM, or
@@ -19,11 +19,12 @@
  *    withRetries, sendAttempt, readBody, readVaultErrors...).
  */
 export {
-  describeAnswer, MAX_ERROR_BODY_LENGTH, readBody, readVaultErrors, SecureBuffer, vaultRefusal,
+  describeAnswer, MAX_ERROR_BODY_LENGTH, readBody, readKvRefusal, readVaultErrors, SecureBuffer, vaultRefusal, type KvReadRefusal,
 } from './body.js';
 export {
-  apiBase, checkConnectionOptions, checkConnectionSettings, checkTlsOptions, DEFAULT_RETRY_DELAY_MS, DEFAULT_TIMEOUT_MS, isValidPath, isValidSegment,
-  MAX_RETRY_COUNT, MAX_RETRY_DELAY_MS, MAX_TIMEOUT_MS, MIN_RETRY_COUNT, NAMESPACE_HEADER, REQUEST_HEADER, retryDelay, TOKEN_HEADER, type VaultApiBase,
+  apiBase, checkConnectionOptions, checkConnectionSettings, checkSecretsMountPath, checkTlsOptions, DEFAULT_RETRY_DELAY_MS, DEFAULT_TIMEOUT_MS,
+  isAllowedSecretPathAfterMount, isValidPath, isValidSegment,
+  MAX_RETRY_COUNT, MAX_RETRY_DELAY_MS, MAX_TIMEOUT_MS, MIN_RETRY_COUNT, NAMESPACE_HEADER, ownConnectionOptions, REQUEST_HEADER, retryDelay, TOKEN_HEADER, type VaultApiBase,
   type VaultConnectionOptions, type VaultConnectionSettings,
 } from './connection.js';
 export { VaultRequestError } from './errors.js';
@@ -31,7 +32,7 @@ export {
   checkProtectedToken, chunksOf, copyTokenWithin, createVaultAgent, decryptToken, getTokenWithin, httpsAgentFor, invalidTokenError, isTransient,
   markTransient, putProtectedToken, putToken, runWithin, sendAttempt, vaultHeaders, VaultConnector, withRetries,
 } from './http.js';
-export { UNVERIFIED_WARNING_CODE, VaultTlsOptions, type VaultTlsAgentOptions } from './tls.js';
+export { MIN_TLS_VERSION, UNVERIFIED_WARNING_CODE, VaultTlsOptions, type VaultTlsAgentOptions } from './tls.js';
 /** Who besides administrators may have written the TLS files ({@link VaultTlsOptions.fileTrust}), and the error a refused file is read with. */
 export { KeyFileError, KeyFileTrust, type KeyFileTrustOptions } from '@runsecure/hkdfguard-securefile';
 export {

@@ -1,13 +1,15 @@
 import {
-  AlreadyExistsError, cacheMatchKey, type KeyRing, type KeyTrackingValue, type ProtectedCache as ProtectedCacheContract,
+  AlreadyExistsError, cacheMatchKey, wipe, type KeyRing, type KeyTrackingValue, type ProtectedCache as ProtectedCacheContract,
   type ProtectedReadOnlyCache,
 } from '@runsecure/hkdfguard-abstractions';
-import { AttributeNames, CacheMetrics, HkdfGuardLog, HkdfGuardTelemetry, Results, SpanNames, type Logger } from '@runsecure/hkdfguard-diagnostics';
+import {
+  AttributeNames, CacheMetrics, HkdfGuardLog, HkdfGuardTelemetry, recordException, Results, SpanNames, type Logger,
+} from '@runsecure/hkdfguard-diagnostics';
 import { Store, type CacheSource } from './store.js';
 
 /** Options for a {@link ProtectedCache}. */
 export interface ProtectedCacheOptions {
-  /** Receives each failed operation, and - while sensitive logging is enabled - each successful one. */
+  /** Receives each failed operation, and - while sensitive logging is enabled - each value added, once it is stored, and each name fetched from the source. */
   logger?: Logger;
   /** Consulted when a name asked for isn't stored yet. */
   source?: CacheSource;
@@ -17,6 +19,10 @@ export interface ProtectedCacheOptions {
  * The read/write protected cache: values are encrypted under the key ring's current key when
  * stored and bound to their names; names match ignoring ASCII case only. Nothing here holds
  * plaintext beyond a single call. The key ring is the caller's: the cache never closes keys.
+ *
+ * When the ring rotates, the cache re-encrypts every value under the new key while the old one still
+ * decrypts (KeyRing.addRotationCallback), so values outlive the key they were stored under. A value
+ * that fails to re-encrypt is logged, keeps its old key, and expires once that key is retired.
  */
 // Set by ProtectedCache's static block.
 let entriesOf: (cache: ProtectedCache) => Map<string, KeyTrackingValue>;
@@ -32,10 +38,30 @@ export function cacheEntriesForTests(cache: ProtectedCache): Map<string, KeyTrac
 export class ProtectedCache implements ProtectedCacheContract {
   readonly #store: Store;
   readonly #logger: Logger | undefined;
+  // Held here: the ring holds its callbacks weakly, so this lives exactly as long as the cache.
+  readonly #onRotated = (): void => this.#reEncryptAfterRotation();
 
   constructor(ring: KeyRing, options: ProtectedCacheOptions = {}) {
-    this.#store = new Store(ring, options.source);
+    this.#store = new Store(ring, options.source, options.logger);
     this.#logger = options.logger;
+    ring.addRotationCallback?.(this.#onRotated);
+  }
+
+  #reEncryptAfterRotation(): void {
+    const telemetry = HkdfGuardTelemetry.cache;
+    const operation = SpanNames.cache.reEncrypt;
+    let failures: { error: unknown; matchKey?: string }[] = [];
+    telemetry.withSpan(operation, (span) => {
+      failures = this.#store.reEncryptUnderCurrentKey();
+      for (const { error, matchKey } of failures) {
+        const failure = telemetry.loggedError(error, ...(matchKey === undefined ? [] : [matchKey]));
+        try { recordException(span, failure); } catch { /* the application's tracer */ }
+        try { HkdfGuardLog.operationFailed(this.#logger, operation, failure); } catch { /* the application's logger */ }
+      }
+    });
+    try {
+      CacheMetrics.operations.add(1, { [AttributeNames.operationName]: operation, [AttributeNames.result]: failures.length === 0 ? Results.success : Results.error });
+    } catch { /* the application's meter */ }
   }
 
   /**
@@ -67,16 +93,21 @@ export class ProtectedCache implements ProtectedCacheContract {
       telemetry.withSpan(operation, (span) => {
         if (telemetry.enableSensitiveLogging) {
           telemetry.logSensitiveOperation(span, operation, { [AttributeNames.name]: name, [AttributeNames.plaintextLength]: plaintext.length });
-          HkdfGuardLog.sensitiveOperationLogged(this.#logger, operation, name);
         }
         put(cacheMatchKey(name), this.#store.encrypt(name, plaintext));
-      });
+      }, () => [name]);
     } catch (error) {
       result = Results.error;
-      HkdfGuardLog.operationFailed(this.#logger, operation, error);
+      HkdfGuardLog.operationFailed(this.#logger, operation, telemetry.loggedError(error, name));
       throw error;
     } finally {
+      // Zeroed on every path, not only once encrypted: a name that isn't one fails before the store sees the plaintext.
+      if (plaintext instanceof Uint8Array) wipe(plaintext);
       CacheMetrics.operations.add(1, { [AttributeNames.operationName]: operation, [AttributeNames.result]: result });
+    }
+    // Only now: a record that says "completed" must not precede the outcome.
+    if (telemetry.enableSensitiveLogging) {
+      try { HkdfGuardLog.sensitiveOperationLogged(this.#logger, operation, name); } catch { /* the application's logger: the value is stored */ }
     }
   }
 
@@ -104,8 +135,10 @@ export class ProtectedCache implements ProtectedCacheContract {
 export class ReadOnlyProtectedCache implements ProtectedReadOnlyCache {
   readonly #store: Store;
 
-  constructor(ring: KeyRing, source: CacheSource) {
-    this.#store = new Store(ring, source);
+  /** @param options `logger` receives each failed fetch and each failure to decrypt a stored value, and - while
+   *   sensitive logging is enabled - each name fetched */
+  constructor(ring: KeyRing, source: CacheSource, options: Pick<ProtectedCacheOptions, 'logger'> = {}) {
+    this.#store = new Store(ring, source, options.logger);
   }
 
   decrypt(name: string, result: Uint8Array, signal?: AbortSignal): Promise<number> {

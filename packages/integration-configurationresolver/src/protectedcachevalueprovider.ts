@@ -1,4 +1,5 @@
 import { wipe, type ProtectedReadOnlyCache } from '@runsecure/hkdfguard-abstractions';
+import { optionalSwitch, ownOptions } from '@runsecure/hkdfguard-abstractions/internal';
 import { StringValuesNotAllowedError } from './errors.js';
 import type { KeyReader } from './reader.js';
 import { ValueProviderBase, ValueStatus, type BytesResult, type ValueResult } from './valueproviders.js';
@@ -34,12 +35,17 @@ export class ProtectedCacheValueProvider extends ValueProviderBase {
   /** Whether tryGetValue may return a value as a string. */
   readonly allowStringValues: boolean;
 
-  /** @throws TypeError cache is undefined or null */
+  /**
+   * @throws TypeError cache is undefined or null
+   * @throws InvalidArgumentError options has a member other than allowStringValues, or it isn't a boolean
+   */
   constructor(cache: ProtectedReadOnlyCache, options: ProtectedCacheValueProviderOptions = {}) {
     super();
     if (cache === undefined || cache === null) throw new TypeError('cache must not be undefined.');
     this.#cache = cache;
-    this.allowStringValues = options.allowStringValues ?? false;
+    // Its own member only, and a boolean: 'false' from configuration would otherwise allow strings (security review L35, H16).
+    const own = ownOptions(options, ['allowStringValues'], 'ProtectedCacheValueProviderOptions');
+    this.allowStringValues = optionalSwitch(own.allowStringValues, 'allowStringValues');
   }
 
   /** The cache values are read from. */

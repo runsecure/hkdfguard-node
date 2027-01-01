@@ -54,15 +54,21 @@ function attributesMatch(a: Attribute, b: Attribute): boolean {
   return Buffer.isBuffer(a.value) && Buffer.isBuffer(b.value) && a.value.equals(b.value);
 }
 
-// Ignoring case as .NET's OrdinalIgnoreCase does: character by character, one for one, so "ß" doesn't become "SS".
+// Ignoring case character by character, one for one, so "ß" doesn't become "SS" - but never folding
+// a non-ASCII character onto an ASCII one: .NET's OrdinalIgnoreCase folds the dotless "ı" to "I" and
+// the long "ſ" to "S", so a certificate for "apı.example.com" would match "api.example.com". "é" and
+// "É" still match each other.
 function fold(text: string): string {
   let out = '';
   for (const c of text) {
     const upper = c.toUpperCase();
-    out += [...upper].length === 1 ? upper : c;
+    const ascii = c.charCodeAt(0) < 0x80;
+    out += [...upper].length === 1 && (ascii || upper.charCodeAt(0) >= 0x80) ? upper : c;
   }
   return out;
 }
+
+const UTF8 = new TextDecoder('utf-8', { fatal: true });
 
 /**
  * A distinguished name: its relative distinguished names in the order it is written - most specific
@@ -145,8 +151,12 @@ function quote(value: string | Buffer): string {
 function decodeValue(value: Element): string | Buffer {
   const contents = value.contents;
   switch (value.tag) {
-    case 0x0c: // UTF8String
-      return contents.toString('utf8');
+    case 0x0c: // UTF8String: malformed UTF-8 is refused, never read as U+FFFD (which a configured U+FFFD would match)
+      try {
+        return UTF8.decode(contents);
+      } catch {
+        throw new DerError("A UTF8String isn't UTF-8.");
+      }
     case 0x12: // NumericString
     case 0x13: // PrintableString
     case 0x14: // TeletexString, read as Latin-1, as Windows and .NET read it
@@ -162,7 +172,11 @@ function decodeValue(value: Element): string | Buffer {
     case 0x1c: { // UniversalString
       if (contents.length % 4 !== 0) throw new DerError("A UniversalString isn't whole characters.");
       let text = '';
-      for (let i = 0; i < contents.length; i += 4) text += String.fromCodePoint(contents.readUInt32BE(i));
+      for (let i = 0; i < contents.length; i += 4) {
+        const point = contents.readUInt32BE(i);
+        if (point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)) throw new DerError('A UniversalString holds a value that is no character.');
+        text += String.fromCodePoint(point);
+      }
       return text;
     }
     default:

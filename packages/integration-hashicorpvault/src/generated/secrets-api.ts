@@ -3,7 +3,7 @@
 import type { VaultRequestOptions } from '../client-options.js';
 import type { JsonValue } from '../json.js';
 import type { VaultResponse } from '../response.js';
-import { SEND, type VaultSender, escapePathSegment, mountPathOr, queryParameters } from '../sender.js';
+import { SEND, type VaultSender, escapePathSegment, escapeSecretPath, escapeSingleSegment, queryParameters, secretsMountPathOr } from '../sender.js';
 import {
   KvV2ConfigureRequest,
   KvV2DeleteVersionsRequest,
@@ -141,7 +141,7 @@ export class SecretsApi {
    * @throws VaultResponseError Vault refuses the request
    */
   async kvV1Read(path: string, options?: VaultRequestOptions): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'kv-v1')) + '/' + escapePathSegment(path);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'kv-v1')) + '/' + escapeSecretPath(path, options);
     const query = queryParameters(options);
     return this.#sender[SEND]('GET', requestPath, undefined, query, options, (json) => json.readJsonRecord());
   }
@@ -165,7 +165,7 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'kv-v1')) + '/' + escapePathSegment(path);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'kv-v1')) + '/' + escapeSecretPath(path, options);
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => writer.value(request), query, options, (json) => json.readJsonRecord());
   }
@@ -183,7 +183,7 @@ export class SecretsApi {
    * @throws VaultResponseError Vault refuses the request
    */
   async kvV1Delete(path: string, options?: VaultRequestOptions): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'kv-v1')) + '/' + escapePathSegment(path);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'kv-v1')) + '/' + escapeSecretPath(path, options);
     const query = queryParameters(options);
     return this.#sender[SEND]('DELETE', requestPath, undefined, query, options, (json) => json.readJsonRecord());
   }
@@ -201,7 +201,7 @@ export class SecretsApi {
    * @throws VaultResponseError Vault refuses the request
    */
   async kvV1List(path: string, options?: VaultRequestOptions): Promise<VaultResponse<StandardListResponse> | undefined> {
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'kv-v1')) + '/' + escapePathSegment(path) + '/';
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'kv-v1')) + '/' + escapeSecretPath(path, options) + '/';
     const query = queryParameters(options);
     query.push(['list', 'true']);
     return this.#sender[SEND]('GET', requestPath, undefined, query, options, StandardListResponse.read);
@@ -218,7 +218,7 @@ export class SecretsApi {
    * @throws VaultResponseError Vault refuses the request
    */
   async kvV2ReadConfiguration(options?: VaultRequestOptions): Promise<VaultResponse<KvV2ReadConfigurationResponse> | undefined> {
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'kv-v2')) + '/config';
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'kv-v2')) + '/config';
     const query = queryParameters(options);
     return this.#sender[SEND]('GET', requestPath, undefined, query, options, KvV2ReadConfigurationResponse.read);
   }
@@ -236,7 +236,7 @@ export class SecretsApi {
    */
   async kvV2Configure(request: KvV2ConfigureRequest, options?: VaultRequestOptions): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'kv-v2')) + '/config';
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'kv-v2')) + '/config';
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => KvV2ConfigureRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -253,7 +253,7 @@ export class SecretsApi {
    * @throws VaultResponseError Vault refuses the request
    */
   async kvV2Read(path: string, options?: VaultRequestOptions): Promise<VaultResponse<KvV2ReadResponse> | undefined> {
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'kv-v2')) + '/data/' + escapePathSegment(path);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'kv-v2')) + '/data/' + escapePathSegment(path);
     const query = queryParameters(options);
     return this.#sender[SEND]('GET', requestPath, undefined, query, options, KvV2ReadResponse.read);
   }
@@ -272,7 +272,7 @@ export class SecretsApi {
    */
   async kvV2Write(path: string, request: KvV2WriteRequest, options?: VaultRequestOptions): Promise<VaultResponse<KvV2WriteResponse> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'kv-v2')) + '/data/' + escapePathSegment(path);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'kv-v2')) + '/data/' + escapePathSegment(path);
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => KvV2WriteRequest.write(writer, request), query, options, KvV2WriteResponse.read);
   }
@@ -289,7 +289,7 @@ export class SecretsApi {
    * @throws VaultResponseError Vault refuses the request
    */
   async kvV2Delete(path: string, options?: VaultRequestOptions): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'kv-v2')) + '/data/' + escapePathSegment(path);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'kv-v2')) + '/data/' + escapePathSegment(path);
     const query = queryParameters(options);
     return this.#sender[SEND]('DELETE', requestPath, undefined, query, options, (json) => json.readJsonRecord());
   }
@@ -312,7 +312,7 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'kv-v2')) + '/delete/' + escapePathSegment(path);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'kv-v2')) + '/delete/' + escapePathSegment(path);
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => KvV2DeleteVersionsRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -335,7 +335,7 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'kv-v2')) + '/destroy/' + escapePathSegment(path);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'kv-v2')) + '/destroy/' + escapePathSegment(path);
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => KvV2DestroyVersionsRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -352,7 +352,7 @@ export class SecretsApi {
    * @throws VaultResponseError Vault refuses the request
    */
   async kvV2ReadMetadata(path: string, options?: VaultRequestOptions): Promise<VaultResponse<KvV2ReadMetadataResponse> | undefined> {
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'kv-v2')) + '/metadata/' + escapePathSegment(path);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'kv-v2')) + '/metadata/' + escapePathSegment(path);
     const query = queryParameters(options);
     return this.#sender[SEND]('GET', requestPath, undefined, query, options, KvV2ReadMetadataResponse.read);
   }
@@ -375,7 +375,7 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'kv-v2')) + '/metadata/' + escapePathSegment(path);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'kv-v2')) + '/metadata/' + escapePathSegment(path);
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => KvV2WriteMetadataRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -395,7 +395,7 @@ export class SecretsApi {
     path: string,
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'kv-v2')) + '/metadata/' + escapePathSegment(path);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'kv-v2')) + '/metadata/' + escapePathSegment(path);
     const query = queryParameters(options);
     return this.#sender[SEND]('DELETE', requestPath, undefined, query, options, (json) => json.readJsonRecord());
   }
@@ -412,7 +412,7 @@ export class SecretsApi {
    * @throws VaultResponseError Vault refuses the request
    */
   async kvV2List(path: string, options?: VaultRequestOptions): Promise<VaultResponse<StandardListResponse> | undefined> {
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'kv-v2')) + '/metadata/' + escapePathSegment(path) + '/';
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'kv-v2')) + '/metadata/' + escapePathSegment(path) + '/';
     const query = queryParameters(options);
     query.push(['list', 'true']);
     return this.#sender[SEND]('GET', requestPath, undefined, query, options, StandardListResponse.read);
@@ -430,7 +430,7 @@ export class SecretsApi {
    * @throws VaultResponseError Vault refuses the request
    */
   async kvV2ReadSubkeys(path: string, options?: VaultRequestOptions): Promise<VaultResponse<KvV2ReadSubkeysResponse> | undefined> {
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'kv-v2')) + '/subkeys/' + escapePathSegment(path);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'kv-v2')) + '/subkeys/' + escapePathSegment(path);
     const query = queryParameters(options);
     return this.#sender[SEND]('GET', requestPath, undefined, query, options, KvV2ReadSubkeysResponse.read);
   }
@@ -453,7 +453,7 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'kv-v2')) + '/undelete/' + escapePathSegment(path);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'kv-v2')) + '/undelete/' + escapePathSegment(path);
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => KvV2UndeleteVersionsRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -470,7 +470,7 @@ export class SecretsApi {
    * @throws VaultResponseError Vault refuses the request
    */
   async transitBackUpKey(name: string, options?: VaultRequestOptions): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/backup/' + escapePathSegment(name);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/backup/' + escapeSingleSegment(name, 'name');
     const query = queryParameters(options);
     return this.#sender[SEND]('GET', requestPath, undefined, query, options, (json) => json.readJsonRecord());
   }
@@ -494,11 +494,11 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     const requestPath = '/v1/'
-      + escapePathSegment(mountPathOr(options, 'transit'))
+      + escapePathSegment(secretsMountPathOr(options, 'transit'))
       + '/byok-export/'
-      + escapePathSegment(destination)
+      + escapeSingleSegment(destination, 'destination')
       + '/'
-      + escapePathSegment(source);
+      + escapeSingleSegment(source, 'source');
     const query = queryParameters(options);
     return this.#sender[SEND]('GET', requestPath, undefined, query, options, (json) => json.readJsonRecord());
   }
@@ -524,13 +524,13 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     const requestPath = '/v1/'
-      + escapePathSegment(mountPathOr(options, 'transit'))
+      + escapePathSegment(secretsMountPathOr(options, 'transit'))
       + '/byok-export/'
-      + escapePathSegment(destination)
+      + escapeSingleSegment(destination, 'destination')
       + '/'
-      + escapePathSegment(source)
+      + escapeSingleSegment(source, 'source')
       + '/'
-      + escapePathSegment(version);
+      + escapeSingleSegment(version, 'version');
     const query = queryParameters(options);
     return this.#sender[SEND]('GET', requestPath, undefined, query, options, (json) => json.readJsonRecord());
   }
@@ -546,7 +546,7 @@ export class SecretsApi {
    * @throws VaultResponseError Vault refuses the request
    */
   async transitReadCacheConfiguration(options?: VaultRequestOptions): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/cache-config';
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/cache-config';
     const query = queryParameters(options);
     return this.#sender[SEND]('GET', requestPath, undefined, query, options, (json) => json.readJsonRecord());
   }
@@ -567,7 +567,7 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/cache-config';
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/cache-config';
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitConfigureCacheRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -583,7 +583,7 @@ export class SecretsApi {
    * @throws VaultResponseError Vault refuses the request
    */
   async transitReadKeysConfiguration(options?: VaultRequestOptions): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/config/keys';
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/config/keys';
     const query = queryParameters(options);
     return this.#sender[SEND]('GET', requestPath, undefined, query, options, (json) => json.readJsonRecord());
   }
@@ -604,7 +604,7 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/config/keys';
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/config/keys';
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitConfigureKeysRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -631,11 +631,11 @@ export class SecretsApi {
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
     const requestPath = '/v1/'
-      + escapePathSegment(mountPathOr(options, 'transit'))
+      + escapePathSegment(secretsMountPathOr(options, 'transit'))
       + '/datakey/'
-      + escapePathSegment(plaintext)
+      + escapeSingleSegment(plaintext, 'plaintext')
       + '/'
-      + escapePathSegment(name);
+      + escapeSingleSegment(name, 'name');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitGenerateDataKeyRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -658,7 +658,7 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/decrypt/' + escapePathSegment(name);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/decrypt/' + escapeSingleSegment(name, 'name');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitDecryptRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -681,7 +681,7 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/encrypt/' + escapePathSegment(name);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/encrypt/' + escapeSingleSegment(name, 'name');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitEncryptRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -700,11 +700,11 @@ export class SecretsApi {
    */
   async transitExportKey(name: string, type: string, options?: VaultRequestOptions): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     const requestPath = '/v1/'
-      + escapePathSegment(mountPathOr(options, 'transit'))
+      + escapePathSegment(secretsMountPathOr(options, 'transit'))
       + '/export/'
-      + escapePathSegment(type)
+      + escapeSingleSegment(type, 'type')
       + '/'
-      + escapePathSegment(name);
+      + escapeSingleSegment(name, 'name');
     const query = queryParameters(options);
     return this.#sender[SEND]('GET', requestPath, undefined, query, options, (json) => json.readJsonRecord());
   }
@@ -729,13 +729,13 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     const requestPath = '/v1/'
-      + escapePathSegment(mountPathOr(options, 'transit'))
+      + escapePathSegment(secretsMountPathOr(options, 'transit'))
       + '/export/'
-      + escapePathSegment(type)
+      + escapeSingleSegment(type, 'type')
       + '/'
-      + escapePathSegment(name)
+      + escapeSingleSegment(name, 'name')
       + '/'
-      + escapePathSegment(version);
+      + escapeSingleSegment(version, 'version');
     const query = queryParameters(options);
     return this.#sender[SEND]('GET', requestPath, undefined, query, options, (json) => json.readJsonRecord());
   }
@@ -753,7 +753,7 @@ export class SecretsApi {
    */
   async transitHash(request: TransitHashRequest, options?: VaultRequestOptions): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/hash';
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/hash';
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitHashRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -776,7 +776,10 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/hash/' + escapePathSegment(urlalgorithm);
+    const requestPath = '/v1/'
+      + escapePathSegment(secretsMountPathOr(options, 'transit'))
+      + '/hash/'
+      + escapeSingleSegment(urlalgorithm, 'urlalgorithm');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitHashWithAlgorithmRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -799,7 +802,7 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/hmac/' + escapePathSegment(name);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/hmac/' + escapeSingleSegment(name, 'name');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitGenerateHmacRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -825,11 +828,11 @@ export class SecretsApi {
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
     const requestPath = '/v1/'
-      + escapePathSegment(mountPathOr(options, 'transit'))
+      + escapePathSegment(secretsMountPathOr(options, 'transit'))
       + '/hmac/'
-      + escapePathSegment(name)
+      + escapeSingleSegment(name, 'name')
       + '/'
-      + escapePathSegment(urlalgorithm);
+      + escapeSingleSegment(urlalgorithm, 'urlalgorithm');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitGenerateHmacWithAlgorithmRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -845,7 +848,7 @@ export class SecretsApi {
    * @throws VaultResponseError Vault refuses the request
    */
   async transitListKeys(options?: VaultRequestOptions): Promise<VaultResponse<StandardListResponse> | undefined> {
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/keys/';
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/keys/';
     const query = queryParameters(options);
     query.push(['list', 'true']);
     return this.#sender[SEND]('GET', requestPath, undefined, query, options, StandardListResponse.read);
@@ -863,7 +866,7 @@ export class SecretsApi {
    * @throws VaultResponseError Vault refuses the request
    */
   async transitReadKey(name: string, options?: VaultRequestOptions): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/keys/' + escapePathSegment(name);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/keys/' + escapeSingleSegment(name, 'name');
     const query = queryParameters(options);
     return this.#sender[SEND]('GET', requestPath, undefined, query, options, (json) => json.readJsonRecord());
   }
@@ -886,7 +889,7 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/keys/' + escapePathSegment(name);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/keys/' + escapeSingleSegment(name, 'name');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitCreateKeyRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -903,7 +906,7 @@ export class SecretsApi {
    * @throws VaultResponseError Vault refuses the request
    */
   async transitDeleteKey(name: string, options?: VaultRequestOptions): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/keys/' + escapePathSegment(name);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/keys/' + escapeSingleSegment(name, 'name');
     const query = queryParameters(options);
     return this.#sender[SEND]('DELETE', requestPath, undefined, query, options, (json) => json.readJsonRecord());
   }
@@ -926,7 +929,11 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/keys/' + escapePathSegment(name) + '/config';
+    const requestPath = '/v1/'
+      + escapePathSegment(secretsMountPathOr(options, 'transit'))
+      + '/keys/'
+      + escapeSingleSegment(name, 'name')
+      + '/config';
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitConfigureKeyRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -949,7 +956,7 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/keys/' + escapePathSegment(name) + '/csr';
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/keys/' + escapeSingleSegment(name, 'name') + '/csr';
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitGenerateCsrForKeyRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -972,7 +979,11 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/keys/' + escapePathSegment(name) + '/import';
+    const requestPath = '/v1/'
+      + escapePathSegment(secretsMountPathOr(options, 'transit'))
+      + '/keys/'
+      + escapeSingleSegment(name, 'name')
+      + '/import';
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitImportKeyRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -995,7 +1006,11 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/keys/' + escapePathSegment(name) + '/import_version';
+    const requestPath = '/v1/'
+      + escapePathSegment(secretsMountPathOr(options, 'transit'))
+      + '/keys/'
+      + escapeSingleSegment(name, 'name')
+      + '/import_version';
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitImportKeyVersionRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -1018,7 +1033,11 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/keys/' + escapePathSegment(name) + '/rotate';
+    const requestPath = '/v1/'
+      + escapePathSegment(secretsMountPathOr(options, 'transit'))
+      + '/keys/'
+      + escapeSingleSegment(name, 'name')
+      + '/rotate';
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitRotateKeyRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -1041,7 +1060,11 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/keys/' + escapePathSegment(name) + '/set-certificate';
+    const requestPath = '/v1/'
+      + escapePathSegment(secretsMountPathOr(options, 'transit'))
+      + '/keys/'
+      + escapeSingleSegment(name, 'name')
+      + '/set-certificate';
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitSetCertificateForKeyRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -1064,7 +1087,7 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/keys/' + escapePathSegment(name) + '/trim';
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/keys/' + escapeSingleSegment(name, 'name') + '/trim';
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitTrimKeyRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -1085,7 +1108,7 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/random';
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/random';
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitGenerateRandomRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -1109,7 +1132,7 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/random/' + escapePathSegment(source);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/random/' + escapeSingleSegment(source, 'source');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitGenerateRandomWithSourceRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -1136,11 +1159,11 @@ export class SecretsApi {
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
     const requestPath = '/v1/'
-      + escapePathSegment(mountPathOr(options, 'transit'))
+      + escapePathSegment(secretsMountPathOr(options, 'transit'))
       + '/random/'
-      + escapePathSegment(source)
+      + escapeSingleSegment(source, 'source')
       + '/'
-      + escapePathSegment(urlbytes);
+      + escapeSingleSegment(urlbytes, 'urlbytes');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitGenerateRandomWithSourceAndBytesRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -1163,7 +1186,7 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/random/' + escapePathSegment(urlbytes);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/random/' + escapeSingleSegment(urlbytes, 'urlbytes');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitGenerateRandomWithBytesRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -1184,7 +1207,7 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/restore';
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/restore';
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitRestoreKeyRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -1207,7 +1230,7 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/restore/' + escapePathSegment(name);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/restore/' + escapeSingleSegment(name, 'name');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitRestoreAndRenameKeyRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -1230,7 +1253,7 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/rewrap/' + escapePathSegment(name);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/rewrap/' + escapeSingleSegment(name, 'name');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitRewrapRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -1253,7 +1276,7 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/sign/' + escapePathSegment(name);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/sign/' + escapeSingleSegment(name, 'name');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitSignRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -1279,11 +1302,11 @@ export class SecretsApi {
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
     const requestPath = '/v1/'
-      + escapePathSegment(mountPathOr(options, 'transit'))
+      + escapePathSegment(secretsMountPathOr(options, 'transit'))
       + '/sign/'
-      + escapePathSegment(name)
+      + escapeSingleSegment(name, 'name')
       + '/'
-      + escapePathSegment(urlalgorithm);
+      + escapeSingleSegment(urlalgorithm, 'urlalgorithm');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitSignWithAlgorithmRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -1306,7 +1329,7 @@ export class SecretsApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/verify/' + escapePathSegment(name);
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/verify/' + escapeSingleSegment(name, 'name');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitVerifyRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -1332,11 +1355,11 @@ export class SecretsApi {
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
     const requestPath = '/v1/'
-      + escapePathSegment(mountPathOr(options, 'transit'))
+      + escapePathSegment(secretsMountPathOr(options, 'transit'))
       + '/verify/'
-      + escapePathSegment(name)
+      + escapeSingleSegment(name, 'name')
       + '/'
-      + escapePathSegment(urlalgorithm);
+      + escapeSingleSegment(urlalgorithm, 'urlalgorithm');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TransitVerifyWithAlgorithmRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -1352,7 +1375,7 @@ export class SecretsApi {
    * @throws VaultResponseError Vault refuses the request
    */
   async transitReadWrappingKey(options?: VaultRequestOptions): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
-    const requestPath = '/v1/' + escapePathSegment(mountPathOr(options, 'transit')) + '/wrapping_key';
+    const requestPath = '/v1/' + escapePathSegment(secretsMountPathOr(options, 'transit')) + '/wrapping_key';
     const query = queryParameters(options);
     return this.#sender[SEND]('GET', requestPath, undefined, query, options, (json) => json.readJsonRecord());
   }

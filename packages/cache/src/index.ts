@@ -38,7 +38,7 @@ export { EmptyValueError, type CacheSource } from './store.js';
 export { ProtectedCache, ReadOnlyProtectedCache, type ProtectedCacheOptions } from './cache.js';
 export { ProtectedCacheCollection } from './collection.js';
 export { FilePerSecretCache } from './filepersecret.js';
-export { RemoteSecretCache, SecretNameMatching, SecretValueSink } from './remote.js';
+export { RemoteSecretCache, SecretNameMatching, SecretValueSink, type RemoteSecretCacheOptions } from './remote.js';
 export { SecretJsonBody, type SecretJsonCaptureOptions } from './secretjson.js';
 export { ErrorResponseBody } from './errorbody.js';
 export { InvalidSecretDataError } from './errors.js';

@@ -1,8 +1,8 @@
 /**
  * Errors shared across implementations. Each has a stable `code` (Node convention), so callers can
  * test `error instanceof KeyNotFoundError` or `error.code === 'ERR_HKDFGUARD_KEY_NOT_FOUND'` - the
- * latter also works across duplicate copies of this package. Every cipher, key wrapper and cache
- * reports the same errors for the same situations, so callers handle them the same way whichever
+ * latter also works across duplicate copies of this package. Every crypto provider and cache reports
+ * the same errors for the same situations, so callers handle them the same way whichever
  * implementation is plugged in.
  */
 export class HkdfGuardError extends Error {
@@ -76,8 +76,9 @@ export class AuthenticationFailedError extends HkdfGuardError {
 }
 
 /**
- * A crypto provider has failed closed under its refresh-failure policy: its key is zeroed and every
- * operation fails until a background refresh succeeds again.
+ * The native library has suspended access to a key: it could not refresh the key against its KEK
+ * and its policy fails closed, so every operation under the key fails until a refresh succeeds.
+ * The native audit log says why.
  */
 export class KeyAccessSuspendedError extends HkdfGuardError {
   constructor(message: string) {
@@ -96,5 +97,16 @@ export class EncryptionLimitReachedError extends HkdfGuardError {
 export class ClosedError extends HkdfGuardError {
   constructor(message = 'This object has been closed.') {
     super('ERR_HKDFGUARD_CLOSED', message);
+  }
+}
+
+/**
+ * What was asked for isn't available here: the platform has no implementation of an algorithm, or
+ * the feature needs the native library (a key file, a native ephemeral key) and this crypto provider
+ * factory has none.
+ */
+export class UnsupportedPlatformError extends HkdfGuardError {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super('ERR_HKDFGUARD_UNSUPPORTED_PLATFORM', message, options);
   }
 }

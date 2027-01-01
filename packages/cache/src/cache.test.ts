@@ -6,7 +6,7 @@ import {
 } from '@runsecure/hkdfguard-abstractions';
 import { HkdfGuardTelemetry, MetricNames } from '@runsecure/hkdfguard-diagnostics';
 import { KeyRing } from '@runsecure/hkdfguard-dek';
-import { capturingLogger, FakeKeyWrapper, RecordingFactory, RecordingKey, useMetricRecorder } from '@runsecure/hkdfguard-test-support';
+import { capturingLogger, RecordingFactory, RecordingKey, useMetricRecorder, useSpanRecorder } from '@runsecure/hkdfguard-test-support';
 import { cacheEntriesForTests, ProtectedCache, ReadOnlyProtectedCache } from './cache.js';
 import { ProtectedCacheCollection } from './collection.js';
 import { EmptyValueError, type CacheSource } from './store.js';
@@ -22,6 +22,17 @@ function ringWith(...versions: number[]): { ring: KeyRing; keys: Map<number, Rec
     keys.set(v, key);
   }
   return { ring, keys };
+}
+
+/** A ring that never calls rotation callbacks: a ProtectedCache on it keeps values under their old key. */
+class QuietRing extends KeyRing {
+  override addRotationCallback(): void {}
+}
+
+function quietRingWith(...versions: number[]): { ring: KeyRing } {
+  const ring = new QuietRing();
+  for (const v of versions) ring.add(v, new RecordingKey());
+  return { ring };
 }
 
 const newCache = (options = {}) => new ProtectedCache(ringWith(1).ring, options);
@@ -67,6 +78,12 @@ describe('ProtectedCache', () => {
     assert.throws(() => cache.add('item', duplicate));
     assert.throws(() => cache.add('bad\uD800name', badName));
     assert.ok(isZero(ok) && isZero(duplicate) && isZero(badName));
+    // A name that isn't a string fails before the store sees the plaintext: zeroed all the same.
+    for (const name of [42, undefined, null, {}]) {
+      const plaintext = utf8('secret');
+      assert.throws(() => cache.addOrUpdate(name as never, plaintext));
+      assert.ok(isZero(plaintext), String(name));
+    }
   });
 
   it('refuses a duplicate name in any ASCII case, keeping the first value', async () => {
@@ -181,7 +198,7 @@ describe('expiry with key retirement', () => {
   }
 
   it('treats a value under a retired key as missing, and lets add store the name again', async () => {
-    const { ring } = ringWith(1);
+    const { ring } = quietRingWith(1);
     const cache = new ProtectedCache(ring);
     cache.add('item', utf8('old'));
     await rotateAndRetire(ring);
@@ -196,7 +213,7 @@ describe('expiry with key retirement', () => {
   });
 
   it('lets add replace an expired value without first reading it', async () => {
-    const { ring } = ringWith(1);
+    const { ring } = quietRingWith(1);
     const cache = new ProtectedCache(ring);
     cache.add('item', utf8('old'));
     await rotateAndRetire(ring);
@@ -205,7 +222,7 @@ describe('expiry with key retirement', () => {
   });
 
   it('fetches a value under a retired key again, under the current key', async () => {
-    const { ring } = ringWith(1);
+    const { ring } = quietRingWith(1);
     const source = new FakeSource({ db: 'secret' });
     const cache = new ProtectedCache(ring, { source });
     assert.equal(await get(cache, 'db'), 'secret');
@@ -247,6 +264,62 @@ describe('expiry with key retirement', () => {
   });
 });
 
+describe('re-encryption on rotation', () => {
+  it('re-encrypts every value under the new key while the old one still decrypts, so values outlive it', async () => {
+    const { ring, keys } = ringWith(1);
+    const cache = new ProtectedCache(ring);
+    cache.add('first', utf8('one'));
+    cache.add('Second', utf8('two'));
+    const next = new RecordingKey();
+    ring.add(2, next);
+    assert.deepEqual([...cacheEntriesForTests(cache).values()].map((e) => e.keyVersion), [2, 2]);
+    assert.equal(keys.get(1)!.decryptAads.length, 2);
+    assert.deepEqual(next.encryptAads, [cacheAad('FIRST'), cacheAad('SECOND')]);
+    assert.equal(await ring.remove(1), true);
+    assert.equal(await get(cache, 'first'), 'one');
+    assert.equal(await get(cache, 'second'), 'two');
+  });
+
+  it('survives many rotations and retirements', async () => {
+    const { ring } = ringWith(1);
+    const cache = new ProtectedCache(ring);
+    cache.add('item', utf8('value'));
+    for (let v = 2; v <= 6; v++) {
+      ring.add(v, new RecordingKey());
+      await ring.remove(v - 1);
+    }
+    assert.equal(await get(cache, 'item'), 'value');
+  });
+
+  it('leaves values under the current key alone, and is not triggered by an older version', () => {
+    const { ring } = ringWith(2);
+    const cache = new ProtectedCache(ring);
+    cache.add('item', utf8('value'));
+    const before = cacheEntriesForTests(cache).get('ITEM');
+    ring.add(1, new RecordingKey());
+    assert.equal(cacheEntriesForTests(cache).get('ITEM'), before);
+  });
+
+  it('logs a value it cannot re-encrypt, which keeps its old key', async () => {
+    const { ring, keys } = ringWith(1);
+    const { logger, withEventId } = capturingLogger();
+    const cache = new ProtectedCache(ring, { logger });
+    cache.add('good', utf8('fine'));
+    cache.add('bad', utf8('broken'));
+    const entries = cacheEntriesForTests(cache);
+    const bad = entries.get('BAD')!;
+    const tampered = Uint8Array.from(bad.value);
+    tampered[0] = tampered[0] === 0x41 ? 0x42 : 0x41;
+    entries.set('BAD', { ...bad, value: tampered });
+    ring.add(2, new RecordingKey());
+    assert.equal(entries.get('GOOD')!.keyVersion, 2);
+    assert.equal(entries.get('BAD')!.keyVersion, 1);
+    assert.equal(withEventId(2).length, 1);
+    assert.match(withEventId(2)[0]!.message, /hkdfguard\.cache\.re_encrypt failed/);
+    assert.ok(keys.get(1));
+  });
+});
+
 describe('telemetry', () => {
   it('logs sensitive operations while enabled, and every failure', async () => {
     const telemetry = HkdfGuardTelemetry.cache;
@@ -257,7 +330,8 @@ describe('telemetry', () => {
       cache.add('item', utf8('value'));
       assert.throws(() => cache.add('item', utf8('duplicate')));
       assert.throws(() => cache.addOrUpdate('empty', new Uint8Array(0)));
-      assert.equal(withEventId(1).length, 3);
+      // Only what succeeded is logged as completed.
+      assert.deepEqual(withEventId(1).map((e) => e.message), ['hkdfguard.cache.add completed for item.']);
       assert.equal(withEventId(2).length, 2);
       assert.equal(withEventId(2)[0]!.message, 'hkdfguard.cache.add failed.');
       assert.equal(await get(cache, 'item'), 'value');
@@ -281,6 +355,108 @@ describe('telemetry', () => {
       assert.equal(count('hkdfguard.cache.add_or_update', 'success'), 1);
     } finally {
       await recorder.dispose();
+    }
+  });
+
+  it('counts each decrypt as success, not_found or error, and logs a stored value that fails', async () => {
+    const recorder = useMetricRecorder();
+    try {
+      const { logger, withEventId } = capturingLogger();
+      const source = new FakeSource({ fetched: 'from the store' });
+      for (const cache of [new ProtectedCache(ringWith(1).ring, { source, logger }), new ReadOnlyProtectedCache(ringWith(1).ring, source, { logger })]) {
+        assert.equal(await get(cache, 'fetched'), 'from the store');
+        assert.equal(await cache.decrypt('missing', new Uint8Array(8)), 0);
+        source.error = new Error('store unreachable');
+        await assert.rejects(cache.decrypt('failing', new Uint8Array(8)), /store unreachable/);
+        source.error = undefined;
+      }
+      // Each failed fetch is logged once, as the fetch's: not as the decrypt's too.
+      assert.deepEqual(withEventId(2).map((e) => e.message), Array(2).fill('hkdfguard.cache.populate failed.'));
+
+      const cache = new ProtectedCache(ringWith(1).ring, { logger });
+      cache.add('Tampered', utf8('value'));
+      const entries = cacheEntriesForTests(cache);
+      entries.set('OTHER-NAME', entries.get('TAMPERED')!);
+      await assert.rejects(cache.decrypt('other-name', new Uint8Array(64)), AuthenticationFailedError);
+      assert.deepEqual(withEventId(2).slice(2).map((e) => e.message), ['hkdfguard.cache.decrypt failed.']);
+
+      const points = await recorder.collect();
+      const count = (result: string) => points.get(
+        `HkdfGuard.Cache|${MetricNames.cacheOperations}|{operation}|hkdfguard.operation.name=hkdfguard.cache.decrypt,hkdfguard.result=${result}`);
+      assert.deepEqual(['success', 'not_found', 'error'].map(count), [2, 2, 3]);
+    } finally {
+      await recorder.dispose();
+    }
+  });
+});
+
+describe("a source's fetches", () => {
+  it('are each a populate span, counted as success, not_found or error, and failures logged', async () => {
+    const recorder = useMetricRecorder();
+    const spans = useSpanRecorder();
+    try {
+      const { logger, withEventId } = capturingLogger();
+      const source = new FakeSource({ item: 'from the store', empty: '' });
+      for (const cache of [new ProtectedCache(ringWith(1).ring, { source, logger }), new ReadOnlyProtectedCache(ringWith(1).ring, source, { logger })]) {
+        assert.equal(await get(cache, 'item'), 'from the store'); // one fetch, then served from the cache
+        assert.equal(await cache.maxDecryptedLength('missing'), undefined);
+        await assert.rejects(cache.decrypt('empty', new Uint8Array(8)), EmptyValueError);
+        source.error = new Error('store unreachable');
+        await assert.rejects(cache.maxDecryptedLength('failing'), /store unreachable/);
+        source.error = undefined;
+      }
+
+      const points = await recorder.collect();
+      const count = (result: string) => points.get(
+        `HkdfGuard.Cache|${MetricNames.cacheOperations}|{operation}|hkdfguard.operation.name=hkdfguard.cache.populate,hkdfguard.result=${result}`);
+      assert.deepEqual(['success', 'not_found', 'error'].map(count), [2, 2, 4]);
+      assert.deepEqual(withEventId(2).map((e) => e.message), Array(4).fill('hkdfguard.cache.populate failed.'));
+      assert.equal(withEventId(1).length, 0);
+      const populates = spans.spans().filter((s) => s.name === 'hkdfguard.cache.populate');
+      assert.equal(populates.length, 8);
+      assert.equal(populates.filter((s) => s.events.some((e) => e.name === 'exception')).length, 4);
+    } finally {
+      await spans.dispose();
+      await recorder.dispose();
+    }
+  });
+
+  it('are logged by name with sensitive logging on, once each has returned and never when it failed', async () => {
+    const telemetry = HkdfGuardTelemetry.cache;
+    telemetry.enableSensitiveLogging = true;
+    try {
+      const { logger, withEventId } = capturingLogger();
+      const source = new FakeSource({ item: 'value' });
+      const fetch = source.fetch.bind(source);
+      source.fetch = (name) => {
+        assert.equal(withEventId(1).filter((e) => e.message.includes(name)).length, 0);
+        return fetch(name);
+      };
+      const cache = new ReadOnlyProtectedCache(ringWith(1).ring, source, { logger });
+      assert.equal(await get(cache, 'item'), 'value');
+      assert.equal(await cache.maxDecryptedLength('missing'), undefined);
+      source.error = new Error('store unreachable');
+      await assert.rejects(cache.maxDecryptedLength('failing'), /store unreachable/);
+      assert.deepEqual(withEventId(1).map((e) => e.message), ['item', 'missing'].map((name) => `hkdfguard.cache.populate completed for ${name}.`));
+      assert.equal(withEventId(2).length, 1);
+    } finally {
+      telemetry.enableSensitiveLogging = false;
+    }
+  });
+
+  it("keep their outcome when the application's logger throws", async () => {
+    const telemetry = HkdfGuardTelemetry.cache;
+    telemetry.enableSensitiveLogging = true;
+    try {
+      const failing = () => { throw new Error('logger failed'); };
+      const logger = new Proxy({}, { get: () => failing }) as never;
+      const source = new FakeSource({ item: 'value' });
+      const cache = new ReadOnlyProtectedCache(ringWith(1).ring, source, { logger });
+      assert.equal(await get(cache, 'item'), 'value');
+      source.error = new Error('store unreachable');
+      await assert.rejects(cache.decrypt('failing', new Uint8Array(8)), /store unreachable/);
+    } finally {
+      telemetry.enableSensitiveLogging = false;
     }
   });
 });

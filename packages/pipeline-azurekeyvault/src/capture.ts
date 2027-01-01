@@ -56,8 +56,8 @@ const encoder = new TextEncoder();
  * secret's identifier taken from the request URL - `{"id":"https://{vault}/secrets/{name}"}`, which
  * it needs to build its result (.NET's SecretClient takes "{}"; this SDK's can't). Nothing of the
  * response reaches it, so every policy outside this one, the SDK's logging policy among them, sees no
- * part of the value. Any other status was never streamed, and is left for SecretClient's error
- * handling.
+ * part of the value. Any other status was never streamed: it is left for SecretClient's error
+ * handling, with any top-level `value` blanked first ({@link withoutValue}).
  *
  * An HTTP client that buffers the body regardless (one of the application's, given as the
  * `httpClient` client option) hands it over as bodyAsText, a string: it is captured all the same,
@@ -72,7 +72,10 @@ export const secretCapturePolicy: PipelinePolicy = {
 
     request.streamResponseStatusCodes = new Set([...(request.streamResponseStatusCodes ?? []), OK]);
     const response = await next(request);
-    if (response.status !== OK) return response;
+    if (response.status !== OK) {
+      response.bodyAsText = withoutValue(response.bodyAsText ?? undefined);
+      return response;
+    }
 
     // A real AbortSignal by now (the SDK's wrapAbortSignalLikePolicy makes one), but typed as its own AbortSignalLike.
     const signal = request.abortSignal instanceof AbortSignal ? request.abortSignal : undefined;
@@ -116,4 +119,25 @@ async function captureBody(response: PipelineResponse, take: SecretBodyCapture, 
   } finally {
     wipe(body.buffer);
   }
+}
+
+/**
+ * The text of a response that isn't a 200, as SecretClient may see it: it reads one as an error,
+ * whose message and `response` carry that text into logs and error reporters. A top-level `value` -
+ * a secret a hostile or misconfigured endpoint put in a 203, or in an error - is blanked, and a body
+ * that isn't a JSON object, which no Key Vault answer is, is replaced by `{}` (SecretClient
+ * can't read an empty one). Any other body is kept as it
+ * is, so Key Vault's own error codes and messages still reach the error.
+ */
+export function withoutValue(text: string | undefined): string | undefined {
+  if (text === undefined || text === '') return text;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return '{}';
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return '{}';
+  if (!Object.hasOwn(parsed, 'value')) return text;
+  return JSON.stringify({ ...parsed, value: '' });
 }

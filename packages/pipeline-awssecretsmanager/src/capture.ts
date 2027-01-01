@@ -1,5 +1,6 @@
 import type { GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
-import { wipe } from '@runsecure/hkdfguard-abstractions';
+import { InvalidArgumentError, wipe } from '@runsecure/hkdfguard-abstractions';
+import { isLoopbackHost, unverifiedTlsReason } from '@runsecure/hkdfguard-abstractions/internal';
 import { PinnedBody } from '@runsecure/hkdfguard-pipeline';
 
 /** The capture middleware's name on a command's stack. */
@@ -53,9 +54,14 @@ export class SecretCapture {
     return this.#failed;
   }
 
-  /** Adds the capture to `command`'s own middleware stack, so it acts on that one call only. */
-  attachTo(command: GetSecretValueCommand): void {
+  /**
+   * Adds the capture to `command`'s own middleware stack, so it acts on that one call only. It also
+   * refuses to send a request `client` wouldn't protect ({@link checkTransport}).
+   */
+  attachTo(command: GetSecretValueCommand, client: unknown): void {
     command.middlewareStack.add((next) => async (args) => {
+      // Innermost, so what is checked is what the handler is about to send.
+      await checkTransport(args.request, (client as { config?: { requestHandler?: unknown } }).config?.requestHandler);
       const result = await next(args);
       const response = result.response as CapturableResponse | undefined;
       if (typeof response === 'object' && response !== null && isSuccess(response.statusCode)) {
@@ -88,6 +94,31 @@ export class SecretCapture {
       }
       throw error;
     }
+  }
+}
+
+/**
+ * Refuses a request that would carry the secret back unprotected: over http to anywhere but this
+ * host, or through a client that doesn't verify the server's certificate, where that can be seen -
+ * the SDK's own request handler shows its https agent; one the application wrote doesn't.
+ * @param handler the client's request handler, if it has one
+ * @throws InvalidArgumentError the request isn't protected; it isn't sent
+ */
+async function checkTransport(request: unknown, handler: unknown): Promise<void> {
+  if (typeof request !== 'object' || request === null) return; // a test double's, which sends nothing
+  const { protocol, hostname } = request as { protocol?: unknown; hostname?: unknown };
+  if (typeof hostname === 'string' && isLoopbackHost(hostname)) return;
+  if (protocol !== 'https:') {
+    throw new InvalidArgumentError("The Secrets Manager client's endpoint must be https; http is allowed only on a loopback address, since the response "
+      + 'carries the secret.');
+  }
+  // The SDK resolves its handler's settings in a promise, whose failure is the request's to report.
+  const provider = (handler as { configProvider?: unknown } | undefined)?.configProvider;
+  if (!(provider instanceof Promise)) return;
+  const settings = await (provider as Promise<{ httpsAgent?: unknown } | undefined>).catch(() => undefined);
+  const reason = unverifiedTlsReason(settings?.httpsAgent);
+  if (reason !== undefined) {
+    throw new InvalidArgumentError(`The Secrets Manager client doesn't verify the server's certificate, because ${reason}; the secret isn't asked for.`);
   }
 }
 

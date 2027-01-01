@@ -1,6 +1,6 @@
 import { GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
 import { HkdfGuardError, wipe, type KeyRing } from '@runsecure/hkdfguard-abstractions';
-import { RemoteSecretCache, SecretNameMatching, type SecretValueSink } from '@runsecure/hkdfguard-cache';
+import { InvalidSecretDataError, RemoteSecretCache, SecretNameMatching, type RemoteSecretCacheOptions, type SecretValueSink } from '@runsecure/hkdfguard-cache';
 import type { Logger } from '@runsecure/hkdfguard-diagnostics';
 import { SecretCapture } from './capture.js';
 
@@ -54,6 +54,10 @@ export interface GetSecretValueClient {
  * decryption, socket reads) - and a request handler the application supplies that buffers the body
  * before handing it over.
  *
+ * A client that would carry the secret unprotected is refused before anything is sent, with
+ * InvalidArgumentError: an http endpoint anywhere but on loopback, or an https agent (or
+ * NODE_TLS_REJECT_UNAUTHORIZED=0) that turns certificate verification off.
+ *
  * The client is the application's: it creates it (credentials, region, retries, timeouts), keeps it
  * for as long as anything uses this cache, and destroys it. This cache never destroys it, and
  * changes nothing on it. A lookup's `signal` is passed to the SDK, which aborts the request; the
@@ -71,13 +75,15 @@ export class AwsSecretsManagerSecretCache extends RemoteSecretCache {
    * @param ring supplies the key every fetched secret is encrypted under; owned by the caller - the
    *   cache never closes keys
    * @param logger see RemoteSecretCache
-   * @throws TypeError client has no `send`, or ring is missing
+   * @param options how long a missing secret is remembered; see RemoteSecretCacheOptions
+   * @throws TypeError client has no `send`, ring is missing, or options isn't an object
+   * @throws InvalidArgumentError missLifetimeMs isn't from 0 to an hour
    */
-  constructor(client: GetSecretValueClient, ring: KeyRing, logger?: Logger) {
+  constructor(client: GetSecretValueClient, ring: KeyRing, logger?: Logger, options: RemoteSecretCacheOptions = {}) {
     if (typeof client !== 'object' || client === null || typeof client.send !== 'function') {
       throw new TypeError('client must be a Secrets Manager client (a SecretsManagerClient from @aws-sdk/client-secrets-manager).');
     }
-    super(ring, SecretNameMatching.exact, logger);
+    super(ring, SecretNameMatching.exact, logger, options);
     this.#client = client;
   }
 
@@ -97,7 +103,7 @@ export class AwsSecretsManagerSecretCache extends RemoteSecretCache {
     // The value reaches the sink through the command's capture; the output holds it as "", so it isn't read here.
     const command = new GetSecretValueCommand({ SecretId: name });
     const capture = new SecretCapture(sink, signal);
-    capture.attachTo(command);
+    capture.attachTo(command, this.#client);
 
     let output: unknown;
     try {
@@ -108,7 +114,13 @@ export class AwsSecretsManagerSecretCache extends RemoteSecretCache {
       // A body the capture refused fails the call with the capture's own error; report that one,
       // whatever a middleware outside it made of it.
       if (capture.failed) throw capture.failure;
-      if (isNotFound(error)) return;
+      if (isNotFound(error)) {
+        // A retry ended in not-found after an earlier attempt's body reached the sink: returning
+        // would cache that value without the name check below, so refuse instead.
+        if (!capture.captured) return;
+        throw new InvalidSecretDataError(`Secrets Manager answered a request for secret '${name}' with a value and then, `
+          + 'on a later attempt, ResourceNotFoundException.');
+      }
       throw error;
     }
 
@@ -121,6 +133,13 @@ export class AwsSecretsManagerSecretCache extends RemoteSecretCache {
     // Decoded from "", so empty; zeroed whatever it holds.
     const binary = (output as { SecretBinary?: unknown } | undefined)?.SecretBinary;
     if (binary instanceof Uint8Array) wipe(binary);
+    // The value is already in the sink; throwing here discards it, since a fetch's values are kept
+    // only once it returns. Names are exact in Secrets Manager, and this cache asks by name.
+    const answered = (output as { Name?: unknown } | undefined)?.Name;
+    if (answered !== name) {
+      throw new InvalidSecretDataError(`Secrets Manager answered a request for secret '${name}' `
+        + `${typeof answered === 'string' ? 'with another secret' : 'without a name'}.`);
+    }
   }
 }
 

@@ -1,6 +1,7 @@
 import { SecretClient, type SecretClientOptions } from '@azure/keyvault-secrets';
 import { HkdfGuardError, InvalidArgumentError, type KeyRing } from '@runsecure/hkdfguard-abstractions';
-import { RemoteSecretCache, SecretNameMatching, type SecretValueSink } from '@runsecure/hkdfguard-cache';
+import { ownTlsSettings, unverifiedTlsReason } from '@runsecure/hkdfguard-abstractions/internal';
+import { InvalidSecretDataError, RemoteSecretCache, SecretNameMatching, type RemoteSecretCacheOptions, type SecretValueSink } from '@runsecure/hkdfguard-cache';
 import type { Logger } from '@runsecure/hkdfguard-diagnostics';
 import { Capture, captureWithin, secretCapturePolicy } from './capture.js';
 
@@ -11,14 +12,16 @@ import { Capture, captureWithin, secretCapturePolicy } from './capture.js';
 export type KeyVaultCredential = ConstructorParameters<typeof SecretClient>[1];
 
 /** The options of an {@link AzureKeyVaultSecretCache}. */
-export interface AzureKeyVaultSecretCacheOptions {
+export interface AzureKeyVaultSecretCacheOptions extends RemoteSecretCacheOptions {
   /**
    * Options for the cache's SecretClient - `serviceVersion`, `retryOptions`, `httpClient`,
    * `additionalPolicies`, proxy and telemetry options; copied at construction, so the caller's object
    * (and its `additionalPolicies` array) is left as it is. The capture policy is added after the
    * application's per-retry policies, so every policy of the application's sees only redacted bodies.
    * Options that would replace the pipeline the policy is in, or the vault URL, are refused:
-   * `pipeline`, `endpoint` and `baseUrl`.
+   * `pipeline`, `endpoint` and `baseUrl`; so are `redirectOptions` (no redirect is followed),
+   * `disableChallengeResourceVerification` or `allowInsecureConnection` set to true, and an `agent`
+   * that doesn't verify certificates.
    */
   readonly clientOptions?: SecretClientOptions;
 }
@@ -29,6 +32,7 @@ const REFUSED_OPTIONS: Readonly<Record<string, string>> = {
   pipeline: 'it replaces the pipeline, the capture policy with it',
   endpoint: 'the cache passes the vault URL itself',
   baseUrl: 'the cache passes the vault URL itself',
+  redirectOptions: 'no redirect is followed, which would carry the bearer token elsewhere',
 };
 
 const SECRET_NAME = /^[A-Za-z0-9-]+$/;
@@ -85,19 +89,17 @@ export class AzureKeyVaultSecretCache extends RemoteSecretCache {
    * @param logger optional; see RemoteSecretCache
    * @throws TypeError vaultUrl isn't a string, credential has no `getToken`, keyRing is missing, or
    *   options, clientOptions or its additionalPolicies isn't an object (an array)
-   * @throws InvalidArgumentError vaultUrl is empty or isn't a URL, or clientOptions sets an option
-   *   the cache refuses
+   * @throws InvalidArgumentError vaultUrl isn't an https origin alone (no credentials, path, query or fragment), clientOptions sets an option
+   *   the cache refuses, or missLifetimeMs isn't from 0 to an hour
    */
   constructor(vaultUrl: string, credential: KeyVaultCredential, keyRing: KeyRing, logger?: Logger, options: AzureKeyVaultSecretCacheOptions = {}) {
-    super(keyRing, SecretNameMatching.ignoreAsciiCase, logger);
+    if (typeof options !== 'object' || options === null) throw new TypeError('AzureKeyVaultSecretCache options must be an object.');
+    super(keyRing, SecretNameMatching.ignoreAsciiCase, logger, options);
     if (typeof vaultUrl !== 'string') throw new TypeError('vaultUrl must be a string.');
-    if (vaultUrl === '' || !URL.canParse(vaultUrl)) {
-      throw new InvalidArgumentError('vaultUrl must be the vault\'s URL: https://{vault}.vault.azure.net/');
-    }
+    checkVaultUrl(vaultUrl);
     if (typeof credential !== 'object' || credential === null || typeof credential.getToken !== 'function') {
       throw new TypeError('credential must be an Azure TokenCredential (from @azure/identity, for example).');
     }
-    if (typeof options !== 'object' || options === null) throw new TypeError('AzureKeyVaultSecretCache options must be an object.');
     this.#client = new SecretClient(vaultUrl, credential, clientOptionsWithCapture(options.clientOptions ?? {}));
   }
 
@@ -114,8 +116,9 @@ export class AzureKeyVaultSecretCache extends RemoteSecretCache {
     // The value reaches the sink through the capture policy; what SecretClient returns holds it
     // blanked, so it isn't read here.
     const capture = new Capture(sink);
+    let secret: { name?: unknown; properties?: { id?: unknown } } | undefined;
     try {
-      await captureWithin(capture, () => this.#client.getSecret(name, { abortSignal: signal }));
+      secret = await captureWithin(capture, () => this.#client.getSecret(name, { abortSignal: signal }));
     } catch (error) {
       // Missing - Key Vault's own SecretNotFound, nothing handed over. Any other 404 (a proxy, a wrong
       // vault URL path) is a fault to report, not "no such secret", which would let a collection fall
@@ -126,6 +129,33 @@ export class AzureKeyVaultSecretCache extends RemoteSecretCache {
     if (!capture.captured) {
       throw new HkdfGuardError('ERR_HKDFGUARD_INVALID_STATE', 'Key Vault\'s response didn\'t pass through the cache\'s capture policy.');
     }
+    // The value is already in the sink; throwing here discards it, since a fetch's values are kept
+    // only once it returns. Key Vault's names ignore case, so the answer may differ in case only.
+    const answered = typeof secret?.name === 'string' && secret.name !== '' ? secret.name : undefined;
+    if (answered === undefined || answered.toLowerCase() !== name.toLowerCase()) {
+      const unnamed = typeof secret?.properties?.id === 'string' ? 'with an id that names no secret' : 'without an id';
+      throw new InvalidSecretDataError(`Key Vault answered a request for secret '${name}' ${answered !== undefined ? 'with another secret' : unnamed}.`);
+    }
+  }
+}
+
+/**
+ * Refuses a vault URL the client would send its bearer token somewhere unintended with: anything but
+ * https, or one carrying credentials, a path, a query or a fragment - Key Vault's URL is its origin
+ * alone, `https://{vault}.vault.azure.net/`. The URL is never quoted: it might hold credentials.
+ */
+function checkVaultUrl(vaultUrl: string): void {
+  const example = 'https://{vault}.vault.azure.net/';
+  let url: URL;
+  try {
+    url = new URL(vaultUrl);
+  } catch {
+    throw new InvalidArgumentError(`vaultUrl must be the vault's URL: ${example}`);
+  }
+  if (url.protocol !== 'https:') throw new InvalidArgumentError(`vaultUrl must be an https URL: ${example}`);
+  if (url.username !== '' || url.password !== '') throw new InvalidArgumentError(`vaultUrl must not hold credentials: ${example}`);
+  if (url.pathname !== '/' || vaultUrl.includes('?') || vaultUrl.includes('#')) {
+    throw new InvalidArgumentError(`vaultUrl must be the vault's origin alone, with no path, query or fragment: ${example}`);
   }
 }
 
@@ -135,9 +165,27 @@ function clientOptionsWithCapture(clientOptions: SecretClientOptions): SecretCli
   for (const [name, reason] of Object.entries(REFUSED_OPTIONS)) {
     if (name in clientOptions) throw new InvalidArgumentError(`clientOptions must not set ${name}: ${reason}.`);
   }
+  const verification = (clientOptions as { disableChallengeResourceVerification?: unknown }).disableChallengeResourceVerification;
+  if (verification !== undefined && verification !== false) {
+    throw new InvalidArgumentError('clientOptions must not set disableChallengeResourceVerification: without that check, a vault URL that '
+      + 'isn\'t Key Vault\'s would be sent the bearer token.');
+  }
+  const { allowInsecureConnection, agent } = clientOptions as { allowInsecureConnection?: unknown; agent?: unknown };
+  if (allowInsecureConnection !== undefined && allowInsecureConnection !== false) {
+    throw new InvalidArgumentError('clientOptions must not set allowInsecureConnection: the bearer token and the secrets travel only over https.');
+  }
+  // An httpClient of the caller's makes its own connections, which can't be seen here.
+  const unverified = clientOptions.httpClient === undefined || agent !== undefined ? unverifiedTlsReason(agent) : undefined;
+  if (unverified !== undefined) {
+    throw new InvalidArgumentError(`clientOptions must verify Key Vault's certificate; it isn't verified, because ${unverified}.`);
+  }
+  // Read once, and passed on as a copy, so what was checked is what the SDK's agent is made with.
+  const { tlsOptions } = clientOptions;
+  const tls = tlsOptions === undefined ? {} : { tlsOptions: ownTlsSettings(tlsOptions, 'clientOptions.tlsOptions') };
   const additional = clientOptions.additionalPolicies ?? [];
   if (!Array.isArray(additional)) throw new TypeError('clientOptions.additionalPolicies must be an array.');
-  return { ...clientOptions, additionalPolicies: [...additional, { policy: secretCapturePolicy, position: 'perRetry' }] };
+  // The SDK follows a redirect within the vault's origin by default. Key Vault sends none.
+  return { ...clientOptions, ...tls, ...{ redirectOptions: { maxRetries: 0 } }, additionalPolicies: [...additional, { policy: secretCapturePolicy, position: 'perRetry' }] };
 }
 
 // The SDK's RestError (@azure/core-rest-pipeline), recognized by name as the SDK's own isRestError

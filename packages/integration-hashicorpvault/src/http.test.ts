@@ -6,13 +6,14 @@ import { afterEach, describe, it } from 'node:test';
 import { HkdfGuardError, InvalidArgumentError, type DataProtector } from '@runsecure/hkdfguard-abstractions';
 import { KeyRing } from '@runsecure/hkdfguard-dek';
 import { RecordingKey } from '@runsecure/hkdfguard-test-support';
-import { describeAnswer, MAX_QUOTED_ERRORS_LENGTH, quotedErrors, readBody, readVaultErrors, vaultRefusal } from './body.js';
+import { describeAnswer, MAX_QUOTED_ERRORS_LENGTH, quotedErrors, readBody, readKvRefusal, readVaultErrors, vaultRefusal } from './body.js';
 import {
   apiBase, checkConnectionOptions, checkConnectionSettings, connectTo, DEFAULT_RETRY_DELAY_MS, DEFAULT_TIMEOUT_MS, isLoopback, isValidPath, isValidSegment,
   MAX_RETRY_COUNT, MAX_RETRY_DELAY_MS, MAX_TIMEOUT_MS, MIN_RETRY_COUNT, NAMESPACE_HEADER, REQUEST_HEADER, retryDelay, TOKEN_HEADER,
   type VaultConnectionOptions,
 } from './connection.js';
 import { VaultRequestError } from './errors.js';
+import { withPollution } from './fake-vault.test-support.js';
 import {
   checkProtectedToken, chunksOf, copyTokenWithin, decryptToken, getTokenWithin, httpsAgentFor, isTransient, markTransient, putProtectedToken, putToken, runWithin, sendAttempt,
   vaultHeaders, VaultConnector, withRetries,
@@ -49,6 +50,14 @@ async function bodyOf(response: IncomingMessage): Promise<string> {
 }
 
 describe('connection', () => {
+  it('quotes nothing of an address that may hold credentials', () => {
+    for (const address of ['https://admin:S3cr#tpw@vault', 'https://admin:S3cr?tpw@vault', 'https://admin:S3cr/tpw@vault', 'https://admin:1234?x@vault',
+      'https://user:S3crtpw@vault.example.com', 'admin:S3cr@vault']) {
+      assert.throws(() => apiBase(address, 'a token'), (e: Error) => /address \(not shown/.test(e.message) && !/S3cr|1234|admin/.test(e.message), address);
+    }
+    assert.throws(() => apiBase('https://vault.example.com/?token=S3cr', 'a token'), (e: Error) => e.message.includes("'https://vault.example.com/'") && !e.message.includes('S3cr'));
+  });
+
   it("splits Vault's address into its API base", () => {
     assert.deepEqual(apiBase('https://vault.example.com:8200/proxy/', 'a token'),
       { https: true, hostname: 'vault.example.com', port: 8200, prefix: '/proxy', base: '/proxy/v1/' });
@@ -85,7 +94,7 @@ describe('connection', () => {
     for (const address of ['https://svc:Pa55w0rd@vault.example.com:8200', 'https://vault.example.com/?token=Pa55w0rd', 'https://vault.example.com/#Pa55w0rd',
       'http://svc:Pa55w0rd@vault.example.com', 'svc:Pa55w0rd@vault.example.com', 'https://svc:Pa55/w0rd@vault.example.com']) {
       assert.throws(() => apiBase(address, 'a token'), (e: unknown) => e instanceof InvalidArgumentError
-        && !/Pa55|w0rd/.test(e.message) && e.message.includes('vault.example.com'), address);
+        && !/Pa55|w0rd|svc/.test(e.message) && e.message.includes(address.includes('@') ? 'not shown' : 'vault.example.com'), address);
     }
   });
 
@@ -232,6 +241,27 @@ describe('the token', () => {
       (e: unknown) => e instanceof DOMException && e.name === 'TimeoutError');
   });
 
+  it('leaves no token behind from a source that writes after the call gave up (security review L36)', async () => {
+    const destination = Buffer.alloc(MAX_TOKEN_LENGTH);
+    let given: Uint8Array | undefined;
+    let wrote!: () => void;
+    const written = new Promise<void>((resolve) => { wrote = resolve; });
+    // A source that ignores its signal, finishing 50 ms after a 10 ms timeout.
+    const late = (d: Uint8Array) => new Promise<number>((resolve) => {
+      given = d;
+      setTimeout(() => {
+        d.set(Buffer.from('hvs.late-token'));
+        resolve(14);
+        wrote();
+      }, 50);
+    });
+    await assert.rejects(copyTokenWithin({ copyToken: late }, destination, 10), (e: unknown) => e instanceof DOMException && e.name === 'TimeoutError');
+    await written;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(destination.every((b) => b === 0), 'the caller\'s buffer was written after the call gave up');
+    assert.ok(given!.every((b) => b === 0), 'the source\'s buffer still holds the token');
+  });
+
   it('gets a provider\'s protected token, refusing none', async () => {
     assert.equal(await getTokenWithin(new StaticVaultToken('protected'), 1000), 'protected');
     await assert.rejects(getTokenWithin({ getToken: () => '' }, 1000), invalidToken);
@@ -356,6 +386,25 @@ describe('reading answers', () => {
     });
   }
 
+  // Vault 1.19's own 404 bodies, as a dev server answered them, and others that only look like them.
+  const kvRefusals: [body: string, notFound: boolean, errors: string[] | undefined][] = [
+    ['{"errors":[]}\n', true, []],
+    ['{"request_id":"r","data":{"data":null,"metadata":{"deletion_time":"2026-12-22T22:14:57Z","destroyed":false,"version":1}},"warnings":null,"auth":null}', true, []],
+    ['{"request_id":"r","data":null,"warnings":["Invalid path for a versioned K/V secrets engine. See the API docs for the appropriate API endpoints to use."],"auth":null,"mount_type":""}', false, ['Invalid path for a versioned K/V secrets engine. See the API docs for the appropriate API endpoints to use.']],
+    ['{"errors":[],"warnings":["Invalid path for a versioned K/V secrets engine. See the API docs for the appropriate API endpoints to use."]}', false, ['Invalid path for a versioned K/V secrets engine. See the API docs for the appropriate API endpoints to use.']],
+    ['{"errors":["no handler for route \\"nomount/x\\". route entry not found."]}', false, ['no handler for route "nomount/x". route entry not found.']],
+    ['{"message":"no route"}', false, []],
+    ['{}', false, []],
+    ['{"data":{"data":null}}', false, []],
+    ['{"data":{"data":{"k":"v"},"metadata":{}}}', false, []],
+    ['<html>Not Found</html>', false, undefined],
+  ];
+  for (const [body, notFound, errors] of kvRefusals) {
+    it(`reads a KV refusal ${JSON.stringify(body).slice(0, 60)}... as ${notFound ? 'nothing at the path' : 'a failure'}`, () => {
+      assert.deepEqual(readKvRefusal(Buffer.from(body)), { errors, notFound });
+    });
+  }
+
   it("describes Vault's answer as .NET names its status", () => {
     assert.equal(describeAnswer(400, ['cipher: message authentication failed']), '400 BadRequest: cipher: message authentication failed');
     assert.equal(describeAnswer(403, ['a', 'b']), '403 Forbidden: a; b');
@@ -382,7 +431,7 @@ describe('reading answers', () => {
 
 describe('agents and tokens', () => {
   it("uses the caller's agent, else one of its own", () => {
-    const given = new HttpsAgent();
+    const given = new HttpsAgent({ rejectUnauthorized: true });
     cleanups.push(() => given.destroy());
     assert.deepEqual(httpsAgentFor(given, undefined), { agent: given, own: false });
     const own = httpsAgentFor(undefined, undefined);
@@ -394,5 +443,31 @@ describe('agents and tokens', () => {
   it('takes a non-empty string as a protected token, and nothing else', () => {
     assert.equal(checkProtectedToken('protected'), 'protected');
     for (const token of ['', undefined, null, 42, {}]) assert.throws(() => checkProtectedToken(token), invalidToken);
+  });
+});
+
+describe('what an integration may reach', () => {
+  it('refuses http on loopback too with requireHttps', () => {
+    assert.throws(() => apiBase('http://127.0.0.1:8200', 'a token', { requireHttps: true }), /requireHttps is set/);
+    assert.equal(apiBase('https://127.0.0.1:8200', 'a token', { requireHttps: true }).https, true);
+    assert.throws(() => checkConnectionOptions({ requireHttps: 1 as never }, 'secret'), InvalidArgumentError);
+  });
+
+  it("refuses a mount path that reaches Vault's own API", () => {
+    for (const mountPath of ['sys', 'Auth', 'identity/x', 'admin/sys', 'a/b/AUTH/c']) {
+      assert.throws(() => checkConnectionOptions({ mountPath }, 'secret'), /Vault's own API/, mountPath);
+    }
+    for (const mountPath of ['system', 'kv/authn', 'transit']) assert.equal(checkConnectionOptions({ mountPath }, 'secret').mountPath, mountPath);
+    assert.equal(checkConnectionOptions({ mountPath: 'team/sys', allowReservedMountSegments: true }, 'secret').mountPath, 'team/sys');
+    assert.throws(() => checkConnectionOptions({ mountPath: 'sys/team', allowReservedMountSegments: true }, 'secret'), /Vault's own API/);
+  });
+
+  it('connects where it was told, whatever a polluted Object.prototype holds', async () => {
+    const connector = await startServer((request, response) => response.end(request.url));
+    for (const pollution of [{ socketPath: '/nonexistent/hkdfguard.sock' }, { host: '127.0.0.2' }, { lookup: () => assert.fail('ran') }]) {
+      const body = await withPollution(pollution, () => sendAttempt(() => connector.request('GET', '/v1/a', vaultHeaders(undefined)), undefined, bodyOf, 5_000,
+        undefined, 'timed out'));
+      assert.equal(body, '/v1/a');
+    }
   });
 });

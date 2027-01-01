@@ -1,29 +1,31 @@
 import { constants as bufferConstants } from 'node:buffer';
 import { readFileSync } from 'node:fs';
 import {
-  Agent as HttpAgent, request as httpRequest, type IncomingMessage, type OutgoingHttpHeaders,
+  Agent as HttpAgent, type IncomingHttpHeaders, type IncomingMessage, type OutgoingHttpHeaders,
 } from 'node:http';
-import { request as httpsRequest } from 'node:https';
+import type { Socket } from 'node:net';
+import { TLSSocket } from 'node:tls';
 import { arch, release, type } from 'node:os';
 import { join } from 'node:path';
 import { ClosedError, InvalidArgumentError, type DataProtector } from '@runsecure/hkdfguard-abstractions';
-import { delay, untilAborted } from '@runsecure/hkdfguard-abstractions/internal';
-import { LogKeys, type Logger } from '@runsecure/hkdfguard-diagnostics';
+import { delay, ownOptions, untilAborted } from '@runsecure/hkdfguard-abstractions/internal';
+import { HkdfGuardTelemetry, LogKeys, REDACTED_NAME, type Logger } from '@runsecure/hkdfguard-diagnostics';
 import { readBody, SecureBuffer } from './body.js';
 import { VaultRedirectError } from './client-errors.js';
 import {
-  checkMfaCredentials, copyHeaders, isValidNamespace, mergeHeaders, VaultClientOptions, VaultRequest, type HeaderMap, type VaultRequestCallback,
+  checkMfaCredentials, copyHeaders, isValidNamespace, mergeHeaders, ownRequestOptions, VaultClientOptions, VaultRequest, type HeaderMap, type VaultRequestCallback,
   type VaultRequestOptions, type VaultResponseCallback,
 } from './client-options.js';
-import { apiBase, connectTo, isLoopback, MAX_TIMEOUT_MS, NAMESPACE_HEADER, REQUEST_HEADER } from './connection.js';
+import { apiBase, checkCallerAgent, connectTo, isLoopback, MAX_TIMEOUT_MS, NAMESPACE_HEADER, REQUEST_HEADER } from './connection.js';
 import { formatGoDuration } from './duration.js';
 import { VaultRequestError } from './errors.js';
 import { VaultApis } from './generated/apis.js';
-import { checkProtectedToken, httpsAgentFor, putProtectedToken } from './http.js';
+import { checkProtectedToken, httpsAgentFor, nodeRequest, putProtectedToken } from './http.js';
 import { JsonValue, JsonWriter } from './json.js';
 import { INDEX_HEADER, ReplicationForwardingMode, ReplicationStateCache } from './replication.js';
+import { ASTERISK, findDataIds, isTokenLookup, redactIdsEqualTo } from './lookup.js';
 import { reasonPhrase, readResponse, responseError, VaultRawResponse, type VaultResponse } from './response.js';
-import { defaultRetryPolicy, linearJitterBackoff, VaultRetryOptions, type Backoff, type RetryPolicy } from './retry.js';
+import { defaultRetryPolicy, linearJitterBackoff, VaultRetryOptions, type Backoff, type RetryAttempt, type RetryPolicy } from './retry.js';
 import { queryParameters, queryString, SEND, v1Path, type Query } from './sender.js';
 import { StaticVaultToken, TOKEN_PURPOSE, type VaultTokenProvider } from './token.js';
 
@@ -61,8 +63,7 @@ interface Modifiers {
 // These with options' over them: options' single values win, its arrays are appended, and its
 // headers replace these headers of the same name.
 function merge(modifiers: Modifiers, options: VaultRequestOptions | undefined): Modifiers {
-  if (options === undefined || options === null) return modifiers;
-  if (typeof options !== 'object') throw new TypeError('options must be a VaultRequestOptions object.');
+  if (options === undefined) return modifiers;
   const namespace = options.namespace;
   if (namespace !== undefined && namespace !== '' && !isValidNamespace(namespace)) {
     throw new RangeError(`The namespace '${String(namespace)}' contains non-printable characters.`);
@@ -102,6 +103,8 @@ function urlOf(target: Target): string {
 interface Sent {
   readonly request: VaultRequest;
   readonly response: IncomingMessage;
+  // The token the request was sent with, protected.
+  readonly protectedToken: string | undefined;
   // Stops the request's signal destroying the response: for a raw response, whose body outlives it.
   readonly release: () => void;
 }
@@ -115,6 +118,7 @@ interface Shared {
   readonly options: VaultClientOptions;
   readonly tokenProtector: DataProtector;
   readonly logger: Logger | undefined;
+  readonly redirectHosts: ReadonlySet<string>; // lower case, without brackets: redirectHosts, followed to any port
   readonly requestTimeoutMs: number;
   readonly maxResponseBytes: number;
   readonly retryWaitMinMs: number;
@@ -126,6 +130,8 @@ interface Shared {
   readonly ownHttpsAgent: boolean;
   readonly httpAgent: HttpAgent;
   closed: boolean;
+  // Aborted by close(), ending a retry's wait at once.
+  readonly closing: AbortController;
 }
 
 // The request's deadline passed: it fails with a TimeoutError naming it.
@@ -223,14 +229,14 @@ export class VaultClient extends VaultApis {
    * @param tokenProtector protects and decrypts tokens: a protector on the key ring,
    *   `keyRing.createProtector(TOKEN_PURPOSE)`. Every token the client is given must be protected by it.
    * @param options how to reach Vault; omitted for the defaults (https://127.0.0.1:8200)
-   * @param logger where retries and followed redirects are logged (paths only, never a query); omitted for none
+   * @param logger where retries and followed redirects are logged - the path only while sensitive logging is on, a query never; omitted for none
    * @throws TypeError tokenProtector is missing, or an option is of the wrong type
    * @throws InvalidArgumentError the address isn't https (or http on loopback, or with
    *   allowUnencryptedHttp), or holds credentials, a query or a fragment; the namespace can't be
    *   sent; the request timeout or a retry wait is negative; both agent and tls are given; or a
    *   certificate can't be read
    */
-  constructor(tokenProtector: DataProtector, options: VaultClientOptions = {}, logger?: Logger) {
+  constructor(tokenProtector: DataProtector, given: VaultClientOptions = {}, logger?: Logger) {
     super();
     const copying = VaultClient.#copying;
     if (copying !== undefined) {
@@ -242,10 +248,13 @@ export class VaultClient extends VaultApis {
       return;
     }
     if (tokenProtector === undefined || tokenProtector === null) throw new TypeError('tokenProtector must not be undefined.');
-    if (options === null || typeof options !== 'object') throw new TypeError('options must be a VaultClientOptions object.');
+    if (given === null || typeof given !== 'object') throw new TypeError('options must be a VaultClientOptions object.');
+    // Read once and frozen: a change to the caller's object later (turning followRedirects on, say)
+    // can't change what the client does.
+    const options = snapshot(given);
     const address = options.address ?? VaultClientOptions.DEFAULT_ADDRESS;
     if (typeof address !== 'string') throw new TypeError('address must be a string.');
-    const base = apiBase(address, 'a token', { allowUnencryptedHttp: options.allowUnencryptedHttp === true });
+    const base = apiBase(address, 'a token', { allowUnencryptedHttp: options.allowUnencryptedHttp ?? false, requireHttps: options.requireHttps });
     const requestTimeoutMs = options.requestTimeoutMs ?? VaultClientOptions.DEFAULT_REQUEST_TIMEOUT_MS;
     // Node's timers hold at most MAX_TIMEOUT_MS; a longer one fires at once, timing out every request.
     if (typeof requestTimeoutMs !== 'number' || !(requestTimeoutMs >= 0 && requestTimeoutMs <= MAX_TIMEOUT_MS)) {
@@ -261,20 +270,32 @@ export class VaultClient extends VaultApis {
     if (!(retryWaitMinMs >= 0 && retryWaitMinMs <= MAX_TIMEOUT_MS) || !(retryWaitMaxMs >= 0 && retryWaitMaxMs <= MAX_TIMEOUT_MS)) {
       throw new InvalidArgumentError(`The retry waits must be 0 to ${MAX_TIMEOUT_MS} ms.`);
     }
+    const retryMax = retry.retryMax ?? VaultRetryOptions.DEFAULT_RETRY_MAX;
+    // Bounded, so that a NaN or huge VAULT_MAX_RETRIES - with requestTimeoutMs 0, no deadline - can't retry forever.
+    if (typeof retryMax !== 'number' || !Number.isInteger(retryMax) || retryMax > VaultRetryOptions.MAX_RETRY_MAX) {
+      throw new InvalidArgumentError(`The retry count must be a whole number up to ${VaultRetryOptions.MAX_RETRY_MAX} (0 or less for none); it is ${String(retryMax)}.`);
+    }
     const namespace = options.namespace;
     if (namespace !== undefined && namespace !== '' && !isValidNamespace(namespace)) {
       throw new InvalidArgumentError(`The namespace '${String(namespace)}' contains non-printable characters.`);
     }
+    const redirectHosts = options.redirectHosts ?? [];
+    if (!Array.isArray(redirectHosts) || redirectHosts.some((host) => typeof host !== 'string' || !/^[A-Za-z0-9.:\[\]_-]+$/.test(host))) {
+      throw new InvalidArgumentError('redirectHosts must be an array of host names or IP addresses.');
+    }
+    const hostKey = (host: string) => (host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host).toLowerCase();
+    const redirectHostSet = new Set(redirectHosts.map(hostKey));
     // The TLS settings read once, here: a certificate that can't be read fails the constructor.
     const https = httpsAgentFor(options.agent, options.tls);
 
     this.#shared = {
       https: base.https, hostname: base.hostname, port: base.port, prefix: base.prefix,
-      options, tokenProtector, logger, requestTimeoutMs, maxResponseBytes, retryWaitMinMs, retryWaitMaxMs,
-      retryMax: retry.retryMax ?? VaultRetryOptions.DEFAULT_RETRY_MAX,
+      options, tokenProtector, logger, redirectHosts: redirectHostSet, requestTimeoutMs, maxResponseBytes, retryWaitMinMs, retryWaitMaxMs,
+      retryMax: Math.max(0, retryMax),
       checkRetry: retry.checkRetry ?? defaultRetryPolicy,
       backoff: retry.backoff ?? linearJitterBackoff,
       httpsAgent: https.agent, ownHttpsAgent: https.own, httpAgent: new HttpAgent({ keepAlive: true }), closed: false,
+      closing: new AbortController(),
     };
     this.#owner = true;
     this.#replicationStates = options.enforceReadYourWritesConsistency === true ? new ReplicationStateCache() : undefined;
@@ -284,7 +305,10 @@ export class VaultClient extends VaultApis {
     });
   }
 
-  /** The options the client was created with. */
+  /**
+   * The options the client was created with: a frozen copy, read when it was created (as is its
+   * `retry`). Changing the object passed to the constructor changes nothing.
+   */
   get options(): VaultClientOptions {
     return this.#shared.options;
   }
@@ -305,12 +329,14 @@ export class VaultClient extends VaultApis {
 
   /**
    * Closes the client: a request started afterwards rejects with ClosedError, and the connections
-   * are closed (its own agents; one given in the options is the caller's). A copy's close does
-   * nothing. Safe to call more than once.
+   * are closed (its own agents; one given in the options is the caller's). A request in flight
+   * makes no further attempt: it rejects with ClosedError rather than retry, or wait to retry. A
+   * copy's close does nothing. Safe to call more than once.
    */
   close(): void {
     if (!this.#owner) return;
     this.#shared.closed = true;
+    this.#shared.closing.abort();
     this.#shared.httpAgent.destroy();
     if (this.#shared.ownHttpsAgent) this.#shared.httpsAgent.destroy();
   }
@@ -320,7 +346,8 @@ export class VaultClient extends VaultApis {
   /**
    * `token`, protected by the client's token protector: for {@link setToken} or
    * {@link VaultRequestOptions.token}. A string can't be erased: keep no other reference to it - or
-   * hand over its bytes, and zero them once this returns.
+   * hand over its bytes, and zero them once this returns. With a ring that retires keys, call
+   * {@link StaticVaultToken.keepCurrent} on the result, or it stops decrypting when its key retires.
    * @throws InvalidArgumentError token is empty, or isn't printable ASCII without spaces
    */
   protectToken(token: string | Uint8Array): StaticVaultToken {
@@ -462,13 +489,15 @@ export class VaultClient extends VaultApis {
   /**
    * Reads `path` (GET /v1/path) and returns Vault's response as it is: not parsed, not checked for
    * an error status, and its body not bound by {@link VaultClientOptions.requestTimeoutMs} - for a
-   * large or streamed body. Close it once read.
+   * large or streamed body. Close it once read. Nothing in it is protected or removed: a token
+   * lookup's body holds the token.
    */
   async readRaw(path: string, options?: VaultRequestOptions): Promise<VaultRawResponse> {
     const v1 = v1Path(path);
-    const modifiers = merge(this.#modifiers, options);
-    const query = queryParameters(options);
-    const deadline = new Deadline(this.#shared.requestTimeoutMs, options?.signal);
+    const own = ownRequestOptions(options);
+    const modifiers = merge(this.#modifiers, own);
+    const query = queryParameters(own);
+    const deadline = new Deadline(this.#shared.requestTimeoutMs, own?.signal);
     try {
       const sent = await this.#sendCore('GET', v1, undefined, query, modifiers, deadline);
       // The body isn't bound by the timeout.
@@ -508,7 +537,7 @@ export class VaultClient extends VaultApis {
     const v1 = v1Path(path);
     const buffer = new SecureBuffer();
     try {
-      for await (const chunk of body) buffer.write(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk);
+      for await (const chunk of body) buffer.write(chunk, 'utf8');
       return await this.#execute('POST', v1, buffer.view(), queryParameters(options), options, readJsonRecord);
     } finally {
       buffer.close();
@@ -545,7 +574,7 @@ export class VaultClient extends VaultApis {
     }
     const reader: (json: JsonValue) => unknown = typeof readerOrOptions === 'function' ? readerOrOptions : readJsonRecord;
     const given = typeof readerOrOptions === 'function' ? options : readerOrOptions;
-    return this[SEND]('PUT', '/v1/sys/wrapping/unwrap', undefined, [], { ...given, token: wrappingToken }, reader);
+    return this[SEND]('PUT', '/v1/sys/wrapping/unwrap', undefined, [], { ...ownRequestOptions(given), token: wrappingToken }, reader);
   }
 
   // --- Sending -------------------------------------------------------------------------------------
@@ -578,8 +607,11 @@ export class VaultClient extends VaultApis {
     method: string, path: string, body: Uint8Array | undefined, query: Query, options: VaultRequestOptions | undefined,
     reader: (json: JsonValue) => T | undefined,
   ): Promise<VaultResponse<T> | undefined> {
-    const modifiers = merge(this.#modifiers, options);
-    const deadline = new Deadline(this.#shared.requestTimeoutMs, options?.signal);
+    // Only the options' own members: a polluted Object.prototype can't give a request another token,
+    // or a callback that is shown it.
+    const own = ownRequestOptions(options);
+    const modifiers = merge(this.#modifiers, own);
+    const deadline = new Deadline(this.#shared.requestTimeoutMs, own?.signal);
     try {
       const sent = await this.#sendCore(method, path, body, query, modifiers, deadline);
       let content: SecureBuffer | undefined;
@@ -603,6 +635,7 @@ export class VaultClient extends VaultApis {
         }
         // sys/health answers 429, 472, 473, 501 and 503 with the health status itself.
         if (!(status >= 200 && status <= 399) && path !== HEALTH_PATH) throw responseError(status, content.view(), sent.request.method, sent.request.url);
+        await this.#redactTokens(content.view(), sent, modifiers, deadline);
         return readResponse(content.view(), this.#shared.tokenProtector, reader);
       } finally {
         content?.close();
@@ -613,6 +646,27 @@ export class VaultClient extends VaultApis {
       throw this.#failure(deadline, error, method, path);
     } finally {
       deadline.dispose();
+    }
+  }
+
+  // Overwrites with '*', in body and before it is parsed, every data.id string in a token lookup's
+  // response, and in any other response every data.id string equal to the token the request was sent
+  // with or the client's own (an unwrapped lookup's response, or a lookup reached by a path
+  // isTokenLookup doesn't recognise). Every other token a response carries is protected as it's read;
+  // this one comes back as plain data, which would leave a token the caller only holds protected as
+  // a string.
+  async #redactTokens(body: Uint8Array, sent: Sent, modifiers: Modifiers, deadline: Deadline): Promise<void> {
+    const ids = findDataIds(body);
+    if (ids.length === 0) return;
+    if (isTokenLookup(sent.request.url)) {
+      for (const id of ids) body.fill(ASTERISK, id.start, id.end);
+      return;
+    }
+    const own = this.#modifiers.token;
+    const candidates = new Set([sent.protectedToken]);
+    if (own !== undefined && own !== modifiers.token) candidates.add(await this.#getToken(own, deadline));
+    for (const candidate of candidates) {
+      if (candidate !== undefined) redactIdsEqualTo(body, ids, this.#shared.tokenProtector, candidate);
     }
   }
 
@@ -644,19 +698,38 @@ export class VaultClient extends VaultApis {
       try {
         location = this.#redirectTarget(sent, redirects);
         if (location === undefined) {
-          for (const callback of modifiers.responseCallbacks) callback(sent.request, sent.response.statusCode ?? 0, sent.response.headers);
-          this.#replicationStates?.record(sent.response.headers);
+          const status = sent.response.statusCode ?? 0;
+          for (const callback of modifiers.responseCallbacks) callback(sent.request, status, sent.response.headers);
+          this.#recordReplicationState(status, sent.response.headers, redirects === 1, method, path);
           return sent;
         }
       } catch (error) {
         discard(sent);
         throw error;
       }
-      shared.logger?.info?.(`Vault redirected ${method} ${withoutQuery(path)} to ${withoutQuery(urlOf(location))}; following it.`,
-        { [LogKeys.eventId]: 2, [LogKeys.eventName]: 'VaultRedirectFollowed' });
+      shared.logger?.info?.(`Vault redirected ${method} ${loggedPath(path)} to ${loggedTarget(location)}; following it.`,
+        { [LogKeys.eventId]: 2, [LogKeys.eventName]: 'FollowingRedirect' });
       discard(sent);
       target = location;
     }
+  }
+
+  // The replication state of a request's final answer, for read-your-writes: recorded only from a 2xx
+  // of the configured address - never a redirect's target, nor an error page - and only if it is
+  // one. A request still answered 412 after its retries drops the states seen: one that no node
+  // reaches (a far-future index from a proxy or a rogue standby) would otherwise fail every request
+  // after it.
+  #recordReplicationState(status: number, headers: IncomingHttpHeaders, fromAddress: boolean, method: string, path: string): void {
+    const states = this.#replicationStates;
+    if (states === undefined) return;
+    if (status === 412) {
+      if (states.clear()) {
+        this.#shared.logger?.warn?.(`Vault answered ${method} ${loggedPath(path)} 412 after every retry; the replication states seen were dropped.`,
+          { [LogKeys.eventId]: 4, [LogKeys.eventName]: 'VaultReplicationStatesDropped' });
+      }
+      return;
+    }
+    if (fromAddress && status >= 200 && status <= 299) states.record(headers);
   }
 
   // Where a redirect response says to go, if following it is allowed; undefined if it isn't one.
@@ -695,6 +768,18 @@ export class VaultClient extends VaultApis {
     if (scheme !== 'https:' && !(scheme === 'http:' && (isLoopback(location.hostname) || this.#shared.options.allowUnencryptedHttp === true))) {
       throw new VaultRedirectError(status, 'the redirect would send the token over unencrypted http', text, request.method, request.url);
     }
+    // The address's own host only on its own port: another port may be another service. A host
+    // redirectHosts lists, on any port.
+    if (!this.#shared.redirectHosts.has(hostname.toLowerCase())) {
+      if (hostname.toLowerCase() !== this.#shared.hostname.toLowerCase()) {
+        throw new VaultRedirectError(status, 'the redirect is to a host neither the address nor redirectHosts names', text, request.method, request.url);
+      }
+      const port = location.port === '' ? (scheme === 'https:' ? 443 : 80) : Number(location.port);
+      const addressPort = this.#shared.port ?? (this.#shared.https ? 443 : 80);
+      if (port !== addressPort) {
+        throw new VaultRedirectError(status, "the redirect is to another port of the address's host; list the host in redirectHosts to follow it there", text, request.method, request.url);
+      }
+    }
     return { https: scheme === 'https:', hostname, port: location.port === '' ? undefined : Number(location.port), path: location.pathname + location.search };
   }
 
@@ -704,40 +789,71 @@ export class VaultClient extends VaultApis {
     protectedToken: string | undefined, deadline: Deadline,
   ): Promise<Sent> {
     const shared = this.#shared;
+    const closed = () => new ClosedError('This Vault client was closed while the request was being retried.');
+    // Its wait ends when the deadline passes or the client is closed.
+    const waitSignal = deadline.signal === undefined ? shared.closing.signal : AbortSignal.any([deadline.signal, shared.closing.signal]);
     for (let attempt = 0; ; attempt++) {
+      // Checked before every attempt: once closed, no connection is opened and no token sent again,
+      // through agents close() destroyed (security review L37).
+      if (shared.closed) throw attempt === 0 ? new ClosedError('This Vault client has been closed.') : closed();
+      // A caller's agent is checked again before each attempt (it could have been changed since the
+      // client was made), outside the try: a refusal is thrown at once, never retried.
+      if (target.https && !shared.ownHttpsAgent) checkCallerAgent(shared.httpsAgent);
       const request = createRequest(method, target, body, modifiers, states);
       for (const callback of modifiers.requestCallbacks) callback(request);
 
       let sent: Sent | undefined;
       let failure: unknown;
+      const progress = { connected: false };
       try {
-        sent = await this.#sendOnce(target, request, body, protectedToken, deadline);
+        sent = await this.#sendOnce(target, request, body, protectedToken, deadline, progress);
       } catch (error) {
         deadline.check();
-        if (error instanceof DeadlineExceeded || attempt >= shared.retryMax || !shared.checkRetry(0, error)) throw error;
+        if (error instanceof DeadlineExceeded || attempt >= shared.retryMax) throw error;
+        if (shared.closed) throw closed();
+        // Only the request's own failure - the connection, TLS, or the answer lost - is worth another
+        // attempt. Anything thrown before the request went out (a path or header Node refuses, a
+        // token the protector can't decrypt) would be thrown again the same way.
+        if (!REQUEST_FAILURES.has(error as object)) throw error;
+        const tried: RetryAttempt = { method: request.method, path, mayHaveReachedVault: progress.connected };
+        if (!shared.checkRetry(0, error, tried)) throw error;
         failure = error;
       }
 
       const status = sent?.response.statusCode ?? 0;
-      if (sent !== undefined && (attempt >= shared.retryMax || !shared.checkRetry(status, undefined))) return sent;
+      if (sent !== undefined && (attempt >= shared.retryMax || !shared.checkRetry(status, undefined, { method: request.method, path, mayHaveReachedVault: true }))) {
+        return sent;
+      }
 
       let delayMs = shared.backoff(shared.retryWaitMinMs, shared.retryWaitMaxMs, attempt, status);
       if (typeof delayMs !== 'number' || !(delayMs >= 0)) delayMs = 0;
       if (sent !== undefined) discard(sent);
       if (delayMs >= deadline.remainingMs) throw new DeadlineExceeded();
 
-      const cause = failure === undefined ? `${status}${reasonPhrase(status)}` : String((failure as Error)?.message ?? failure);
-      shared.logger?.warn?.(`Vault request ${method} ${withoutQuery(path)} failed (${cause}); retry ${attempt + 1} of ${shared.retryMax} in ${delayMs} ms.`,
-        { [LogKeys.eventId]: 1, [LogKeys.eventName]: 'VaultRequestRetried' });
-      await delay(delayMs, deadline.signal);
+      const cause = failure === undefined ? `${status}${reasonPhrase(status)}` : loggedFailure(failure, path);
+      shared.logger?.warn?.(`Vault request ${method} ${loggedPath(path)} failed (${cause}); retry ${attempt + 1} of ${shared.retryMax} in ${delayMs} ms.`,
+        { [LogKeys.eventId]: 1, [LogKeys.eventName]: 'Retrying' });
+      if (shared.closed) throw closed();
+      try {
+        await delay(delayMs, waitSignal);
+      } catch (error) {
+        if (shared.closed) throw closed();
+        throw error;
+      }
     }
   }
 
   // One attempt: the request with the token, if any, in its header - decrypted into a buffer zeroed
-  // once Node has the header's string. Resolves once Vault's response has its headers.
-  #sendOnce(target: Target, request: VaultRequest, body: Uint8Array | undefined, protectedToken: string | undefined, deadline: Deadline): Promise<Sent> {
+  // once Node has the header's string. Resolves once Vault's response has its headers. Sets
+  // progress.connected once the request has a connection - a kept-alive one, or a new one once
+  // connected (over https, once its handshake is done): from then on Vault may have it.
+  #sendOnce(
+    target: Target, request: VaultRequest, body: Uint8Array | undefined, protectedToken: string | undefined, deadline: Deadline,
+    progress: { connected: boolean },
+  ): Promise<Sent> {
     deadline.check();
-    const headers: OutgoingHttpHeaders = {};
+    // No prototype: a custom header named constructor, toString or __proto__ is a header like any other.
+    const headers: OutgoingHttpHeaders = Object.create(null) as OutgoingHttpHeaders;
     for (const [name, value] of request.headers) {
       const existing = headers[name];
       headers[name] = existing === undefined ? value : [...(Array.isArray(existing) ? existing : [String(existing)]), value];
@@ -749,7 +865,7 @@ export class VaultClient extends VaultApis {
     // localhost over http is 127.0.0.1, never the resolver's choice (see connectTo).
     const to = connectTo(target.https, target.hostname, target.port);
     if (to.host !== undefined) headers.Host = to.host;
-    const sent = (target.https ? httpsRequest : httpRequest)({
+    const sent = nodeRequest(target.https, {
       hostname: to.hostname, port: target.port, path: target.path, method: request.method, headers,
       agent: target.https ? shared.httpsAgent : shared.httpAgent,
     });
@@ -764,16 +880,26 @@ export class VaultClient extends VaultApis {
     const signal = deadline.signal;
     signal?.addEventListener('abort', abandon, { once: true });
     const release = () => signal?.removeEventListener('abort', abandon);
+    sent.once('socket', (socket: Socket) => {
+      if (!socket.connecting) {
+        progress.connected = true;
+        return;
+      }
+      socket.once(socket instanceof TLSSocket ? 'secureConnect' : 'connect', () => {
+        progress.connected = true;
+      });
+    });
     return new Promise<Sent>((resolve, reject) => {
       sent.on('response', (answer: IncomingMessage) => {
         response = answer;
         // A body's errors reach the reader through its iterator; this one keeps a late one quiet.
         answer.on('error', () => undefined);
-        resolve({ request, response: answer, release });
+        resolve({ request, response: answer, protectedToken, release });
       });
       // Kept for the request's life: an error after the response must find a listener.
       sent.on('error', (error) => {
         release();
+        if (typeof error === 'object' && error !== null) REQUEST_FAILURES.add(error);
         reject(error);
       });
       sent.end(body === undefined ? undefined : Buffer.from(body.buffer, body.byteOffset, body.length));
@@ -839,6 +965,25 @@ function discard(sent: Sent): void {
   });
 }
 
+// The options as the constructor reads them, copied once - each member read once - and frozen, as
+// is the retry configuration. The TLS settings are read into the agent at construction. Only the
+// options' own members are read, and one the client doesn't know is refused (security review L34,
+// H16): a polluted Object.prototype can't turn followRedirects on, and "followRedirect" isn't dropped.
+function snapshot(options: VaultClientOptions): Readonly<VaultClientOptions> {
+  const copy: { -readonly [K in keyof VaultClientOptions]: VaultClientOptions[K] } = ownOptions(options, OPTION_KEYS, 'VaultClientOptions');
+  if (copy.retry !== undefined && copy.retry !== null && typeof copy.retry === 'object') {
+    copy.retry = Object.freeze(ownOptions(copy.retry, RETRY_KEYS, 'VaultClientOptions.retry'));
+  }
+  if (Array.isArray(copy.redirectHosts)) copy.redirectHosts = Object.freeze([...copy.redirectHosts]);
+  return Object.freeze(copy);
+}
+
+const OPTION_KEYS: (keyof VaultClientOptions)[] = [
+  'address', 'allowUnencryptedHttp', 'requireHttps', 'agent', 'tls', 'requestTimeoutMs', 'maxResponseBytes', 'retry', 'rateLimiter',
+  'enforceReadYourWritesConsistency', 'followRedirects', 'redirectHosts', 'token', 'namespace',
+];
+const RETRY_KEYS: (keyof VaultRetryOptions)[] = ['retryWaitMinMs', 'retryWaitMaxMs', 'retryMax', 'checkRetry', 'backoff'];
+
 function checkTtl(ttlMs: unknown): void {
   if (typeof ttlMs !== 'number' || !(ttlMs >= 0) || !Number.isFinite(ttlMs)) throw new RangeError(`The wrapping TTL must not be negative; it is ${String(ttlMs)}.`);
 }
@@ -854,6 +999,30 @@ function checkCallbacks<T>(callbacks: readonly T[]): T[] {
   return [...callbacks];
 }
 
+// A path or URL for a log line or an error message: without its query, and with any control
+// character escaped, so a path can't start a forged log line.
 function withoutQuery(url: string): string {
-  return url.split('?', 1)[0]!;
+  return url.split('?', 1)[0]!.replace(/[\x00-\x1f\x7f-\x9f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`);
 }
+
+// `path` as a log entry may show it: a KV path ends in the secret's name, and a secret's name is logged
+// only while sensitive logging is on.
+function loggedPath(path: string): string {
+  return HkdfGuardTelemetry.root.enableSensitiveLogging ? withoutQuery(path) : REDACTED_NAME;
+}
+
+// Where a redirect goes, as a log entry may show it: its path names the secret as the request's does,
+// so only the server is given while sensitive logging is off.
+function loggedTarget(target: Target): string {
+  return withoutQuery(urlOf(HkdfGuardTelemetry.root.enableSensitiveLogging ? target : { ...target, path: '' }));
+}
+
+// `failure`'s message as a log entry may show it: an agent of the application's may quote the request.
+function loggedFailure(failure: unknown, path: string): string {
+  const named = withoutQuery(path);
+  const logged = HkdfGuardTelemetry.root.loggedError(failure, named, named.replace(/^\/v1\//, ''));
+  return String((logged as Error)?.message ?? logged);
+}
+
+// The errors a request's own 'error' event gave: the only failures the retry policy is asked about.
+const REQUEST_FAILURES = new WeakSet<object>();

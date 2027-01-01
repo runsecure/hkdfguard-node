@@ -33,15 +33,56 @@ Linux nothing is built: files and provider keys go through `node:crypto` and `no
 
 `requirePrivateKey` defaults to true; set it false for a certificate only to be trusted. A file's
 password never appears in configuration: `passwordSecretName` names a secret in a
-`ProtectedReadOnlyCache` (a `FilePerSecretCache`, a remote secret cache), which the loader decrypts
-into a buffer and zeroes as soon as the key is read. An unprotected key file is refused unless
-`allowUnprotectedPrivateKey` is set, for development.
+`ProtectedReadOnlyCache` (a `FilePerSecretCache`, a remote secret cache, or on Linux a
+`NativeSecretSource`), which the loader decrypts into a buffer and zeroes as soon as the key is read.
+An unprotected key file is refused unless `allowUnprotectedPrivateKey` is set, for development.
+
+On Linux, keep the password in a protected-secret file, wrapped under the service's KEK by
+`hkdfguard protect`, and read it with `@runsecure/hkdfguard-native`'s `NativeSecretSource`. Only the
+native library reads the file, beneath its key file roots like a key file; the certificate itself is
+read with `fileTrust`, wherever it is. The secret name is the one given to `-sid`: 1 to 64 lowercase
+ASCII letters, digits, `.`, `_` and `-` (rename a `PasswordSecretName` with uppercase letters, because
+the library binds the exact lowercase name into the secret's key). `hkdfguard protect --stdout` is
+not supported. On macOS and Windows, load the certificate from the keychain or the certificate store
+instead: neither needs a password, and `NativeSecretSource` can't be constructed there.
+
+```sh
+printf '%s' "$PFX_PASSWORD" | sudo hkdfguard protect -sn com.company.orders \
+    -sid tls-pfx-password --secret-stdin \
+    -kf /etc/hkdfguard/keys/com.company.orders/tls-pfx-password.secret -g orders
+```
+
+```ts
+import { NativeSecretSource } from '@runsecure/hkdfguard-native';
+
+const passwords = new NativeSecretSource('com.company.orders', {
+  'tls-pfx-password': '/etc/hkdfguard/keys/com.company.orders/tls-pfx-password.secret',
+});
+const loader = new CertificateOptionsLoader({ passwords });
+```
 
 A store certificate is found by its subject distinguished name, compared whole and decoded, ignoring
 case - `"CN=api"` never matches `"CN=api.example.com"`. Of the certificates with that subject, the one
 valid now (and with its private key, when one is required) that expires last is chosen, so a renewal
 under the same subject is picked up with no configuration change. Matching by subject trusts whoever
 can write the store: use one only administrators can, such as LocalMachine's My.
+
+Two optional pins narrow the choice. A store's `Issuer` (a distinguished name, compared as `Subject`
+is) takes only certificates that CA issued. A top-level `Thumbprint` - the certificate's SHA-1 (40
+hex digits) or SHA-256 (64) thumbprint, case, spaces, `:` and `-` ignored - takes only that one
+certificate: from a store it chooses it, and `Subject` may then be left out; from a file or a Linux
+provider, a certificate that isn't the one pinned is refused with `CertificateNotFoundError`. A
+certificate must meet every pin given. A thumbprint pin means a renewal needs a configuration change.
+Loaded without its key, a pinned certificate is trusted alone: the other certificates in its PEM
+bundle or PKCS#12 file are dropped (`chain` is empty), so `createSecureContext` trusts only the one
+the thumbprint names.
+
+```json
+"Certificate": {
+  "Windows": { "StoreLocation": "LocalMachine", "Subject": "CN=api.example.com", "Issuer": "CN=Contoso Issuing CA, O=Contoso" },
+  "Thumbprint": "3F:6A:...:9C"
+}
+```
 
 ```ts
 import { constants } from 'node:crypto';
@@ -78,8 +119,11 @@ once; the loader validates first and rejects with `InvalidCertificateOptionsErro
 
 Without its private key (`requirePrivateKey` false), any source's certificate gives a
 `createSecureContext()` that trusts it - and its chain - alone (`ca`), in place of the system's roots.
-A PKCS#12 file's keys are then never decrypted, whatever it holds (its password is still needed, for
-its integrity check and its certificates).
+A PKCS#12 file's keys are then never decrypted, whatever it holds. Its password is still needed when
+its certificates are encrypted, as most tools write them; a file given without a password is read
+without an integrity check - its MAC, if any, can't be verified without the password - so trust only
+one whose location only administrators can write, or give the password, whereupon its MAC is
+required and checked.
 
 `LoadedCertificate` has `certificate` (a `node:crypto` `X509Certificate`), `chain` (the other
 certificates a PKCS#12 or PEM file held, in file order), `subject`, `notBefore`, `notAfter`,
@@ -115,8 +159,10 @@ the Vault client's key stores (it lives in `abstractions`): PBES2 (PBKDF2
 with HMAC-SHA-1/224/256/384/512, AES-128/192/256-CBC or 3DES-CBC), PKCS#12's own 3DES, HMAC-SHA-1/2
 integrity MACs, BER as well as DER. Legacy RC2 and RC4 files (`openssl pkcs12 -legacy`) are refused
 with a hint to re-export with AES, as are PBMAC1 and public-key-protected files, and legacy
-OpenSSL-encrypted PEM keys (`Proc-Type`); key derivations are capped at 1,000,000 iterations each and
-4,000,000 per file. Node's own `pfx` option isn't used: it takes the password only as a string, reads
+OpenSSL-encrypted PEM keys (`Proc-Type`). Each key derivation (and the MAC's) must use at least 1,000
+iterations and at most 600,000, and a file's derivations at most 2,400,000 hash blocks in all (a
+derivation of a key longer than its hash's output costs one per block), so a file can't stall the
+process for long. Node's own `pfx` option isn't used: it takes the password only as a string, reads
 whichever key it finds first, and reads what OpenSSL's legacy provider would.
 
 A file read with a password must carry its integrity MAC, and every private key in it must be
@@ -125,7 +171,12 @@ it is the only thing that ties the file to its password: without one, a file of 
 key and certificate would read under any password. OpenSSL, keytool and Windows always write one
 unless told not to (`-nomac`); a plaintext key (`-keypbe NONE`) is refused as a plaintext PEM key is
 when a password is named. A file read without a password, under `AllowUnprotectedPrivateKey`, needs
-neither, and its key is reported as an unprotected key file.
+neither, and its key is reported as an unprotected key file. Without that setting, a file read for its
+certificate alone (`RequirePrivateKey` off) is held to the same rule, with a password or without.
+
+A certificate file (`File.Path` in PEM format, or `Linux.CertificateFile`) that holds a private key as
+well, encrypted or not, is refused with `InvalidCertificateFileError`. Give the certificate, and its
+chain, alone there, and the key in its own file (`KeyPath`) or provider.
 
 Every file - a PKCS#12, a PEM certificate or key, a Linux provider's certificate and key file - is
 read through `readTrustedFile` (`@runsecure/hkdfguard-securefile`): it is refused, with a
@@ -195,7 +246,7 @@ Without it no decoder takes the key, and the load rejects with `OpenSslProviderU
 a distribution's Node (Ubuntu's `nodejs`, linked to the system's libcrypto) and the official
 nodejs.org binaries (OpenSSL built in) load tpm2-openssl and pkcs11-provider this way; both were
 tested. The provider's own settings - `TPM2OPENSSL_TCTI`, the PKCS#11 module, a token PIN (prefer
-`pin-source=file:...` in the URI, or the provider's configuration, to `pin-value`) - come from its
+`pin-source=file:...` in the URI, or the provider's configuration; a `pin-value` is refused) - come from its
 environment or the configuration file. `privateKeyEngine`/`privateKeyIdentifier` (OpenSSL engines)
 aren't used: engines are deprecated in OpenSSL 3, and no PKCS#11 engine is needed when the provider is.
 
@@ -258,11 +309,13 @@ whose location isn't trusted - the message says what).
   store's calls running on libuv's thread pool.
 - **Legacy files.** RC2/RC4 PKCS#12 files, PBMAC1 and public-key-protected PKCS#12 contents, and
   legacy OpenSSL-encrypted PEM keys (`Proc-Type`) are refused; .NET on Windows reads RC2/RC4.
-  Iteration counts are capped (1,000,000 per derivation, 4,000,000 per file).
+  Iteration counts must be 1,000 to 600,000 per derivation, and 2,400,000 hash blocks per file.
 - **Subject matching.** Compared attribute by attribute, decoded, each multi-valued RDN's attributes
   as a set (as the Java and Python ports do) rather than .NET's comparison of the rendered strings;
-  case is ignored character by character, as `OrdinalIgnoreCase` does. A store certificate this
-  package can't parse is skipped.
+  case is ignored character by character, as `OrdinalIgnoreCase` does, except that a non-ASCII
+  character never matches an ASCII one (`ı` isn't `I`, as .NET would have it), and a name that isn't
+  valid UTF-8 or UCS-4 matches nothing. A store certificate this package can't parse is skipped.
+  .NET has `Thumbprint` but no `Issuer` pin.
 - **Store keys' algorithms.** SHA-1, SHA-256, SHA-384 and SHA-512 with CNG (SHA-224 too on macOS);
   PSS and OAEP with MGF1 over the same hash; on macOS a PSS salt of the hash's length only and OAEP
   with no label. A Windows key CNG can't open silently - a third-party CSP without a KSP, or one that
@@ -273,7 +326,7 @@ whose location isn't trusted - the message says what).
   stable codes (above) where .NET throws `OptionsValidationException`, `InvalidOperationException`,
   `CryptographicException` and `KeyNotFoundException`. The validator also refuses, where the source
   is otherwise usable, a macOS store other than My and a Linux `KeyUri` that is neither a `pkcs11:`
-  URI nor an absolute path.
+  URI nor an absolute path, and on every host a `pkcs11:` URI holding the token's PIN (`pin-value`).
 
 ## Tests
 

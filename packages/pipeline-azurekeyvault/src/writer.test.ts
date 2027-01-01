@@ -1,12 +1,16 @@
 import { strict as assert } from 'node:assert';
+import { inspect } from 'node:util';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { Agent as HttpsAgent } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { describe, it, type TestContext } from 'node:test';
 import { gzipSync } from 'node:zlib';
-import { createDefaultHttpClient, type HttpClient, type PipelinePolicy, type PipelineRequest, type PipelineResponse } from '@azure/core-rest-pipeline';
+import {
+  createDefaultHttpClient, createHttpHeaders, type HttpClient, type PipelinePolicy, type PipelineRequest, type PipelineResponse,
+} from '@azure/core-rest-pipeline';
 import { SecretClient, type SecretClientOptions } from '@azure/keyvault-secrets';
 import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-aesgcm256';
+import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { decryptPipelineValue, PIPELINE_FORMAT_LIMIT, secretPipelineWriterContract } from '@runsecure/hkdfguard-test-support';
 import { AzureKeyVaultSecretPipelineWriter, InvalidSecretDataError, SecretsNotFoundError, type KeyVaultCredential } from './index.js';
@@ -43,6 +47,20 @@ class FakeKeyVault {
   failWith: number | undefined;
   /** When set, an authorized Get Secret is answered with this body as it is. */
   rawBody: string | undefined;
+  /** The status rawBody is answered with; 200 when unset. */
+  rawStatus: number | undefined;
+  /** Every body, of any status, that {@link everyBodyRecorder} saw. */
+  readonly everyBodySeen: string[] = [];
+
+  /** A per-call policy - outermost - recording the body of every response, whatever its status. */
+  readonly everyBodyRecorder: PipelinePolicy = {
+    name: 'everyBodyRecorder',
+    sendRequest: async (request, next) => {
+      const response = await next(request);
+      if (request.headers.get('authorization') !== null) this.everyBodySeen.push(response.bodyAsText ?? '');
+      return response;
+    },
+  };
   /** Hands every body over already read, as bodyAsText, whatever the request asks. */
   alwaysBuffer = false;
   /** Compresses every 200 body with gzip, when the request accepts it. */
@@ -149,7 +167,7 @@ class FakeKeyVault {
       content = gzipSync(content);
       headers['Content-Encoding'] = 'gzip';
     }
-    respond(response, 200, content, headers);
+    respond(response, this.rawStatus ?? 200, content, headers);
   }
 }
 
@@ -169,7 +187,7 @@ function credential(): KeyVaultCredential {
   return { getToken: async () => ({ token: TOKEN, expiresOnTimestamp: Date.now() + 3_600_000 }) };
 }
 
-const newProtector = () => new AesGcmPipelineDataProtector(new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT), 3);
+const newProtector = () => new PipelineDataProtector(new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT), 3);
 
 /** A fake vault, a protector, and writers over them - all closed when the test ends. */
 async function setUp(t: TestContext) {
@@ -191,8 +209,8 @@ secretPipelineWriterContract('AzureKeyVaultSecretPipelineWriter over a fake Key 
     const vault = await FakeKeyVault.start(t);
     return {
       // No key ring anywhere: the only key is the protector's.
-      createWriter: (protector, secretNames) =>
-        new AzureKeyVaultSecretPipelineWriter(VAULT, credential(), protector, secretNames, { clientOptions: vault.clientOptions() }),
+      createWriter: (protector, secretNames, options) =>
+        new AzureKeyVaultSecretPipelineWriter(VAULT, credential(), protector, secretNames, { clientOptions: vault.clientOptions(), ...options }),
       setText: (name, text) => vault.set(name, text),
       setKeys: (name, json) => vault.set(name, json),
       failReads: () => {
@@ -268,6 +286,56 @@ describe('AzureKeyVaultSecretPipelineWriter', () => {
     });
   }
 
+  for (const [body, answered] of [
+    [`{"value":"s3cret","id":"${VAULT}/secrets/Other/1"}`, "'Other'"],
+    [`{"value":"s3cret","id":"${VAULT}/keys/Item/1"}`, `the id '${VAULT}/keys/Item/1'`],
+    [`{"value":"s3cret","id":"${VAULT}/secrets/Item/1/extra"}`, `the id '${VAULT}/secrets/Item/1/extra'`],
+    ['{"value":"s3cret","id":"not a url"}', "the id 'not a url'"],
+    ['{"value":"s3cret","id":5}', 'no id'],
+    ['{"value":"s3cret"}', 'no id'],
+  ] as const) {
+    it(`refuses a response for another secret, keeping nothing: ${body}`, async (t) => {
+      const { vault, create } = await setUp(t);
+      vault.rawBody = body;
+      const writer = create(['Item']);
+      await assert.rejects(writer.pullSecrets(), (e: unknown) => e instanceof InvalidSecretDataError
+        && e.message === `Key Vault answered a request for secret 'Item' with ${answered}.`);
+      assert.equal(writer.protectedSecrets.size, 0);
+    });
+  }
+
+  it('accepts an answer naming the secret in another case, with or without a version', async (t) => {
+    for (const id of [`${VAULT}/secrets/ITEM/1`, `${VAULT}/secrets/item`]) {
+      const { vault, create } = await setUp(t);
+      vault.rawBody = JSON.stringify({ value: 's3cret', id });
+      const writer = create(['Item']);
+      await writer.pullSecrets();
+      assert.equal(writer.protectedSecrets.size, 1, id);
+    }
+  });
+
+  for (const status of [201, 203, 400, 404, 500]) {
+    it(`never lets a value in a ${status} response reach the error or anything outside the policy`, async (t) => {
+      const { vault, create } = await setUp(t);
+      const writer = create(['Item'], vault.clientOptions({ additionalPolicies: [{ policy: vault.everyBodyRecorder, position: 'perCall' }] }));
+      vault.rawStatus = status;
+      vault.rawBody = JSON.stringify({ value: 'LEAKED-SECRET-VALUE', id: `${VAULT}/secrets/Item/1`, error: { code: 'Odd', message: 'an odd answer' } });
+      const error = await writer.pullSecrets().then(() => undefined, (e: unknown) => e);
+      assert.notEqual(error, undefined);
+      for (const text of [inspect(error, { depth: Infinity, showHidden: true }), String(error), ...vault.everyBodySeen]) {
+        assert.ok(!text.includes('LEAKED-SECRET-VALUE'), text);
+      }
+    });
+  }
+
+  it("reports a 404 that isn't Key Vault's SecretNotFound as a failure, not a missing secret", async (t) => {
+    const { vault, create } = await setUp(t);
+    vault.set('Item', 'value');
+    vault.failWith = 404; // answered with error code InternalServerError: what a proxy or a wrong path might say
+    await assert.rejects(create(['Item']).pullSecrets(),
+      (e: unknown) => (e as { name?: unknown }).name === 'RestError' && (e as { statusCode?: unknown }).statusCode === 404);
+  });
+
   it('finds nothing in a response without a string value', async (t) => {
     const { vault, create } = await setUp(t);
     vault.rawBody = `{"value":5,"id":"${VAULT}/secrets/Item/1"}`;
@@ -301,8 +369,85 @@ describe('AzureKeyVaultSecretPipelineWriter', () => {
     for (const option of ['pipeline', 'endpoint', 'baseUrl']) {
       assert.throws(() => create(VAULT, credential(), { clientOptions: { [option]: 'x' } }), InvalidArgumentError);
     }
+    assert.throws(() => create(VAULT, credential(), { clientOptions: { disableChallengeResourceVerification: true } }),
+      (e: unknown) => e instanceof InvalidArgumentError && e.message.includes('disableChallengeResourceVerification'));
+    create(VAULT, credential(), { clientOptions: { disableChallengeResourceVerification: false } });
+    for (const url of ['http://x.vault.azure.net/', 'https://u:pa55word@x.vault.azure.net/', 'https://x.vault.azure.net/secrets', 'https://x.vault.azure.net/?q', 'https://x.vault.azure.net/#f']) {
+      assert.throws(() => create(url, credential()), (e: unknown) => e instanceof InvalidArgumentError && !e.message.includes('pa55word'), url);
+    }
     assert.throws(() => create(VAULT, credential(), { clientOptions: { additionalPolicies: {} } }), TypeError);
 
     create(VAULT, credential());
   });
+});
+
+describe('AzureKeyVaultSecretPipelineWriter: where its requests may go', () => {
+  it('follows no redirect, even within the vault', async (t) => {
+    const vault = await FakeKeyVault.start(t);
+    vault.set('Item', 's3cret');
+    const requested: string[] = [];
+    const httpClient: HttpClient = {
+      sendRequest: async (request) => {
+        const { pathname } = new URL(request.url);
+        requested.push(pathname);
+        const response = await vault.httpClient.sendRequest(request);
+        if (response.status !== 200 || !pathname.startsWith('/secrets/Other')) return response;
+        return { ...response, status: 302, headers: createHttpHeaders({ location: `${VAULT}/secrets/Item/?api-version=7.5` }) };
+      },
+    };
+    vault.set('Other', 'x');
+    await assert.rejects(read(t, 'Other', { ...vault.clientOptions(), httpClient }), (e: unknown) => (e as { statusCode?: unknown }).statusCode === 302);
+    assert.ok(requested.length > 0 && requested.every((path) => path.startsWith('/secrets/Other')), requested.join());
+  });
+
+  it('hands the SDK a copy of the TLS settings it checked', async (t) => {
+    const vault = await FakeKeyVault.start(t);
+    vault.set('Item', 'x');
+    const tlsOptions = { ca: 'a CA', rejectUnauthorized: true };
+    const seen: unknown[] = [];
+    const httpClient: HttpClient = {
+      sendRequest: (request) => {
+        seen.push(request.tlsSettings);
+        return vault.httpClient.sendRequest(request);
+      },
+    };
+    const protector = newProtector();
+    t.after(() => protector.close());
+    const subject = new AzureKeyVaultSecretPipelineWriter(VAULT, credential(), protector, ['Item'], { clientOptions: { ...vault.clientOptions(), httpClient, tlsOptions } });
+    tlsOptions.rejectUnauthorized = false;
+    await subject.pullSecrets();
+    assert.ok(seen.length > 0);
+    for (const settings of seen) assert.deepEqual({ ...(settings as object) }, { ca: 'a CA', rejectUnauthorized: true });
+  });
+
+  it('refuses options that would follow one, allow http or not verify certificates', async (t) => {
+    const saved = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    const cases: [Record<string, unknown>, RegExp][] = [
+      [{ redirectOptions: { maxRetries: 5 } }, /redirectOptions/], [{ allowInsecureConnection: true }, /allowInsecureConnection/],
+      [{ allowInsecureConnection: 'yes' }, /allowInsecureConnection/], [{ agent: new HttpsAgent({ rejectUnauthorized: false }) }, /rejectUnauthorized: false/],
+      [{ agent: new HttpsAgent({ checkServerIdentity: () => undefined }) }, /checkServerIdentity/],
+      [{ tlsOptions: { rejectUnauthorized: false } }, /rejectUnauthorized/], [{ tlsOptions: { rejectUnauthorized: 0 } }, /rejectUnauthorized/],
+      [{ tlsOptions: { checkServerIdentity: () => undefined } }, /checkServerIdentity/], [{ tlsOptions: { servername: 'other.example' } }, /servername/],
+      [{ tlsOptions: { socketPath: '/tmp/other.sock' } }, /socketPath/], [{ tlsOptions: null }, /tlsOptions/],
+      [{ tlsOptions: Object.create({ rejectUnauthorized: false }) as object }, /tlsOptions/],
+      // An httpClient of the caller's is handed the settings too.
+      [{ tlsOptions: { rejectUnauthorized: false }, httpClient: { sendRequest: () => Promise.reject(new Error('sent')) } }, /rejectUnauthorized/],
+    ];
+    for (const [clientOptions, why] of cases) {
+      await assert.rejects(read(t, 'Item', clientOptions), (e: unknown) => e instanceof InvalidArgumentError && why.test(e.message), String(why));
+    }
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+    try {
+      await assert.rejects(read(t, 'Item', {}), (e: unknown) => e instanceof InvalidArgumentError && /NODE_TLS_REJECT_UNAUTHORIZED=0/.test(e.message));
+    } finally {
+      if (saved === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+      else process.env.NODE_TLS_REJECT_UNAUTHORIZED = saved;
+    }
+  });
+
+  async function read(t: TestContext, name: string, clientOptions: object): Promise<void> {
+    const protector = newProtector();
+    t.after(() => protector.close());
+    await new AzureKeyVaultSecretPipelineWriter(VAULT, credential(), protector, [name], { clientOptions }).pullSecrets();
+  }
 });

@@ -12,7 +12,7 @@
       "path": "../abstractions"
     },
     {
-      "path": "../cryptoprovider-aesgcm256"
+      "path": "../cryptoprovider-managed"
     },
     {
       "path": "../dek"

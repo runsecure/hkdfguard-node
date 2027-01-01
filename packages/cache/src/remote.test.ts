@@ -8,7 +8,7 @@ import { capturingLogger, RecordingKey, useMetricRecorder, useSpanRecorder } fro
 import { ProtectedCache } from './cache.js';
 import { ProtectedCacheCollection } from './collection.js';
 import { InvalidSecretDataError } from './errors.js';
-import { RemoteSecretCache, SecretNameMatching, SecretValueSink } from './remote.js';
+import { RemoteSecretCache, SecretNameMatching, SecretValueSink, type RemoteSecretCacheOptions } from './remote.js';
 import { entryName, secretName } from './secretnames.js';
 
 const utf8 = (s: string) => new TextEncoder().encode(s);
@@ -27,8 +27,9 @@ class FakeRemoteSecretCache extends RemoteSecretCache {
   onFetch: OnFetch | undefined;
   defaultKeyToRead: string | undefined;
 
-  constructor(readonly ring: KeyRing, readonly matching: SecretNameMatching = SecretNameMatching.exact, logger?: Logger) {
-    super(ring, matching, logger);
+  constructor(readonly ring: KeyRing, readonly matching: SecretNameMatching = SecretNameMatching.exact, logger?: Logger,
+    options?: RemoteSecretCacheOptions) {
+    super(ring, matching, logger, options);
   }
 
   set(name: string, value: string): void {
@@ -70,6 +71,13 @@ function newRing(): { ring: KeyRing; key: RecordingKey } {
 
 const newCache = (matching: SecretNameMatching = SecretNameMatching.exact, logger?: Logger) =>
   new FakeRemoteSecretCache(newRing().ring, matching, logger);
+
+/** A cache whose misses are timed by a clock that only advance moves. */
+function clockedCache(options: RemoteSecretCacheOptions = {}) {
+  let now = 0;
+  const cache = new FakeRemoteSecretCache(newRing().ring, SecretNameMatching.exact, undefined, { clock: () => now, ...options });
+  return { cache, advance: (ms: number) => { now += ms; } };
+}
 
 async function decryptString(cache: ProtectedReadOnlyCache, name: string, size = 64, signal?: AbortSignal): Promise<string> {
   const result = new Uint8Array(size);
@@ -204,13 +212,71 @@ describe('RemoteSecretCache: fetch on miss and name matching', () => {
     assert.throws(() => new FakeRemoteSecretCache(newRing().ring, 'other' as SecretNameMatching), TypeError);
   });
 
-  it('reports a fetch that sets nothing as missing, and fetches it again next time', async () => {
-    const cache = newCache();
+  it('reports a fetch that sets nothing as missing, remembers it for its lifetime, then fetches again', async () => {
+    const { cache, advance } = clockedCache();
+    await missing(cache, 'later');
+    cache.set('later', 'now here');
+
+    // Within the lifetime, a lookup is answered missing without calling the store.
+    advance(RemoteSecretCache.DEFAULT_MISS_LIFETIME_MS - 1);
     await missing(cache, 'later');
     assert.equal(await cache.maxDecryptedLength('later'), undefined);
-    cache.set('later', 'now here');
+    assert.equal(cache.fetches.length, 1);
+
+    // Past it, the secret created meanwhile is found.
+    advance(1);
     assert.equal(await decryptString(cache, 'later'), 'now here');
-    assert.equal(cache.fetches.length, 3);
+    assert.equal(cache.fetches.length, 2);
+  });
+
+  it('remembers a missing key, until a fetch finds it', async () => {
+    const { cache } = clockedCache();
+    cache.onFetch = (_name, sink) => sink.setBytesWithJsonKeys(utf8('{"a":"1"}'));
+    await missing(cache, 's#b');
+    await missing(cache, 's#b');
+    assert.equal(cache.fetches.length, 1);
+
+    // Another missing key fetches the secret again, and finds the remembered one too.
+    cache.onFetch = (_name, sink) => sink.setBytesWithJsonKeys(utf8('{"a":"1","b":"2"}'));
+    await missing(cache, 's#c');
+    assert.equal(await decryptString(cache, 's#b'), '2');
+    assert.equal(cache.fetches.length, 2);
+  });
+
+  it('remembers nothing with a miss lifetime of 0', async () => {
+    const { cache } = clockedCache({ missLifetimeMs: 0 });
+    await missing(cache, 'later');
+    await missing(cache, 'later');
+    assert.equal(cache.fetches.length, 2);
+  });
+
+  it('remembers a miss for 5 seconds unless told otherwise, and for at most an hour', () => {
+    assert.equal(RemoteSecretCache.DEFAULT_MISS_LIFETIME_MS, 5_000);
+    clockedCache({ missLifetimeMs: 3_600_000 });
+    for (const missLifetimeMs of [-1, 3_600_001, NaN, Infinity, '5' as unknown as number]) {
+      assert.throws(() => clockedCache({ missLifetimeMs }), InvalidArgumentError, String(missLifetimeMs));
+    }
+    assert.throws(() => clockedCache({ clock: 5 as unknown as () => number }), InvalidArgumentError);
+    assert.throws(() => new FakeRemoteSecretCache(newRing().ring, SecretNameMatching.exact, undefined, null as unknown as RemoteSecretCacheOptions), TypeError);
+  });
+
+  it('remembers a bounded number of misses, so chosen names cannot grow memory', async () => {
+    const { cache, advance } = clockedCache();
+    const bound = RemoteSecretCache.MAX_REMEMBERED_MISSES;
+    for (let i = 0; i < bound + 10; i++) await missing(cache, `absent-${i}`);
+
+    // Up to the bound, a miss is remembered; past it, it is fetched again.
+    cache.fetches.length = 0;
+    await missing(cache, `absent-${bound - 1}`);
+    await missing(cache, `absent-${bound + 5}`);
+    assert.deepEqual(cache.fetches, [`absent-${bound + 5}`]);
+
+    // Once the remembered ones expire, room is made again.
+    advance(RemoteSecretCache.DEFAULT_MISS_LIFETIME_MS);
+    cache.fetches.length = 0;
+    await missing(cache, 'absent-new');
+    await missing(cache, 'absent-new');
+    assert.deepEqual(cache.fetches, ['absent-new']);
   });
 
   it('reports an empty value as missing', async () => {
@@ -229,6 +295,35 @@ describe('RemoteSecretCache: fetch on miss and name matching', () => {
     assert.equal(await cache.ring.remove(1), true);
     assert.equal(await decryptString(cache, 'item'), 'value');
     assert.equal(await decryptString(cache, 'item'), 'value');
+    assert.equal(cache.fetches.length, 2);
+  });
+
+  it('refetches every key of a secret whose key was retired, once, under the current key', async () => {
+    const cache = newCache();
+    cache.onFetch = (_name, sink) => sink.setBytesWithJsonKeys(utf8('{"a":"1","b":"2"}'));
+    assert.equal(await decryptString(cache, 's#a'), '1');
+    assert.equal(await decryptString(cache, 's#b'), '2');
+    assert.equal(cache.fetches.length, 1);
+    cache.ring.add(2, new RecordingKey());
+    assert.equal(await cache.ring.remove(1), true);
+    // The sibling read after the first refetch comes from it, under key 2, not from version 1.
+    assert.equal(await decryptString(cache, 's#a'), '1');
+    assert.equal(await decryptString(cache, 's#b'), '2');
+    assert.equal(cache.fetches.length, 2);
+  });
+
+  it('shares one refetch between concurrent lookups of a secret whose key was retired', async () => {
+    const cache = newCache();
+    cache.set('shared', 'value');
+    assert.equal(await decryptString(cache, 'shared'), 'value');
+    cache.ring.add(2, new RecordingKey());
+    assert.equal(await cache.ring.remove(1), true);
+    const fetch = gate(cache, 'value');
+    const lookups = Array.from({ length: 8 }, () => decryptString(cache, 'shared'));
+    await fetch.started;
+    await settle();
+    fetch.release();
+    assert.deepEqual(await Promise.all(lookups), Array(8).fill('value'));
     assert.equal(cache.fetches.length, 2);
   });
 });
@@ -261,6 +356,12 @@ describe('SecretValueSink', () => {
       sink.setText('fine');
     };
     assert.equal(await decryptString(cache, 'item'), 'fine');
+  });
+
+  it('refuses a setText holding half of a surrogate pair, without quoting it', async () => {
+    const cache = newCache();
+    cache.onFetch = (_name, sink) => sink.setText('s3cret\ud800');
+    await assert.rejects(decryptString(cache, 'item'), (e: unknown) => e instanceof InvalidArgumentError && !e.message.includes('s3cret'));
   });
 
   it('round-trips a large setText', async () => {
@@ -297,7 +398,7 @@ describe('SecretValueSink', () => {
       kept.push(sink);
       throw new UnreachableError('unreachable');
     };
-    await assert.rejects(cache.decrypt('item', new Uint8Array(16)), UnreachableError);
+    await assert.rejects(cache.decrypt('other', new Uint8Array(16)), UnreachableError);
     assert.throws(() => kept[1]!.setText('late'), /already returned/);
   });
 
@@ -371,7 +472,7 @@ describe('RemoteSecretCache: failures and shared fetches', () => {
   });
 
   it('keeps a cached value when a later fetch of the same secret hands it over again', async () => {
-    const cache = newCache();
+    const { cache } = clockedCache({ missLifetimeMs: 0 });
     cache.onFetch = (_name, sink) => sink.setBytesWithJsonKeys(utf8('{"a":"first"}'));
     assert.equal(await decryptString(cache, 's#a'), 'first');
     await missing(cache, 's#b');
@@ -540,6 +641,7 @@ describe('RemoteSecretCache: telemetry', () => {
 
       // The secret's own spelling, not its escaped entry name.
       assert.ok(withEventId(1).some((e) => e.level === 'debug' && e.message === 'hkdfguard.cache.populate completed for prod/Item.'));
+      assert.ok(!withEventId(1).some((e) => e.message.includes('other'))); // a fetch that failed didn't complete
       const failures = withEventId(2);
       assert.equal(failures.length, 1);
       assert.equal(failures[0]!.message, 'hkdfguard.cache.populate failed.');

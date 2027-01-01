@@ -3,7 +3,7 @@
 import type { VaultRequestOptions } from '../client-options.js';
 import type { JsonValue } from '../json.js';
 import type { VaultResponse } from '../response.js';
-import { SEND, type VaultSender, escapePathSegment, queryParameters } from '../sender.js';
+import { SEND, type VaultSender, queryParameters } from '../sender.js';
 import {
   LeaderStatusResponse,
   ReadWrappingPropertiesRequest,

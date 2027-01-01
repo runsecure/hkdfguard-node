@@ -1,17 +1,22 @@
 import { statSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import {
-  cacheMatchKey, configurationAad, InvalidArgumentError, wipe, type EncryptedFormatProvider, type KeyRing, type KeyTrackingValue, type ProtectedReadOnlyCache,
+  aeadMaxPlaintextLength, cacheMatchKey, configurationAad, InvalidArgumentError, wipe, type EncryptedFormatProvider, type KeyRing, type KeyTrackingValue, type ProtectedReadOnlyCache,
 } from '@runsecure/hkdfguard-abstractions';
 import { AttributeNames, CacheMetrics, HkdfGuardLog, HkdfGuardTelemetry, Results, SpanNames, type Logger } from '@runsecure/hkdfguard-diagnostics';
-import { KeyFileError, KeyFileTrust, readTrustedFile } from '@runsecure/hkdfguard-securefile';
+import { INVALID_KEY_FILE, KeyFileError, KeyFileTrust, readTrustedFile, verifyTrustedLocationSync } from '@runsecure/hkdfguard-securefile';
 
 const MAX_NAME_LENGTH = 255;
 
 // Windows' reserved device names, alone or before an extension: CreateFile opens the device, not a
-// file in the folder - NUL discards a write, CON is the console, COM1 may block.
-const DEVICE_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+// file in the folder - NUL discards a write, CON is the console, COM1 may block. COM0 and LPT0, and
+// COM and LPT with a superscript ¹ ² ³, are on Microsoft's list of reserved names too.
+const DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])(?:\..*)?$/i;
 const MAX_FILE_LENGTH = 64 * 1024;
+
+// How long one listing of the folder answers lookups: as long as a remote cache remembers a miss.
+const LISTING_LIFETIME_MS = 5_000;
 
 const decoder = new TextDecoder();
 
@@ -41,14 +46,18 @@ const decoder = new TextDecoder();
  * never reach outside the folder, or be another name's file on any platform. Any other
  * name, a missing file, a missing folder and an empty file are all reported missing - decrypt
  * resolves to 0 - so the cache can sit in a ProtectedCacheCollection beside sources with other
- * naming rules. A missing secret isn't remembered: its file is looked for again on the next lookup.
- * Names are matched exactly, and files are found as the filesystem finds them: exactly on Linux,
- * ignoring case on Windows and, by default, macOS. Of the spellings of one name that differ only in
- * ASCII case, {@link MAX_CACHED_SPELLINGS} are cached; any other is read from its file each time. A file longer than {@link MAX_FILE_LENGTH} bytes
- * is refused with a KeyFileError ERR_HKDFGUARD_FILE_TOO_LARGE, reading no more than one byte past
- * that; any other failure to read it propagates, and nothing is cached. A file is read on the
- * calling thread, as readTrustedFile reads; concurrent lookups of a name not yet cached may each
- * read its file, and the first value stored is the one kept.
+ * naming rules. The folder is listed at most every {@link LISTING_LIFETIME_MS} milliseconds (5
+ * seconds), lookups in between sharing the last listing: a file added is found, and a missing one
+ * looked for again, within that time, and lookups of names that don't exist can't make the process
+ * read a large folder over and over.
+ * Names match ignoring ASCII case on every platform, as a value's binding does: "DB-PASSWORD" finds
+ * the file db-password, on Linux too, and every spelling shares one cached value. So a folder
+ * holding two files whose names differ only in case - possible on Linux - is refused for that name
+ * with a KeyFileError ERR_HKDFGUARD_INVALID_KEY_FILE: either would read as the other. A file longer
+ * than {@link MAX_FILE_LENGTH} bytes is refused with a KeyFileError ERR_HKDFGUARD_FILE_TOO_LARGE,
+ * reading no more than one byte past that; any other failure to read it propagates, and nothing is
+ * cached. A file is read as readTrustedFile reads (the Windows open on a worker thread); concurrent
+ * lookups of a name not yet cached may each read its file, and the first value stored is the one kept.
  *
  * A cached value is kept for the life of the instance: a file changed after its secret was loaded
  * is picked up by a new cache instance. Each value decrypts with the key version it names, so it
@@ -66,11 +75,8 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
   /** The longest file, in bytes, that is read: room for a formatted secret of about 48 KB. */
   static readonly MAX_FILE_LENGTH = MAX_FILE_LENGTH;
 
-  /**
-   * How many spellings of one name, differing only in ASCII case, are cached; one past that is read
-   * from its file on every lookup.
-   */
-  static readonly MAX_CACHED_SPELLINGS = 8;
+  /** How long, in milliseconds, one listing of the folder answers lookups of names not yet cached. */
+  static readonly LISTING_LIFETIME_MS = LISTING_LIFETIME_MS;
 
   /** The full path of the folder the secrets' files are read from. */
   readonly folderPath: string;
@@ -79,17 +85,16 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
   readonly #ring: KeyRing;
   readonly #formatProvider: EncryptedFormatProvider;
   readonly #logger: Logger | undefined;
+  readonly #clock: () => number;
 
-  // Each loaded secret's value as its file held it: encrypted, bound to its name. By exact name, since
-  // a filesystem that tells spellings apart holds a file for each - though all of a name's spellings,
-  // differing only in ASCII case, share one binding (configurationAad ignores it), and on a
-  // filesystem that ignores case share one file too.
+  // The folder's entries when it was last listed - by cacheMatchKey, each with every spelling there -
+  // and when that began. Shared by the lookups running meanwhile; dropped if the listing fails.
+  #listing: { readonly at: number; readonly entries: Promise<ReadonlyMap<string, readonly string[]>> } | undefined;
+
+  // Each loaded secret's value as its file held it: encrypted, bound to its name. By
+  // cacheMatchKey(name), which ignores ASCII case as the binding does: one entry for a file, however
+  // its name is spelled.
   readonly #values = new Map<string, KeyTrackingValue>();
-
-  // How many spellings of each name are cached, by the name ignoring ASCII case: at most
-  // MAX_CACHED_SPELLINGS, or whoever chooses the names looked up could have one file cached once for
-  // every way of writing its name. A spelling past that is read from its file each time.
-  readonly #spellings = new Map<string, number>();
 
   /**
    * @param folderPath the folder holding one file per secret, absolute or relative to the working directory
@@ -99,18 +104,28 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
    * @param formatProvider parses each file's formatted value - the same format the values were written in
    * @param logger receives a debug entry per loaded name while sensitive logging is enabled, and an
    *   error entry per failed load
+   * @param clock the clock listings are timed by, in milliseconds, never going back;
+   *   `performance.now` unless a test replaces it
    * @throws InvalidArgumentError folderPath is empty
-   * @throws TypeError folderPath isn't a string, trust isn't a KeyFileTrust, or ring or formatProvider is missing
+   * @throws TypeError folderPath isn't a string, trust isn't a KeyFileTrust, ring or formatProvider is
+   *   missing, or clock isn't a function
    * @throws KeyFileError 'ENOENT' folderPath doesn't name an existing folder
    */
-  constructor(folderPath: string, trust: KeyFileTrust, ring: KeyRing, formatProvider: EncryptedFormatProvider, logger?: Logger) {
+  constructor(
+    folderPath: string, trust: KeyFileTrust, ring: KeyRing, formatProvider: EncryptedFormatProvider, logger?: Logger,
+    clock: () => number = () => performance.now(),
+  ) {
     if (typeof folderPath !== 'string') throw new TypeError('folderPath must be a string.');
     if (folderPath === '') throw new InvalidArgumentError('A secrets folder path is required.');
     if (!(trust instanceof KeyFileTrust)) throw new TypeError('trust must be a KeyFileTrust.');
     if (ring === undefined || ring === null) throw new TypeError('ring must not be undefined.');
     if (formatProvider === undefined || formatProvider === null) throw new TypeError('formatProvider must not be undefined.');
+    if (typeof clock !== 'function') throw new TypeError('clock must be a function.');
 
     this.folderPath = resolve(folderPath);
+    // On Windows the folder and those above it first, so the stat can't follow a link someone planted
+    // to a server (security review L21).
+    verifyTrustedLocationSync(this.folderPath, trust, 'folder');
     if (statSync(this.folderPath, { throwIfNoEntry: false })?.isDirectory() !== true) {
       throw new KeyFileError('ENOENT', this.folderPath, `The secrets folder '${this.folderPath}' doesn't exist.`);
     }
@@ -119,6 +134,7 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
     this.#ring = ring;
     this.#formatProvider = formatProvider;
     this.#logger = logger;
+    this.#clock = clock;
   }
 
   /**
@@ -145,7 +161,7 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
       telemetry.logSensitiveOperation(span, SpanNames.cache.decrypt, { [AttributeNames.name]: name });
       const value = await this.#value(name, signal);
       return value === undefined ? 0 : this.#decryptValue(name, value, result);
-    });
+    }, () => [name]);
   }
 
   /**
@@ -154,7 +170,8 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
    * @throws AuthenticationFailedError, KeyFileError, KeyNotFoundError (rejecting) as decrypt, when the file is loaded
    */
   async maxDecryptedLength(name: string, signal?: AbortSignal): Promise<number | undefined> {
-    return (await this.#value(name, signal))?.value.length;
+    const value = await this.#value(name, signal);
+    return value === undefined ? undefined : aeadMaxPlaintextLength(value.value.length);
   }
 
   #decryptValue(name: string, value: KeyTrackingValue, result: Uint8Array): number {
@@ -165,7 +182,8 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
   // file name or there is no value. Concurrent misses may each load the file; the first stored is kept.
   async #value(name: string, signal: AbortSignal | undefined): Promise<KeyTrackingValue | undefined> {
     if (typeof name !== 'string') throw new TypeError('name must be a string.');
-    const cached = this.#values.get(name);
+    const key = cacheMatchKey(name);
+    const cached = this.#values.get(key);
     if (cached !== undefined) return cached;
 
     signal?.throwIfAborted();
@@ -175,41 +193,40 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
     return telemetry.withSpan(SpanNames.cache.populate, async (span) => {
       if (telemetry.enableSensitiveLogging) {
         telemetry.logSensitiveOperation(span, SpanNames.cache.populate, { [AttributeNames.name]: name });
-        HkdfGuardLog.sensitiveOperationLogged(this.#logger, SpanNames.cache.populate, name);
       }
 
+      // Called only at an outcome that isn't a failure: a record that says "completed" must not precede it.
+      const completed = (): void => {
+        if (telemetry.enableSensitiveLogging) HkdfGuardLog.sensitiveOperationLogged(this.#logger, SpanNames.cache.populate, name);
+      };
       try {
         const encrypted = await this.#read(name, signal);
         if (encrypted === undefined) {
+          completed();
           recordOperation(Results.notFound);
           return undefined;
         }
 
         const value = this.#formatProvider.parse(encrypted);
         this.#authenticate(name, value);
+        completed();
         recordOperation(Results.success);
-        const stored = this.#values.get(name);
+        const stored = this.#values.get(key);
         if (stored !== undefined) return stored;
-        const key = cacheMatchKey(name);
-        const spellings = this.#spellings.get(key) ?? 0;
-        if (spellings < FilePerSecretCache.MAX_CACHED_SPELLINGS) {
-          this.#spellings.set(key, spellings + 1);
-          this.#values.set(name, value);
-        }
+        this.#values.set(key, value);
         return value;
       } catch (error) {
-        HkdfGuardLog.operationFailed(this.#logger, SpanNames.cache.populate, error);
+        HkdfGuardLog.operationFailed(this.#logger, SpanNames.cache.populate, telemetry.loggedError(error, name));
         recordOperation(Results.error);
         throw error;
       }
-    });
+    }, () => [name]);
   }
 
   // Decrypts value once into a buffer that is zeroed at once, so only a value that authenticates
   // under name - and a key version the ring holds - is ever cached.
   #authenticate(name: string, value: KeyTrackingValue): void {
-    // AEAD ciphertext is always at least as long as the plaintext it encloses.
-    const plaintext = new Uint8Array(value.value.length);
+    const plaintext = new Uint8Array(aeadMaxPlaintextLength(value.value.length));
     try {
       this.#decryptValue(name, value, plaintext);
     } finally {
@@ -217,12 +234,40 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
     }
   }
 
+  // The name, as the folder spells it, of the one entry whose name is name ignoring ASCII case;
+  // undefined if there is none, or no folder. Two, which a filesystem that matches names exactly can
+  // hold, are refused. Only names are listed here; whether the file is trusted is for the read to decide.
+  async #fileFor(name: string): Promise<string | undefined> {
+    const matches = (await this.#entries()).get(cacheMatchKey(name)) ?? [];
+    if (matches.length > 1) {
+      throw new KeyFileError(INVALID_KEY_FILE, this.folderPath, 'The secrets folder holds more than one file with this name in different cases. '
+        + 'A value is bound to its name ignoring case, so either would read as the other; remove all but one.');
+    }
+    return matches[0];
+  }
+
+  // The folder's entries by cacheMatchKey, none if there is no folder: the last listing's while it is
+  // younger than LISTING_LIFETIME_MS, else a new one's.
+  #entries(): Promise<ReadonlyMap<string, readonly string[]>> {
+    const now = this.#clock();
+    if (this.#listing !== undefined && now - this.#listing.at < LISTING_LIFETIME_MS) return this.#listing.entries;
+    const listing = { at: now, entries: listFolder(this.folderPath) };
+    this.#listing = listing;
+    listing.entries.catch(() => {
+      if (this.#listing === listing) this.#listing = undefined;
+    });
+    return listing.entries;
+  }
+
   // The secret's formatted value from its trusted file, trimmed; undefined if the file or folder
   // doesn't exist, or the file is empty.
   async #read(name: string, signal: AbortSignal | undefined): Promise<string | undefined> {
+    const file = await this.#fileFor(name);
+    if (file === undefined) return undefined;
+
     let contents: Uint8Array;
     try {
-      contents = await readTrustedFile(join(this.folderPath, name), this.#trust, MAX_FILE_LENGTH, signal);
+      contents = await readTrustedFile(join(this.folderPath, file), this.#trust, MAX_FILE_LENGTH, signal);
     } catch (error) {
       if (error instanceof KeyFileError && error.code === 'ENOENT') return undefined;
       throw error;
@@ -231,6 +276,26 @@ export class FilePerSecretCache implements ProtectedReadOnlyCache {
     const encrypted = decoder.decode(contents).trim();
     return encrypted.length === 0 ? undefined : encrypted;
   }
+}
+
+async function listFolder(folder: string): Promise<ReadonlyMap<string, readonly string[]>> {
+  const entries = new Map<string, string[]>();
+  let names: string[];
+  try {
+    names = await readdir(folder);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return entries;
+    throw error;
+  }
+  for (const name of names) {
+    // Only a name that can be looked up is worth keeping.
+    if (!FilePerSecretCache.isValidName(name)) continue;
+    const key = cacheMatchKey(name);
+    const spellings = entries.get(key);
+    if (spellings === undefined) entries.set(key, [name]);
+    else spellings.push(name);
+  }
+  return entries;
 }
 
 function recordOperation(result: string): void {

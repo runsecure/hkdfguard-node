@@ -21,7 +21,9 @@ export const DROP: Answer = { status: -1 };
 
 /** A request as it arrived. */
 export class Received {
-  constructor(readonly method: string, readonly target: string, readonly headers: IncomingHttpHeaders, readonly body: Buffer) {}
+  constructor(readonly method: string, readonly target: string, readonly headers: IncomingHttpHeaders, readonly body: Buffer,
+    /** Names and values in turn, as sent: unlike `headers`, Node builds it without reading Object.prototype. */
+    readonly rawHeaders: readonly string[] = []) {}
 
   /** The header's values joined with ","; undefined if it wasn't sent. */
   header(name: string): string | undefined {
@@ -60,7 +62,7 @@ export class FakeVault {
       request.on('data', (chunk: Buffer) => chunks.push(chunk));
       request.on('end', () => {
         void (async () => {
-          const received = new Received(request.method ?? '', request.url ?? '', request.headers, Buffer.concat(chunks));
+          const received = new Received(request.method ?? '', request.url ?? '', request.headers, Buffer.concat(chunks), request.rawHeaders);
           this.requests.push(received);
           if (this.delayMs > 0) await Promise.race([new Promise((resolve) => setTimeout(resolve, this.delayMs)), this.#stopping.promise]);
           const responder = this.queued.shift() ?? this.respond;
@@ -157,4 +159,24 @@ export async function harness(): Promise<Harness> {
       await vault.close();
     },
   };
+}
+
+/** Runs `action` while Object.prototype holds `members`, as a prototype-pollution bug elsewhere would leave it. */
+export function withPollution<T>(members: Readonly<Record<string, unknown>>, action: () => T): T {
+  const undo = () => {
+    for (const name of Object.keys(members)) delete (Object.prototype as unknown as Record<string, unknown>)[name];
+  };
+  for (const [name, value] of Object.entries(members)) {
+    Object.defineProperty(Object.prototype, name, { value, configurable: true, enumerable: false, writable: true });
+  }
+  let result: T;
+  try {
+    result = action();
+  } catch (error) {
+    undo();
+    throw error;
+  }
+  if (result instanceof Promise) return result.finally(undo) as T;
+  undo();
+  return result;
 }

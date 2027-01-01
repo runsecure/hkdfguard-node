@@ -13,11 +13,13 @@ identifier.
 
 ```ts
 import { DefaultAzureCredential } from '@azure/identity';
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-aesgcm256';
+import { AeadAlgorithm } from '@runsecure/hkdfguard-abstractions';
+import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { AzureKeyVaultSecretPipelineWriter } from '@runsecure/hkdfguard-pipeline-azurekeyvault';
 
-const protector = new AesGcmPipelineDataProtector(new DefaultFormatProvider(), 3);
+// A new DEK for this run, at key version 3, used with ChaCha20-Poly1305 (AES-256-GCM when omitted).
+const protector = new PipelineDataProtector(new DefaultFormatProvider(), 3, AeadAlgorithm.ChaCha20Poly1305);
 const writer = new AzureKeyVaultSecretPipelineWriter('https://myvault.vault.azure.net/', new DefaultAzureCredential(), protector,
   ['Db-Login#username', 'Db-Login#password', 'Api-Key']);
 try {
@@ -26,8 +28,21 @@ try {
 } finally {
   await writer.close();
 }
-// Then hand protector.keyBase64() to the wrap tool on standard input, and register the key at version 3.
+// Then deliver the DEK with protector.writeDek, emit the host's KeyFiles entry (version 3,
+// ChaCha20Poly1305), and close the protector: see the pipeline package's README, "Deliver the DEK".
 ```
 
 `@azure/identity` is the application's to install. See the module documentation (`src/index.ts`)
 for names, options and errors.
+
+A pull that finds secrets missing rejects with `SecretsNotFoundError`, and nothing can be written until
+one finds them all, unless the writer's options hold `{ allowPartial: true }`.
+
+The client options may not set `redirectOptions`, `allowInsecureConnection` or an `agent` that doesn't
+verify certificates: no redirect is followed, and the token and the secrets travel only over https.
+`tlsOptions` may hold only `ca`, `cert`, `key`, `passphrase`, `pfx` and `rejectUnauthorized: true`.
+
+Secret names follow the pipeline's naming rules: a name that holds `__`, has `_` beside `/` or `#`,
+has an empty part, or has `/` or `#` in its key is refused. Where several runs or writers share a
+folder, pass `{ replaceExisting: false }` to `writeProtectedSecretFiles` so none replaces another's
+files. See [Name the secrets](../pipeline/README.md#name-the-secrets).

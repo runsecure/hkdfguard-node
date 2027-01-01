@@ -6,7 +6,7 @@ import {
   CertificateError, CertificateNotFoundError, CertificateNotValidNowError, InvalidCertificateFileError, InvalidCertificateOptionsError,
   NoPasswordSourceError, NoPrivateKeyError, PasswordNotFoundError, UnsupportedCertificateError,
 } from './errors.js';
-import { decryptPemKey, parseCertificates, plainPemKey, publicKeyOf, readWholeFile } from './files.js';
+import { decryptPemKey, holdsPrivateKey, parseCertificates, plainPemKey, publicKeyOf, readWholeFile } from './files.js';
 import { FileKeySource, LoadedCertificate, ProviderKeySource, StoreKeySource, type KeySource } from './loaded.js';
 import { readMacKeychain } from './macos.js';
 import {
@@ -16,15 +16,16 @@ import {
 import { decodePkcs12 } from './pkcs12.js';
 import { checkProviderKeyFile, openProviderKey, pkcs11UriPem } from './provider.js';
 import type { StoreCertificate, StoreReader } from './store.js';
-import { CertificateOptionsValidator } from './validator.js';
+import { CertificateOptionsValidator, ownCertificateOptions } from './validator.js';
 import { readWindowsStore } from './windows.js';
-import { describe, leafFirst, parseCertificate, spki, universal, type ParsedCertificate } from './x509.js';
+import { describe, leafFirst, normalizeThumbprint, parseCertificate, spki, thumbprintOf, universal, type ParsedCertificate } from './x509.js';
 
 /** What a {@link CertificateOptionsLoader} is made with. */
 export interface CertificateOptionsLoaderConfig {
   /**
    * Where a file's password is read from, by passwordSecretName - a FilePerSecretCache, a remote
-   * secret cache. Needed only for a file with a password.
+   * secret cache, or on Linux @runsecure/hkdfguard-native's NativeSecretSource, over files written by
+   * `hkdfguard protect`. Needed only for a file with a password.
    */
   passwords?: ProtectedReadOnlyCache;
   /**
@@ -99,7 +100,8 @@ export class CertificateOptionsLoader {
    * @throws NoPrivateKeyError the certificate has no private key, or it can't be opened, and one is required
    * @throws NoPasswordSourceError a password is needed and the loader has no password source
    * @throws PasswordNotFoundError the password source holds no secret by the name given
-   * @throws InvalidCertificateFileError a file isn't a certificate or key
+   * @throws InvalidCertificateFileError a file isn't a certificate or key, or a certificate file (File.Path in
+   *   PEM format, Linux.CertificateFile) holds a private key too
    * @throws WrongPasswordError the password doesn't open the key file
    * @throws OpenSslProviderUnavailableError a Linux key's provider isn't loaded into Node's OpenSSL
    * @throws UnsupportedCertificateError what this port can't open
@@ -108,7 +110,11 @@ export class CertificateOptionsLoader {
    *   trusted (another account could have written or replaced it; see
    *   {@link CertificateOptionsLoaderConfig.fileTrust})
    */
-  async load(options: CertificateOptions, name?: string, signal?: AbortSignal): Promise<LoadedCertificate> {
+  async load(given: CertificateOptions, name?: string, signal?: AbortSignal): Promise<LoadedCertificate> {
+    // Opened from a copy of the options' own members: a validator given in the config may not make one.
+    const own = given === null || typeof given !== 'object' ? undefined : ownCertificateOptions(given);
+    if (own !== undefined && !('options' in own)) throw new InvalidCertificateOptionsError([own.failure], name);
+    const options = own?.options ?? given;
     const failures = this.#validator.validate(options);
     if (failures.length > 0) throw new InvalidCertificateOptionsError(failures, name);
     const passwordName = passwordNameOf(options);
@@ -132,11 +138,21 @@ export class CertificateOptionsLoader {
   async #open(options: CertificateOptions, password: Buffer | undefined, signal: AbortSignal | undefined): Promise<LoadedCertificate> {
     const requirePrivateKey = options.requirePrivateKey !== false;
     const read: ReadFile = (path) => readWholeFile(path, this.#fileTrust, signal);
-    const loaded = options.windows ? await this.#fromStore(options.windows, requirePrivateKey, 'the Windows certificate store')
-      : options.macOS ? await this.#fromStore(options.macOS, requirePrivateKey, 'the macOS keychain')
+    const thumbprint = options.thumbprint === undefined || options.thumbprint === null ? undefined : normalizeThumbprint(options.thumbprint)!;
+    const loaded = options.windows ? await this.#fromStore(options.windows, thumbprint, requirePrivateKey, 'the Windows certificate store')
+      : options.macOS ? await this.#fromStore(options.macOS, thumbprint, requirePrivateKey, 'the macOS keychain')
         : options.linux ? await fromProvider(options.linux, requirePrivateKey, read)
           : await fromFile(options.file!, requirePrivateKey, password, read);
     try {
+      if (thumbprint !== undefined) {
+        const actual = thumbprintOf(loaded.certificate.raw, thumbprint);
+        if (actual !== thumbprint) {
+          throw new CertificateNotFoundError(`The certificate '${loaded.subject}' (thumbprint ${actual.toUpperCase()}) isn't the one Thumbprint pins (${options.thumbprint}).`);
+        }
+        // Without its key the certificate is trusted, with the rest of its file as `ca`: the pin
+        // takes only the one certificate, so the rest is dropped (security review L20).
+        if (!loaded.hasPrivateKey) loaded.keepOnlyCertificate();
+      }
       if (requirePrivateKey && !loaded.hasPrivateKey) throw new NoPrivateKeyError(`The certificate '${loaded.subject}' has no private key.`);
       if (!this.#isValidNow(loaded.notBefore, loaded.notAfter)) {
         throw new CertificateNotValidNowError(`The certificate '${loaded.subject}' is valid from ${universal(loaded.notBefore)} to ${universal(loaded.notAfter)}, not now.`);
@@ -153,10 +169,15 @@ export class CertificateOptionsLoader {
     return notBefore.getTime() <= now && now <= notAfter.getTime();
   }
 
-  async #fromStore(store: CertificateStoreOptions, requirePrivateKey: boolean, description: string): Promise<LoadedCertificate> {
+  async #fromStore(store: CertificateStoreOptions, thumbprint: string | undefined, requirePrivateKey: boolean, description: string): Promise<LoadedCertificate> {
     const location = (store.storeLocation ?? DEFAULTS.storeLocation) as StoreLocation;
     const storeName = (store.storeName ?? DEFAULTS.storeName) as StoreName;
-    const subject = DistinguishedName.parse(store.subject!);
+    const given = (name: string | undefined) => name !== undefined && name !== null && name.trim() !== '';
+    const subject = given(store.subject) ? DistinguishedName.parse(store.subject!) : undefined;
+    const issuer = given(store.issuer) ? DistinguishedName.parse(store.issuer!) : undefined;
+    const pins = [
+      subject && `subject is '${store.subject}'`, issuer && `issuer is '${store.issuer}'`, thumbprint && `thumbprint is ${thumbprint.toUpperCase()}`,
+    ].filter((pin) => pin).join(' and ');
     const found = [...await this.#readStore(location, storeName)];
     let kept: StoreCertificate | undefined; // the one returned: every other is released
     try {
@@ -169,16 +190,19 @@ export class CertificateOptionsLoader {
         } catch {
           continue; // a certificate that can't be parsed can't be the one named
         }
-        // Compared decoded, as each certificate states its subject, so how either side spells its
-        // string types doesn't matter; ignoring case, as distinguished names compare.
-        if (!certificate.subject.matches(subject)) continue;
+        // Compared decoded, as each certificate states its names, so how either side spells its
+        // string types doesn't matter; ignoring case, as distinguished names compare. Every pin
+        // given must match.
+        if (subject !== undefined && !certificate.subject.matches(subject)) continue;
+        if (issuer !== undefined && !certificate.issuer.matches(issuer)) continue;
+        if (thumbprint !== undefined && thumbprintOf(certificate.der, thumbprint) !== thumbprint) continue;
         named++;
         if (!this.#isValidNow(certificate.notBefore, certificate.notAfter) || (requirePrivateKey && !entry.hasPrivateKey)) continue;
         if (chosen === undefined || certificate.notAfter.getTime() > chosen.certificate.notAfter.getTime()) chosen = { entry, certificate };
       }
       if (chosen === undefined) {
-        if (named === 0) throw new CertificateNotFoundError(`The ${location} ${storeName} store holds no certificate whose subject is '${store.subject}'.`);
-        throw new CertificateNotFoundError(`The ${location} ${storeName} store's ${named} certificate(s) whose subject is '${store.subject}' are all `
+        if (named === 0) throw new CertificateNotFoundError(`The ${location} ${storeName} store holds no certificate whose ${pins}.`);
+        throw new CertificateNotFoundError(`The ${location} ${storeName} store's ${named} certificate(s) whose ${pins} are all `
           + `${requirePrivateKey ? 'expired, not yet valid, or without a private key' : 'expired or not yet valid'}.`);
       }
       let key: KeySource | undefined;
@@ -217,9 +241,14 @@ function passwordNameOf(options: CertificateOptions): string | undefined {
 /** Reads a whole file from a trusted location, as the loader's trust and signal say ({@link readWholeFile}). */
 type ReadFile = (path: string) => Promise<Buffer>;
 
-async function readCertificates(path: string, read: ReadFile): Promise<ParsedCertificate[]> {
+// A certificate file, which holds nothing secret, so one that holds a private key as well is refused:
+// the key belongs in its own file (File.KeyPath) or in the provider. `setting` names the option.
+async function readCertificates(path: string, setting: string, read: ReadFile): Promise<ParsedCertificate[]> {
   const data = await read(path);
   try {
+    if (holdsPrivateKey(data)) {
+      throw new InvalidCertificateFileError(`${setting} holds a private key. Give the certificate alone there, and the key in its own file or provider.`);
+    }
     return parseCertificates(data, path);
   } finally {
     wipe(data);
@@ -227,7 +256,7 @@ async function readCertificates(path: string, read: ReadFile): Promise<ParsedCer
 }
 
 async function fromProvider(linux: LinuxOpenSslProviderOptions, requirePrivateKey: boolean, read: ReadFile): Promise<LoadedCertificate> {
-  const certificates = await readCertificates(linux.certificateFile!, read);
+  const certificates = await readCertificates(linux.certificateFile!, 'Linux.CertificateFile', read);
   if (!requirePrivateKey) return new LoadedCertificate(certificates, undefined);
   const provider = linux.provider ?? DEFAULTS.provider;
   const keyUri = linux.keyUri!;
@@ -263,8 +292,8 @@ async function fromProvider(linux: LinuxOpenSslProviderOptions, requirePrivateKe
 
 async function fromFile(file: CertificateFileOptions, requirePrivateKey: boolean, password: Buffer | undefined, read: ReadFile): Promise<LoadedCertificate> {
   const format = file.format ?? DEFAULTS.format;
-  if (format === CertificateFileFormat.pkcs12) return fromPkcs12(file.path!, password, requirePrivateKey, read);
-  const certificates = await readCertificates(file.path!, read);
+  if (format === CertificateFileFormat.pkcs12) return fromPkcs12(file.path!, password, requirePrivateKey, file.allowUnprotectedPrivateKey !== true, read);
+  const certificates = await readCertificates(file.path!, 'File.Path', read);
   if (!requirePrivateKey) return new LoadedCertificate(certificates, undefined);
   const data = await read(file.keyPath!);
   let privateKeyInfo: Buffer;
@@ -290,10 +319,13 @@ function withKey(certificates: ParsedCertificate[], privateKeyInfo: Buffer, desc
 // Without requirePrivateKey the file's keys are never decrypted, whatever it holds: the certificate is
 // one to trust, as a PEM certificate read without its key is, and a key found with it would make
 // createSecureContext() an identity with the system's roots in place of trusting this certificate alone.
-async function fromPkcs12(path: string, password: Buffer | undefined, requirePrivateKey: boolean, read: ReadFile): Promise<LoadedCertificate> {
+// The file must be protected all the same, as .NET's must, unless requireProtection is off
+// (AllowUnprotectedPrivateKey): without its MAC, whoever can write it can swap the certificate.
+async function fromPkcs12(path: string, password: Buffer | undefined, requirePrivateKey: boolean, requireProtection: boolean,
+  read: ReadFile): Promise<LoadedCertificate> {
   const data = await read(path);
   try {
-    const contents = decodePkcs12(data, password, requirePrivateKey);
+    const contents = decodePkcs12(data, password, requirePrivateKey, requireProtection);
     try {
       if (contents.certificates.length === 0) throw new InvalidCertificateFileError(`The PKCS#12 file '${path}' holds no certificate.`);
       const certificates = contents.certificates.map((der) => parseCertificate(der, `A certificate in '${path}'`));

@@ -159,6 +159,13 @@ describe('decodePkcs12', () => {
     const file = pkcs12({ keys: [ecKey().privateKey], certificates: [certificate(ecKey())], password: utf8(), mac: 'sha256', macIterations: shared.MAX_ITERATIONS + 1 });
     assert.throws(() => decodePkcs12(file, utf8()), (error: Error) => error instanceof InvalidCertificateFileError && /iteration count/.test(error.message));
   });
+
+  it('refuses a MAC count of 1, and an encryption count below 1000', () => {
+    const lowMac = pkcs12({ keys: [ecKey().privateKey], certificates: [certificate(ecKey())], password: utf8('pw'), mac: 'sha256', macIterations: 1 });
+    assert.throws(() => decodePkcs12(lowMac, utf8('pw')), /below the 1000 required/);
+    const lowKey = pkcs12({ keys: [ecKey().privateKey], certificates: [certificate(ecKey())], password: utf8('pw'), mac: 'sha256', iterations: 999, macIterations: 2048 });
+    assert.throws(() => decodePkcs12(lowKey, utf8('pw')), /below the 1000 required/);
+  });
 });
 
 describe('encrypted PKCS#8 keys', () => {

@@ -15,7 +15,7 @@ import type { PipelineDataProtector, SecretPipelineWriter } from '@runsecure/hkd
 /** One test's store, and how to make writers over it. */
 export interface PipelineStoreUnderTest {
   /** The store's writer, reading from this test's fake. */
-  createWriter(protector: PipelineDataProtector, secretNames: readonly string[]): SecretPipelineWriter;
+  createWriter(protector: PipelineDataProtector, secretNames: readonly string[], options?: { allowPartial?: boolean }): SecretPipelineWriter;
   /** Stores text as the value a name without a key reads. */
   setText(name: string, text: string): void;
   /** Stores a secret whose keys are the members of json, a JSON object - which may hold a member twice. */
@@ -31,7 +31,7 @@ export interface PipelineStoreUnderTest {
 /** What the contract runs against. */
 export interface PipelineWriterFixture {
   /**
-   * A new protector, the only key in the pipeline: an AesGcmPipelineDataProtector at key version 3
+   * A new protector, the only key in the pipeline: an PipelineDataProtector at key version 3
    * (the contract checks values start "enc::v3::") over the dek package's DefaultFormatProvider,
    * allowing values as long as FilePerSecretCache reads - `new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT)` -
    * so {@link LARGE_VALUE_LENGTH} fits. Closed when the test ends.
@@ -55,6 +55,13 @@ const INVALID_ARGUMENT = hasCode('ERR_HKDFGUARD_INVALID_ARGUMENT');
 const AUTHENTICATION_FAILED = hasCode('ERR_HKDFGUARD_AUTHENTICATION_FAILED');
 
 /** Decrypts a value the protector encrypted for `fileName`, as a string - only ever a test's own value. */
+/** The protector's DEK, read back through writeDek - the only way it leaves - as the host would unwrap it. */
+export async function dekOf(protector: PipelineDataProtector): Promise<Uint8Array> {
+  const stream = new CollectingStream();
+  await protector.writeDek(stream);
+  return new Uint8Array(Buffer.from(stream.bytes.toString('latin1'), 'base64'));
+}
+
 export function decryptPipelineValue(protector: PipelineDataProtector, encrypted: string, fileName: string): string {
   const result = new Uint8Array(protector.maxDecryptedLength(encrypted));
   return new TextDecoder().decode(result.subarray(0, protector.decrypt(encrypted, fileName, result)));
@@ -176,6 +183,8 @@ interface Context {
   folder: string;
   /** A writer over the store with the test's protector, closed when the test ends. */
   writer(...secretNames: string[]): SecretPipelineWriter;
+  /** As {@link writer}, made to write what an incomplete pull kept too. */
+  partialWriter(...secretNames: string[]): SecretPipelineWriter;
   decrypt(encrypted: string, fileName: string): string;
 }
 
@@ -185,15 +194,17 @@ async function context(t: TestContext, fixture: PipelineWriterFixture): Promise<
   const parent = await mkdtemp(join(tmpdir(), 'hkdfguard-pipeline-'));
   t.after(() => rm(parent, { recursive: true, force: true }));
   const store = await fixture.setUp(t);
+  const create = (secretNames: string[], options?: { allowPartial: boolean }) => {
+    const writer = store.createWriter(protector, secretNames, options);
+    t.after(() => writer.close());
+    return writer;
+  };
   return {
     store,
     protector,
     folder: join(parent, 'secrets'),
-    writer: (...secretNames) => {
-      const writer = store.createWriter(protector, secretNames);
-      t.after(() => writer.close());
-      return writer;
-    },
+    writer: (...secretNames) => create(secretNames),
+    partialWriter: (...secretNames) => create(secretNames, { allowPartial: true }),
     decrypt: (encrypted, fileName) => decryptPipelineValue(protector, encrypted, fileName),
   };
 }
@@ -260,7 +271,7 @@ export function secretPipelineWriterContract(title: string, fixture: PipelineWri
       c.store.setText('trailing', '{"key":"v"} more');
       c.store.setText('array', '["key"]');
       c.store.setText('blank', '');
-      const writer = c.writer('absent', 'db-login#username', 'db-login#password', 'db-login#empty', 'db-login#nothing',
+      const writer = c.partialWriter('absent', 'db-login#username', 'db-login#password', 'db-login#empty', 'db-login#nothing',
         'db-login#nested', 'db-login#list', 'plain#key', 'trailing#key', 'array#key', 'blank');
 
       await assert.rejects(writer.pullSecrets(), (error: unknown) => {
@@ -273,9 +284,32 @@ export function secretPipelineWriterContract(title: string, fixture: PipelineWri
       });
       assert.deepEqual([...writer.protectedSecrets.keys()], ['db-login__username']);
 
-      // What was found is still written.
+      // What was found is still written, by a writer made to.
       await writer.writeProtectedSecretFiles(c.folder);
       assert.deepEqual(await readdir(c.folder), ['db-login__username']);
+    });
+
+    it('writes nothing after a pull that found secrets missing, until one finds them all', async (t) => {
+      const c = await context(t, fixture);
+      c.store.setText('item', 's3cret');
+      const writer = c.writer('item', 'absent');
+      await assert.rejects(writer.pullSecrets(), SECRETS_NOT_FOUND);
+
+      const stdin = new CollectingStream();
+      for (const write of [
+        () => writer.writeProtectedSecretFiles(c.folder), () => writer.writeJsonSecrets(join(c.folder, 'secrets.json')),
+        () => writer.writeProtectedSecretFilesTo(stdin), () => writer.writeJsonSecretsTo(stdin),
+      ]) {
+        await assert.rejects(write(), (error: unknown) => (error as { code?: unknown }).code === 'ERR_HKDFGUARD_INVALID_STATE'
+          && /found no value for 1 of the secrets named/.test((error as Error).message));
+      }
+      assert.equal(stdin.bytes.length, 0);
+      await assert.rejects(readdir(c.folder), { code: 'ENOENT' });
+
+      c.store.setText('absent', 'here now');
+      await writer.pullSecrets();
+      await writer.writeProtectedSecretFiles(c.folder);
+      assert.deepEqual((await readdir(c.folder)).sort(), ['absent', 'item']);
     });
 
     it('refuses a secret holding a key twice', async (t) => {
@@ -319,7 +353,7 @@ export function secretPipelineWriterContract(title: string, fixture: PipelineWri
 
     it('replaces only its own files', async (t) => {
       const c = await context(t, fixture);
-      await mkdir(c.folder, { recursive: true });
+      await mkdir(c.folder, { recursive: true, mode: 0o700 });
       await writeFile(join(c.folder, 'item'), 'old');
       await writeFile(join(c.folder, 'unrelated'), 'untouched');
       c.store.setText('item', 'new');
@@ -370,7 +404,7 @@ export function secretPipelineWriterContract(title: string, fixture: PipelineWri
       await assert.rejects(writer.writeJsonSecrets(''), INVALID_ARGUMENT);
       assert.equal(existsSync(c.folder), false);
 
-      await mkdir(c.folder, { recursive: true });
+      await mkdir(c.folder, { recursive: true, mode: 0o700 });
       await writeFile(path, '{"stale":"value","padding":"making the old file longer than the new one"}');
       c.store.setText('item', 'new');
       await writer.pullSecrets();

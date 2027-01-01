@@ -6,8 +6,8 @@
 // triple-DES PBE, under an HMAC - and refuses RC2 and RC4, which OpenSSL 3 left to its legacy
 // provider. The HMAC is required, though RFC 7292 makes it optional: it is the only thing that ties
 // a store to its password, and without it a trust store of anyone's CA in plain contents reads under
-// any password. A private key must be encrypted, as the password was set to protect it. Never
-// exported from the package index.
+// any password. A private key must be encrypted, as the password was set to protect it, even in a
+// trust store, whose keys aren't read. Never exported from the package index.
 import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
 import { pkcs12 } from '@runsecure/hkdfguard-abstractions/internal';
 
@@ -40,7 +40,7 @@ export interface Pkcs12Contents {
  * Every buffer this makes from the password is zeroed before it returns.
  * @param what names the store in errors, e.g. "client key store 'client.p12'"
  * @throws InvalidArgumentError the store isn't a PKCS#12 store this can read, has no integrity MAC,
- *   holds a key (when `readKeys`) that isn't encrypted, or the password is wrong
+ *   holds a key that isn't encrypted (whether or not `readKeys`), or the password is wrong
  */
 export function readPkcs12(store: Uint8Array, password: Uint8Array, readKeys: boolean, what: string): Pkcs12Contents {
   if (store.length > MAX_KEY_STORE_LENGTH) throw new InvalidArgumentError(`The ${what} is over ${MAX_KEY_STORE_LENGTH} bytes; a key store is far smaller.`);

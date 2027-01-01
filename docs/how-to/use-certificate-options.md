@@ -47,7 +47,17 @@ protocol settings it has (`ca`, `minVersion`, `ciphers` and the like) unless the
 
 > **Security:** Matching by subject trusts whoever can add a certificate to the store to choose it.
 > Keep the certificate in a store only administrators can write, such as LocalMachine's My, or the
-> System keychain.
+> System keychain. To narrow the choice further, add a store's optional `Issuer` (the issuing CA's
+> distinguished name) or the optional top-level `Thumbprint` (the certificate's SHA-1 or SHA-256
+> thumbprint; `Subject` may then be left out). A certificate must meet every pin given; a thumbprint
+> pin means each renewal needs a configuration change.
+>
+> ```json
+> "Certificate": {
+>   "Windows": { "StoreLocation": "LocalMachine", "Subject": "CN=api.example.com", "Issuer": "CN=Contoso Issuing CA, O=Contoso" },
+>   "Thumbprint": "3F6A...9C"
+> }
+> ```
 
 ## 3. Choose the source
 
@@ -89,7 +99,10 @@ use `"MacOS"` in place of `"Windows"`; only the My store is read:
 
 As on Windows, `sign` and `decrypt` call the keychain and TLS from its key is refused. The keychain
 is never allowed to show a dialog: a key whose access list doesn't include the application fails
-with `NoPrivateKeyError` rather than waiting for someone to click. Add the application to the key's
+with `NoPrivateKeyError` rather than waiting for someone to click. macOS has only a process-wide
+switch for that: it is off during each of the package's keychain calls, which run one at a time, and
+then set back as it was. So other code in the process that uses the keychain at that moment can't show
+a dialog either, and if it changes the switch itself during a call, a dialog may be shown. Add the application to the key's
 access list (Keychain Access, Access Control). **TODO (maintainer):** these steps and the keychain
 code have not yet been run on a Mac.
 
@@ -105,7 +118,8 @@ mkdir tokens && printf 'directories.tokendir = %s/tokens\n' "$PWD" > softhsm2.co
 export SOFTHSM2_CONF=$PWD/softhsm2.conf
 softhsm2-util --init-token --free --label hkdfguard --pin 1234 --so-pin 5678
 pkcs11-tool --module /usr/lib/softhsm/libsofthsm2.so --login --pin 1234 --keypairgen --key-type EC:prime256v1 --label tls --id 01
-URI='pkcs11:token=hkdfguard;object=tls;type=private?pin-value=1234'   # or pin-source=file:/path/to/pin
+(umask 077 && printf 1234 > "$PWD/token.pin")   # the PIN, in a file only you can read
+URI="pkcs11:token=hkdfguard;object=tls;type=private?pin-source=file:$PWD/token.pin"
 openssl req -provider pkcs11 -provider default -new -x509 -key "$URI" -subj /CN=api.example.com -days 30 -out tls.crt
 ```
 
@@ -130,7 +144,7 @@ activate = 1
 ```
 
 ```json
-"Certificate": { "Linux": { "Provider": "pkcs11", "KeyUri": "pkcs11:token=hkdfguard;object=tls;type=private?pin-value=1234", "CertificateFile": "/path/tls.crt" } }
+"Certificate": { "Linux": { "Provider": "pkcs11", "KeyUri": "pkcs11:token=hkdfguard;object=tls;type=private?pin-source=file:/path/token.pin", "CertificateFile": "/path/tls.crt" } }
 ```
 
 ```sh
@@ -141,8 +155,9 @@ node --openssl-config=$PWD/openssl-node.cnf app.js
 `pkcs11-module-quirks = no-deinit` stops SoftHSM crashing the process as it exits. Without the
 configuration, `load` rejects with `OpenSslProviderUnavailableError`.
 
-> **Security:** A `pin-value` in the URI is in your configuration and the process's memory. Prefer
-> `pin-source=file:/path/to/pin` (a file only the service can read) or the token's own login setup.
+> **Security:** A `KeyUri` holding the PIN itself (`pin-value`) is refused, on every host: it would
+> put the PIN in your configuration. Name a file only the service can read with
+> `pin-source=file:/path/to/pin`, or set the PIN in the provider's configuration.
 
 ### Linux: a key in the TPM (tpm2-openssl)
 
@@ -185,7 +200,12 @@ The password is a secret in the `ProtectedReadOnlyCache` given to the loader - a
 Windows exports) is refused: re-export it with `openssl pkcs12 -export` from OpenSSL 3, without
 `-legacy`. With a password named, a PKCS#12 must carry its integrity MAC (not `-nomac`) and its key
 must be encrypted (not `-keypbe NONE`): otherwise nothing ties the file to the password, and a
-planted file of anyone's key would load under it.
+planted file of anyone's key would load under it. The same holds for a PKCS#12 read for its certificate
+alone (`RequirePrivateKey` off), with a password or without, unless `AllowUnprotectedPrivateKey` is set.
+
+A PEM `Path`, like a Linux source's `CertificateFile`, holds certificates only: the leaf and its
+chain. A combined certificate-and-key file is refused, whether or not the key is encrypted, even with
+`RequirePrivateKey` off. Move the key to a file of its own, and name it in `KeyPath`.
 
 > **Security:** The password is read into a buffer and zeroed as soon as the key is read; it never
 > becomes a string. The key is held sealed in memory and wiped by `close()`. What can't be wiped from

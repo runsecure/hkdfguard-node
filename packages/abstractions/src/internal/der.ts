@@ -37,13 +37,24 @@ export interface Element {
 /** The one element `data` holds, refusing anything after it. */
 export function read(data: Uint8Array): Element {
   const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-  const { element, end } = readAt(buffer, 0, 0);
+  const { element, end } = readAt(buffer, 0, 0, { left: MAX_WALKED });
   if (end !== buffer.length) throw new DerError('There is data after the element.');
   return element;
 }
 
-function readAt(buffer: Buffer, offset: number, depth: number): { element: Element; end: number } {
+/**
+ * The most elements one read - {@link read}, or one {@link children} call - steps through. Reading an
+ * element of definite length is one step, whatever it holds; one of indefinite length (BER) steps
+ * through everything up to its end-of-contents, so nested indefinite lengths are walked through again
+ * at each level. Without a bound, a few MiB of empty elements under indefinite lengths cost seconds
+ * of CPU before any MAC is checked (security review L19). Far above what real BER holds: NSS and Java
+ * write indefinite lengths only on the outer structures, with definite lengths beneath.
+ */
+const MAX_WALKED = 65_536;
+
+function readAt(buffer: Buffer, offset: number, depth: number, budget: { left: number }): { element: Element; end: number } {
   if (depth > MAX_DEPTH) throw new DerError('The elements are nested too deep.');
+  if (--budget.left < 0) throw new DerError(`More than ${MAX_WALKED} elements would be read.`);
   if (offset + 2 > buffer.length) throw new DerError('An element is truncated.');
   const tag = buffer[offset]!;
   if ((tag & 0x1f) === 0x1f) throw new DerError('A multi-byte tag.');
@@ -54,10 +65,12 @@ function readAt(buffer: Buffer, offset: number, depth: number): { element: Eleme
     // An indefinite length (BER): constructed only, its elements up to the end-of-contents octets 00 00.
     if (!constructed) throw new DerError('A primitive element has an indefinite length.');
     let cursor = position;
-    for (;;) {
+    for (let count = 0; ; count++) {
       if (cursor + 2 > buffer.length) throw new DerError('An indefinite length has no end-of-contents.');
       if (buffer[cursor] === 0 && buffer[cursor + 1] === 0) break;
-      cursor = readAt(buffer, cursor, depth + 1).end;
+      // children() would refuse more than this once asked for them: refused before walking them all.
+      if (count >= MAX_CHILDREN) throw new DerError(`An element (tag 0x${hex(tag)}) holds more than ${MAX_CHILDREN} elements.`);
+      cursor = readAt(buffer, cursor, depth + 1, budget).end;
     }
     return {
       element: { tag, constructed, contents: buffer.subarray(position, cursor), encoding: buffer.subarray(offset, cursor + 2), depth },
@@ -76,12 +89,26 @@ function readAt(buffer: Buffer, offset: number, depth: number): { element: Eleme
   return { element: { tag, constructed, contents: buffer.subarray(position, end), encoding: buffer.subarray(offset, end), depth }, end };
 }
 
-/** The elements a constructed element holds. */
-export function children(element: Element): Element[] {
+/**
+ * The most elements one constructed element may hold. Each element read is an object of a few
+ * hundred bytes, from as little as two bytes of input: without a cap, a 1 MiB file of empty elements
+ * becomes over a hundred megabytes of objects before any MAC is checked. Far above any real
+ * certificate, key or PKCS#12 file (a store of a thousand certificates holds a thousand bags).
+ */
+export const MAX_CHILDREN = 4096;
+
+/**
+ * The elements a constructed element holds - refused once there are more than `maximum`
+ * ({@link MAX_CHILDREN} at most), before the rest are read.
+ */
+export function children(element: Element, maximum = MAX_CHILDREN): Element[] {
   if (!element.constructed) throw new DerError(`A primitive element (tag 0x${hex(element.tag)}) holds no elements.`);
+  const limit = Math.min(maximum, MAX_CHILDREN);
   const result: Element[] = [];
+  const budget = { left: MAX_WALKED };
   for (let offset = 0; offset < element.contents.length;) {
-    const { element: child, end } = readAt(element.contents, offset, element.depth + 1);
+    if (result.length >= limit) throw new DerError(`An element (tag 0x${hex(element.tag)}) holds more than ${limit} elements.`);
+    const { element: child, end } = readAt(element.contents, offset, element.depth + 1, budget);
     result.push(child);
     offset = end;
   }
@@ -97,14 +124,29 @@ export function expect(element: Element | undefined, tag: number, what: string):
 
 /** A SEQUENCE's elements, between `minimum` and `maximum` of them. */
 export function sequence(element: Element | undefined, what: string, minimum = 0, maximum = Infinity): Element[] {
-  const items = children(expect(element, SEQUENCE, what));
-  if (items.length < minimum || items.length > maximum) throw new DerError(`${what} has ${items.length} elements.`);
+  let items: Element[];
+  try {
+    // Read no further than one past the most it may have.
+    items = children(expect(element, SEQUENCE, what), maximum);
+  } catch (error) {
+    if (error instanceof DerError && Number.isFinite(maximum) && /holds more than/.test(error.message)) {
+      throw new DerError(`${what} has more than ${maximum} elements.`);
+    }
+    throw error;
+  }
+  if (items.length < minimum) throw new DerError(`${what} has ${items.length} elements.`);
   return items;
 }
 
 /** An explicitly tagged element's one child. */
 export function only(element: Element | undefined, tag: number, what: string): Element {
-  const items = children(expect(element, tag, what));
+  let items: Element[];
+  try {
+    items = children(expect(element, tag, what), 1);
+  } catch (error) {
+    if (error instanceof DerError && /holds more than/.test(error.message)) throw new DerError(`${what} isn't one element.`);
+    throw error;
+  }
   if (items.length !== 1) throw new DerError(`${what} isn't one element.`);
   return items[0]!;
 }
@@ -140,8 +182,20 @@ export function integer(element: Element | undefined, what: string): number {
 }
 
 /**
+ * The most segments one constructed OCTET STRING may be joined from, counted across every level of
+ * nesting - MAX_CHILDREN applies per level, and nesting multiplied it (security review L19). Every
+ * segment counts, constructed ones too, so empty constructed strings nested under one another can't
+ * cost a read of their children each without limit (security review R2). Tools that write
+ * constructed strings write segments of 1 KiB or more, so this covers 64 MiB of data, far over any
+ * file read here.
+ */
+const MAX_SEGMENTS = 65_536;
+
+/**
  * An OCTET STRING's bytes - or a string's with another (implicit) tag number - joined from its
  * segments when it is constructed, as BER allows: always a new buffer the caller wipes, sized once.
+ * The segments are measured first ({@link MAX_SEGMENTS} at most) and then copied straight from where
+ * they lie, so no buffer is made per segment.
  */
 export function octets(element: Element | undefined, what: string, tag = OCTET_STRING): Buffer {
   if (element === undefined) throw new DerError(`${what} is missing.`);
@@ -151,24 +205,36 @@ export function octets(element: Element | undefined, what: string, tag = OCTET_S
     element.contents.copy(copy);
     return copy;
   }
-  const segments: Buffer[] = [];
+  const measured = { segments: 0, bytes: 0 };
+  segmentsOf(element, what, 0, measured, (segment) => {
+    measured.bytes += segment.length;
+  });
+  const out = Buffer.alloc(measured.bytes);
+  let written = 0;
   try {
-    collect(element, what, segments, 0);
-    const out = Buffer.alloc(segments.reduce((total, segment) => total + segment.length, 0));
-    let written = 0;
-    for (const segment of segments) written += segment.copy(out, written);
-    return out;
-  } finally {
-    for (const segment of segments) wipe(segment);
+    segmentsOf(element, what, 0, { segments: 0 }, (segment) => {
+      written += segment.copy(out, written);
+    });
+  } catch (error) {
+    wipe(out);
+    throw error;
   }
+  return out;
 }
 
-function collect(element: Element, what: string, into: Buffer[], depth: number): void {
+// Calls `each` with every primitive segment's contents, in order, under `element`: refused past
+// MAX_SEGMENTS segments in all, primitive and constructed, or MAX_DEPTH levels, or a segment that
+// isn't an OCTET STRING.
+function segmentsOf(element: Element, what: string, depth: number, count: { segments: number }, each: (contents: Buffer) => void): void {
   if (depth > MAX_DEPTH) throw new DerError(`${what} is nested too deep.`);
   for (const segment of children(element)) {
     if ((segment.tag & ~CONSTRUCTED) !== OCTET_STRING) throw new DerError(`${what} has a segment that isn't an OCTET STRING.`);
-    if (segment.constructed) collect(segment, what, into, depth + 1);
-    else into.push(octets(segment, what));
+    if (++count.segments > MAX_SEGMENTS) throw new DerError(`${what} has more than ${MAX_SEGMENTS} segments.`);
+    if (segment.constructed) {
+      segmentsOf(segment, what, depth + 1, count, each);
+      continue;
+    }
+    each(segment.contents);
   }
 }
 

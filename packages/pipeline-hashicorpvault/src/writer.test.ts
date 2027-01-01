@@ -1,8 +1,8 @@
 import { strict as assert } from 'node:assert';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { describe, it, type TestContext } from 'node:test';
-import { ClosedError, HkdfGuardError, InvalidArgumentError, type PipelineDataProtector } from '@runsecure/hkdfguard-abstractions';
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-aesgcm256';
+import { ClosedError, HkdfGuardError, InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
+import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { MAX_RETRY_DELAY_MS } from '@runsecure/hkdfguard-integration-hashicorpvault';
 import { decryptPipelineValue, PIPELINE_FORMAT_LIMIT, secretPipelineWriterContract } from '@runsecure/hkdfguard-test-support';
@@ -119,7 +119,7 @@ function respond(response: ServerResponse, answer: Answer): void {
   response.end(body);
 }
 
-const newProtector = () => new AesGcmPipelineDataProtector(new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT), 3);
+const newProtector = () => new PipelineDataProtector(new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT), 3);
 
 interface Fixture {
   vault: FakeVault;
@@ -159,7 +159,8 @@ secretPipelineWriterContract('HashiCorpVaultSecretPipelineWriter over a fake Vau
     t.after(() => token.close());
     return {
       // No key ring anywhere: the token is a plain source, and the only key is the protector's.
-      createWriter: (protector, secretNames) => new HashiCorpVaultSecretPipelineWriter(vault.address, token, protector, secretNames, { retryDelayMs: 0 }),
+      createWriter: (protector, secretNames, options) =>
+        new HashiCorpVaultSecretPipelineWriter(vault.address, token, protector, secretNames, { retryDelayMs: 0, ...options }),
       // A name without a key reads the default key, "value".
       setText: (name, text) => vault.set(name, text),
       setKeys: (name, json) => vault.setRawData(name, json),
@@ -187,7 +188,7 @@ describe('HashiCorpVaultSecretPipelineWriter', () => {
     assert.deepEqual(f.vault.unexpectedRequests, []);
   });
 
-  it('reports a deleted latest version, or a body without data, missing', async (t) => {
+  it('reports a deleted latest version, or metadata without data, missing', async (t) => {
     const f = await fixture(t);
     f.vault.deleted.add('gone');
     const writer = f.create(['gone']);
@@ -196,6 +197,20 @@ describe('HashiCorpVaultSecretPipelineWriter', () => {
     f.vault.answer = { status: 200, body: '{"data":{"metadata":{"version":3}}}' };
     await assert.rejects(writer.pullSecrets(), (error: unknown) => error instanceof SecretsNotFoundError && error.message.includes('gone'));
   });
+
+  for (const [kvVersion, body, missing] of [
+    [VaultKvVersion.v2, '{}', 'data.metadata'], [VaultKvVersion.v2, '{"data":null}', 'data.metadata'],
+    [VaultKvVersion.v2, '{"data":{"data":{"value":"proxied"}}}', 'data.metadata'],
+    [VaultKvVersion.v1, '{}', 'data'], [VaultKvVersion.v1, '{"data":null}', 'data'],
+  ] as const) {
+    it(`refuses a KV version ${kvVersion} 200 without Vault's data: ${body}`, async (t) => {
+      const f = await fixture(t);
+      const vault = await FakeVault.start(t, 'secret', kvVersion);
+      vault.answer = { status: 200, body };
+      await assert.rejects(f.create(['item'], { kvVersion }, vault).pullSecrets(), (error: unknown) =>
+        error instanceof InvalidSecretDataError && error.message === `Vault's response has no '${missing}' object.`);
+    });
+  }
 
   it('reads the options\' default key', async (t) => {
     const f = await fixture(t);
@@ -223,6 +238,9 @@ describe('HashiCorpVaultSecretPipelineWriter', () => {
     [403, '{"errors":["permission denied"]}', "Couldn't read 'item': Vault answered 403 Forbidden: permission denied"],
     [404, '{"errors":["no handler for route \\"secret/data/item\\""]}', "Couldn't read 'item': Vault answered 404 NotFound: no handler for route"],
     [404, '<html>Not Found</html>', "Couldn't read 'item': Vault answered 404 NotFound"],
+    [404, '{"data":null,"warnings":["Invalid path for a versioned K/V secrets engine."]}',
+      "Couldn't read 'item': Vault answered 404 NotFound: Invalid path for a versioned K/V secrets engine."],
+    [404, '{"message":"no route"}', "Couldn't read 'item': Vault answered 404 NotFound"],
     [500, '', "Couldn't read 'item': Vault answered 500 InternalServerError"],
     [502, '<html>Bad Gateway</html>', "Couldn't read 'item': Vault answered 502 BadGateway"],
   ];
@@ -256,7 +274,7 @@ describe('HashiCorpVaultSecretPipelineWriter', () => {
     assert.deepEqual(f.vault.reads, ['item', 'item']);
   });
 
-  for (const body of ['[]', '', '{"data":', '{"data":{"data":{"value":"a\\x"}}}']) {
+  for (const body of ['[]', '', '{"data":', '{"data":{"data":{"value":"a\\x"},"metadata":{}}}']) {
     it(`refuses a success that isn't Vault's JSON: ${JSON.stringify(body)}`, async (t) => {
       const f = await fixture(t);
       f.vault.answer = { status: 200, body };
@@ -327,6 +345,15 @@ describe('HashiCorpVaultSecretPipelineWriter', () => {
     assert.throws(() => create('http://vault.example.com', f.token),
       (error: unknown) => error instanceof InvalidArgumentError && error.code === 'ERR_HKDFGUARD_INVALID_VAULT_ADDRESS');
     assert.throws(() => create(f.vault.address, f.token, { kvVersion: 3 as VaultKvVersion }), InvalidArgumentError);
+    // An option on a polluted Object.prototype isn't read: each would be refused if it were.
+    for (const [name, value] of [['tls', 'polluted'], ['agent', 'polluted'], ['kvVersion', 9], ['defaultKey', '']] as const) {
+      Object.defineProperty(Object.prototype, name, { value, configurable: true, writable: true });
+      try {
+        assert.doesNotThrow(() => create(f.vault.address, f.token, {}), name);
+      } finally {
+        delete (Object.prototype as Record<string, unknown>)[name];
+      }
+    }
     assert.throws(() => create(f.vault.address, f.token, { defaultKey: '' }), InvalidArgumentError);
     assert.throws(() => create(f.vault.address, f.token, { defaultKey: 'a#b' }), InvalidArgumentError);
     assert.throws(() => create(f.vault.address, f.token, { mountPath: '../x' }), InvalidArgumentError);
@@ -335,5 +362,22 @@ describe('HashiCorpVaultSecretPipelineWriter', () => {
     assert.throws(() => create(f.vault.address, f.token, null as unknown as HashiCorpVaultPipelineOptions), TypeError);
 
     create('https://vault.example.com:8200', f.token);
+  });
+});
+
+describe('HashiCorpVaultSecretPipelineWriter: what it may reach', () => {
+  it("refuses http on loopback with requireHttps, and a path that is Vault's own API", (t) => {
+    const protector = newProtector();
+    t.after(() => protector.close());
+    const create = (names: string[], options: HashiCorpVaultPipelineOptions, address = 'http://127.0.0.1:8200') =>
+      new HashiCorpVaultSecretPipelineWriter(address, new StaticVaultTokenSource(TOKEN), protector, names, options).close();
+    assert.throws(() => create(['a'], { requireHttps: true }), /requireHttps is set/);
+    assert.throws(() => create(['a'], { mountPath: 'admin/identity' }), /Vault's own API/);
+    for (const name of ['sys/policies', 'team/Auth/x#key']) {
+      assert.throws(() => create([name], { mountPath: 'admin', kvVersion: VaultKvVersion.v1 }), /sys, auth or identity/, name);
+      void create([name], { mountPath: 'admin', kvVersion: VaultKvVersion.v1, allowReservedMountSegments: true });
+      void create([name], { mountPath: 'admin' });
+    }
+    void create(['a'], { requireHttps: true }, 'https://127.0.0.1:8200');
   });
 });

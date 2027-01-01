@@ -3,7 +3,16 @@
 import type { VaultRequestOptions } from '../client-options.js';
 import type { JsonValue } from '../json.js';
 import type { VaultResponse } from '../response.js';
-import { SEND, type VaultSender, escapePathSegment, formatQueryValue, mountPathOr, queryParameters } from '../sender.js';
+import {
+  SEND,
+  type VaultSender,
+  escapePathSegment,
+  escapeSingleSegment,
+  formatQueryValue,
+  mountPathOr,
+  queryParameters,
+  splitRequestOptions,
+} from '../sender.js';
 import {
   AliCloudLoginRequest,
   AppRoleLoginRequest,
@@ -100,7 +109,7 @@ export class AuthApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/auth/token/create/' + escapePathSegment(roleName);
+    const requestPath = '/v1/auth/token/create/' + escapeSingleSegment(roleName, 'role_name');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => TokenCreateAgainstRoleRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -509,12 +518,13 @@ export class AuthApi {
   async jwtOidcCallback(
     options?: VaultRequestOptions & { readonly clientNonce?: string; readonly code?: string; readonly state?: string },
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
-    const requestPath = '/v1/auth/' + escapePathSegment(mountPathOr(options, 'jwt')) + '/oidc/callback';
-    const query = queryParameters(options);
-    if (options?.clientNonce !== undefined) query.push(['client_nonce', formatQueryValue(options.clientNonce)]);
-    if (options?.code !== undefined) query.push(['code', formatQueryValue(options.code)]);
-    if (options?.state !== undefined) query.push(['state', formatQueryValue(options.state)]);
-    return this.#sender[SEND]('GET', requestPath, undefined, query, options, (json) => json.readJsonRecord());
+    const [own, extra] = splitRequestOptions(options, ['clientNonce', 'code', 'state']);
+    const requestPath = '/v1/auth/' + escapePathSegment(mountPathOr(own, 'jwt')) + '/oidc/callback';
+    const query = queryParameters(own);
+    if (extra.clientNonce !== undefined) query.push(['client_nonce', formatQueryValue(extra.clientNonce)]);
+    if (extra.code !== undefined) query.push(['code', formatQueryValue(extra.code)]);
+    if (extra.state !== undefined) query.push(['state', formatQueryValue(extra.state)]);
+    return this.#sender[SEND]('GET', requestPath, undefined, query, own, (json) => json.readJsonRecord());
   }
 
   /**
@@ -595,7 +605,7 @@ export class AuthApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/auth/' + escapePathSegment(mountPathOr(options, 'ldap')) + '/login/' + escapePathSegment(username);
+    const requestPath = '/v1/auth/' + escapePathSegment(mountPathOr(options, 'ldap')) + '/login/' + escapeSingleSegment(username, 'username');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => LdapLoginRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -618,7 +628,7 @@ export class AuthApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/auth/' + escapePathSegment(mountPathOr(options, 'oci')) + '/login/' + escapePathSegment(role);
+    const requestPath = '/v1/auth/' + escapePathSegment(mountPathOr(options, 'oci')) + '/login/' + escapeSingleSegment(role, 'role');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => OciLoginRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -641,7 +651,7 @@ export class AuthApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/auth/' + escapePathSegment(mountPathOr(options, 'okta')) + '/login/' + escapePathSegment(username);
+    const requestPath = '/v1/auth/' + escapePathSegment(mountPathOr(options, 'okta')) + '/login/' + escapeSingleSegment(username, 'username');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => OktaLoginRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -659,7 +669,7 @@ export class AuthApi {
    * @throws VaultResponseError Vault refuses the request
    */
   async oktaVerify(nonce: string, options?: VaultRequestOptions): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
-    const requestPath = '/v1/auth/' + escapePathSegment(mountPathOr(options, 'okta')) + '/verify/' + escapePathSegment(nonce);
+    const requestPath = '/v1/auth/' + escapePathSegment(mountPathOr(options, 'okta')) + '/verify/' + escapeSingleSegment(nonce, 'nonce');
     const query = queryParameters(options);
     return this.#sender[SEND]('GET', requestPath, undefined, query, options, (json) => json.readJsonRecord());
   }
@@ -700,7 +710,10 @@ export class AuthApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/auth/' + escapePathSegment(mountPathOr(options, 'radius')) + '/login/' + escapePathSegment(urlusername);
+    const requestPath = '/v1/auth/'
+      + escapePathSegment(mountPathOr(options, 'radius'))
+      + '/login/'
+      + escapeSingleSegment(urlusername, 'urlusername');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => RadiusLoginWithUsernameRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }
@@ -723,7 +736,7 @@ export class AuthApi {
     options?: VaultRequestOptions,
   ): Promise<VaultResponse<Record<string, JsonValue>> | undefined> {
     if (request === undefined || request === null) throw new TypeError('request must not be undefined.');
-    const requestPath = '/v1/auth/' + escapePathSegment(mountPathOr(options, 'userpass')) + '/login/' + escapePathSegment(username);
+    const requestPath = '/v1/auth/' + escapePathSegment(mountPathOr(options, 'userpass')) + '/login/' + escapeSingleSegment(username, 'username');
     const query = queryParameters(options);
     return this.#sender[SEND]('POST', requestPath, (writer) => UserpassLoginRequest.write(writer, request), query, options, (json) => json.readJsonRecord());
   }

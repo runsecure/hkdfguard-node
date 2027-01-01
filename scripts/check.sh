@@ -8,39 +8,28 @@
 #
 # Usage (from the repository root, or anywhere):
 #   scripts/check.sh                                 # every package
-#   scripts/check.sh packages/keywrapping-native-v1  # one or more package directories (tests only)
+#   scripts/check.sh packages/native-interop        # one or more package directories (tests only)
 #
-# Needs Node.js 22 or later. With an older node on PATH:
-#   npx -y -p node@22 -c scripts/check.sh
+# Needs Node.js 22 or later and npm 10 or later. With an older node or npm on PATH, switch with nvm
+# (`nvm use` reads .nvmrc), or run it under exact versions:
+#   npx -y -p node@22.24.0 -p npm@10.9.11 -c scripts/check.sh
+# Exact, never a range such as node@22: npx installs whatever a range matches, without asking, and
+# runs its install scripts, on hosts that may hold provisioned test keys (security review L26).
 #
 # Environment:
 #   HKDFGUARD_CHECK_INSTALL 0 skips the clean install (npm ci), keeping node_modules as it is.
 #   HKDFGUARD_CHECK_AUDIT   0 skips npm audit (no network).
 #   HKDFGUARD_TEST_SERVICE  a provisioned native service: the native round trips then run too.
-#   HKDFGUARD_TEST_AWS_KMS_KEY_ID  a symmetric AWS KMS key: the AWS KMS integration tests then run too.
-#   HKDFGUARD_TEST_AZURE_WRAP_KEY_ID, HKDFGUARD_TEST_AZURE_SIGN_KEY_ID  an RSA and an EC P-256 Azure Key
-#                                  Vault key (or azure.test.properties): the Azure integration tests run too.
-#   HKDFGUARD_TEST_GOOGLE_KMS_KEY_NAME  a symmetric Google Cloud KMS key (or google.test.properties): the
-#                                  Google Cloud KMS integration tests run too.
-#   HKDFGUARD_TEST_VAULT_TRANSIT_KEY  a Vault transit key (or vault.test.properties; the token only from
-#                                  HKDFGUARD_TEST_VAULT_TOKEN): the Vault transit integration tests run too.
 #   HKDFGUARD_TEST_AWS_SECRET_NAME, HKDFGUARD_TEST_AZURE_SECRET_ID, HKDFGUARD_TEST_GOOGLE_SECRET_NAME,
 #   HKDFGUARD_TEST_VAULT_SECRET_NAME  a secret in that store (or its .test.properties file; the
 #                                  Vault token only from HKDFGUARD_TEST_VAULT_TOKEN): that secret
 #                                  cache's integration tests run too.
 #
-# The native round trips (keywrapping-native-v1, and the end-to-end tests in packages/integration)
-# are reported as skipped unless this host has a provisioned test service; see
-# packages/keywrapping-native-v1/scripts. The AWS KMS integration tests (packages/keywrapping-awskms)
-# are reported as skipped unless HKDFGUARD_TEST_AWS_KMS_KEY_ID names a KMS key; see
-# docs/how-to/run-aws-kms-integration-tests.md. The Azure Key Vault integration tests
-# (packages/keywrapping-azurekeyvault) are reported as skipped unless both Azure keys are named, in
-# the environment or azure.test.properties; see docs/how-to/run-azure-key-vault-integration-tests.md.
-# The Google Cloud KMS integration tests (packages/keywrapping-googlekms) are reported as skipped
-# unless the key is named, in the environment or google.test.properties; see
-# docs/how-to/run-google-kms-integration-tests.md. The HashiCorp Vault transit integration tests
-# (packages/keywrapping-hashicorpvault) are reported as skipped unless the transit key is named, in the
-# environment or vault.test.properties; see docs/how-to/run-hashicorp-vault-transit-integration-tests.md.
+# The native round trips (native-interop's, and the end-to-end tests in packages/integration) are
+# reported as skipped unless this host has a provisioned test service and, for key files, a test
+# folder beneath the key file roots; see packages/native-interop/scripts. The native package's own
+# tests run against a stand-in for the library, everywhere.
+# The pipeline agent's end-to-end tests are skipped here: scripts/check-pipeline-agent.sh runs them.
 # Each secret cache's integration tests (packages/cache-*) are reported as skipped unless its secret
 # is named; see docs/how-to/run-*-cache-integration-tests.md.
 
@@ -51,40 +40,34 @@ cd "$(dirname "$0")/.."
 note() { echo; echo "==> $*"; }
 die() { echo "error: $*" >&2; exit 1; }
 
+# The pinned versions the header gives, for the advice below.
+readonly PINNED_RUN="npx -y -p node@22.24.0 -p npm@10.9.11 -c scripts/check.sh"
+
 command -v node >/dev/null || die "node is not on PATH"
 node_major="$(node -p 'process.versions.node.split(".")[0]')"
-[[ ${node_major} -ge 22 ]] || die "Node.js 22 or later is required (this is $(node --version)); run: npx -y -p node@22 -c scripts/check.sh"
+[[ ${node_major} -ge 22 ]] || die "Node.js 22 or later is required (this is $(node --version)); run: nvm use, or ${PINNED_RUN}"
+# npm 10 is the npm Node.js 22 ships. An older npm - Debian's and Ubuntu's 9.2.0, say, left on PATH
+# by npx -p node@22 alone - exits 0 when a workspace's tests fail, so this script would report
+# success over failures, and its patched node-gyp links each add-on against the distribution's own
+# libnode (see the check after the install).
+command -v npm >/dev/null || die "npm is not on PATH"
+npm_major="$(npm --version | cut -d. -f1)"
+[[ ${npm_major} -ge 10 ]] || die "npm 10 or later is required (this is $(npm --version)); run: nvm use, or ${PINNED_RUN}"
 
-# Every published package, in dependency order.
-readonly PUBLISHED_PACKAGES=(
-    packages/diagnostics
-    packages/abstractions
-    packages/securefile
-    packages/cryptoprovider-aesgcm256
-    packages/keywrapping-native-v1
-    packages/keywrapping-awskms
-    packages/keywrapping-azurekeyvault
-    packages/keywrapping-googlekms
-    packages/integration-hashicorpvault
-    packages/keywrapping-hashicorpvault
-    packages/dek
-    packages/cache
-    packages/cache-awssecretsmanager
-    packages/cache-azurekeyvault
-    packages/cache-googlesecretmanager
-    packages/cache-hashicorpvault
-    packages/cache-jsonsecretsfile
-    packages/pipeline
-    packages/pipeline-hashicorpvault
-    packages/pipeline-awssecretsmanager
-    packages/pipeline-azurekeyvault
-    packages/pipeline-googlesecretmanager
-    packages/encryptedconfig
-    packages/integration-configurationresolver
-    packages/options-certificate
-)
-# Tested, never published: the end-to-end tests across the packages over the native KEK.
-readonly TEST_ONLY_PACKAGES=(packages/integration)
+# Every published package - each workspace that isn't private - in the workspace order, which is
+# dependency order: the same list release.yml packs and publishes, found the same way.
+# (A read loop, not mapfile: macOS's bash is 3.2.)
+PUBLISHED_PACKAGES=()
+while IFS= read -r workspace; do PUBLISHED_PACKAGES+=("${workspace}"); done \
+    < <(node -p 'require("./package.json").workspaces.filter((w) => !require(`./${w}/package.json`).private).join("\n")')
+readonly PUBLISHED_PACKAGES
+# Tested, never published: each private workspace with tests (the end-to-end tests across the
+# packages over the native library).
+TEST_ONLY_PACKAGES=()
+while IFS= read -r workspace; do TEST_ONLY_PACKAGES+=("${workspace}"); done \
+    < <(node -p 'require("./package.json").workspaces.filter((w) => { const j = require(`./${w}/package.json`); return j.private && j.scripts?.test; }).join("\n")')
+readonly TEST_ONLY_PACKAGES
+[[ ${#PUBLISHED_PACKAGES[@]} -gt 0 ]] || die "found no published packages in package.json's workspaces"
 packages=("$@")
 [[ ${#packages[@]} -gt 0 ]] || packages=("${PUBLISHED_PACKAGES[@]}" "${TEST_ONLY_PACKAGES[@]}")
 for package in "${packages[@]}"; do
@@ -99,8 +82,20 @@ if [[ ${HKDFGUARD_CHECK_INSTALL:-1} == 1 ]]; then
     # lockfile are this repository's own add-on builds, run by name next - npm still runs a script
     # named on the command line under --ignore-scripts, but not its pre- or post- scripts.
     npm ci --ignore-scripts
-    npm run install --ignore-scripts --workspace packages/keywrapping-native-v1 --workspace packages/securefile \
+    npm run install --ignore-scripts --workspace packages/native-interop --workspace packages/securefile \
         --workspace packages/options-certificate
+fi
+
+# An add-on linked against a shared libnode (a distribution's node-gyp adds -lnode) loads that
+# libnode's whole Node.js runtime into whichever node runs the tests: with any other node, every
+# test that loads the add-on dies with SIGSEGV.
+if [[ $(uname -s) == Linux ]] && command -v readelf >/dev/null; then
+    for addon in packages/*/build/Release/*.node; do
+        [[ -e ${addon} ]] || continue
+        if readelf -d "${addon}" | grep -q 'NEEDED.*\[libnode\.so'; then
+            die "${addon} is linked against a shared libnode: it was built by a distribution's node-gyp. Run with npm 10 or later (nvm use, or ${PINNED_RUN}), without HKDFGUARD_CHECK_INSTALL=0"
+        fi
+    done
 fi
 
 note "build: every package, type-checked for every platform"
@@ -136,6 +131,8 @@ for package in "${PUBLISHED_PACKAGES[@]}"; do
             if (/\.test(-support)?\./.test(path)) problems.push(`ships test file ${path}`);
             if (path.endsWith(".ts") && !path.endsWith(".d.ts")) problems.push(`ships TypeScript source ${path}`);
             if (path.startsWith("build/")) problems.push(`ships compiled add-on output ${path}`);
+            // The test-host provisioning scripts run as root or elevated: they stay in the repository.
+            if (/^scripts\/provision-/.test(path)) problems.push(`ships provisioning script ${path}`);
         }
         if (problems.length > 0) { console.error(`${name}:\n  ${problems.join("\n  ")}`); process.exit(1); }
         console.log(`${name}: ${paths.length} files`);

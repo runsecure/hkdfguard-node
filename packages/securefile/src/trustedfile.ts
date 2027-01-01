@@ -10,14 +10,14 @@ import {
   aclWriters, readLink, resolveTrusted, statusOrUndefined, untrusted as unixUntrusted, verifyLocalFilesystem, verifyLocalMount,
 } from './unix.js';
 import {
-  DriveType, GUARDED_RIGHTS, GUARDED_ROOT_RIGHTS, trustedPrincipals, verifyFinalPath, verifyNotReparsePoint, verifyPathForm, verifyTrustedOnly,
-  type WinSecurity,
+  DriveType, GUARDED_RIGHTS, GUARDED_ROOT_RIGHTS, INVALID_FILE_ATTRIBUTES, trustedPrincipals, untrusted as windowsUntrusted, verifyFinalPath,
+  verifyNotReparsePoint, verifyPathForm, verifyTrustedOnly, type WinSecurity,
 } from './windows.js';
 
 /**
  * Reads the file at `path`, refusing it unless only the operating system's administrators and
- * `trust` could have written or replaced it - the same symbolic-link, ownership and permission checks
- * {@link readTrustedKeyFile} applies - or if it is longer than `maxBytes`, and with none of a key
+ * `trust` could have written or replaced it - the symbolic-link, ownership and permission checks
+ * the native library makes on a key file - or if it is longer than `maxBytes`, and with none of a key
  * file's rules about its contents: for secret files, certificates and anything else that must come
  * from where only administrators and {@link KeyFileTrust} principals could have put it. What the
  * contents must look like is the caller's to check. For contents that are not themselves secret - a
@@ -26,7 +26,10 @@ import {
  * At most one byte past `maxBytes` is read, whatever the file reports as its length, so a wrong path
  * (a log, a device) can't make it read without end; the buffer is allocated at that size up front,
  * so keep it close to the largest file expected. The checks and the read are made on the calling
- * thread, as {@link readTrustedKeyFile}'s are.
+ * thread, except the open on Windows, which is made on a worker thread: another account that may
+ * read the file can hold it up with an opportunistic lock for up to five seconds, and that wait
+ * stalls nothing else. Such a path is then refused at once, with 'EBUSY', for
+ * {@link OPEN_TIMEOUT_BACKOFF_MS}. Limit who may read a trusted file to the service and its deployers.
  *
  * @param path The file's path, absolute or relative to the working directory.
  * @param trust Who besides administrators is trusted; {@link KeyFileTrust.administratorsOnly} for no one.
@@ -37,8 +40,8 @@ import {
  *   account may not read it, or its location isn't trusted), ERR_HKDFGUARD_FILE_TOO_LARGE (longer
  *   than `maxBytes`), 'EBUSY' (Windows: another process has it open for writing, or without sharing
  *   it for reading, after a few attempts over about a third of a second; or the open didn't return
- *   within five seconds, held by another process's opportunistic lock), or the system's code for
- *   another failure.
+ *   within five seconds, held by another process's opportunistic lock, or did so within the last
+ *   {@link OPEN_TIMEOUT_BACKOFF_MS}), or the system's code for another failure.
  * @throws InvalidArgumentError `path` is empty or holds a NUL, `trust` isn't a KeyFileTrust or names
  *   a Windows principal that can't be trusted, or `maxBytes` isn't a positive integer below Node's
  *   largest buffer.
@@ -47,7 +50,8 @@ import {
 export async function readTrustedFile(path: string, trust: KeyFileTrust, maxBytes: number, signal?: AbortSignal): Promise<Uint8Array> {
   signal?.throwIfAborted();
   validateArguments(path, trust, maxBytes);
-  return whileNotShared(() => withTrustedFile(process.platform, process.arch, path, trust, (file) => readFileContents(file.read, file.path, maxBytes)), signal);
+  return whileNotShared(() => withTrustedFileAsync(process.platform, process.arch, path, trust, (file) => readFileContents(file.read, file.path, maxBytes)),
+    signal);
 }
 
 /**
@@ -72,8 +76,8 @@ export async function readTrustedFileWith<T>(path: string, trust: KeyFileTrust, 
   validateArguments(path, trust, maxBytes);
   if (typeof parse !== 'function') throw new InvalidArgumentError('parse must be a function.');
   // parse is reached only once the file is open, so a retry never calls it twice.
-  return whileNotShared(() => withTrustedFile(process.platform, process.arch, path, trust, (file) => parseFileContents(file.read, file.path, maxBytes, parse)),
-    signal);
+  return whileNotShared(
+    () => withTrustedFileAsync(process.platform, process.arch, path, trust, (file) => parseFileContents(file.read, file.path, maxBytes, parse)), signal);
 }
 
 // The errors open() threw for a file another process had open without sharing it: the one failure
@@ -87,12 +91,12 @@ export const SHARING_RETRY_DELAYS_MS: readonly number[] = [25, 50, 100, 200];
  * `attempt`'s result, trying again after each of {@link SHARING_RETRY_DELAYS_MS} while it fails only
  * because another process has the file open without sharing it (Windows); the last such failure is
  * thrown. Anything else it throws, and the abort of `signal` while waiting, ends it at once.
- * Exported from this module for trustedkeyfile.ts and the tests, never from the package index.
+ * Exported from this module for the tests, never from the package index.
  */
-export async function whileNotShared<T>(attempt: () => T, signal: AbortSignal | undefined): Promise<T> {
+export async function whileNotShared<T>(attempt: () => T | Promise<T>, signal: AbortSignal | undefined): Promise<T> {
   for (let retry = 0; ; retry++) {
     try {
-      return attempt();
+      return await attempt();
     } catch (error) {
       if (retry >= SHARING_RETRY_DELAYS_MS.length || !(error instanceof Error) || !sharingViolations.has(error)) throw error;
     }
@@ -104,9 +108,10 @@ export async function whileNotShared<T>(attempt: () => T, signal: AbortSignal | 
 /**
  * {@link readTrustedFile}, synchronously - for code that must read a file where it can't wait, such
  * as a constructor that reads its TLS certificates. The checks and the read are the same, made on
- * the calling thread as readTrustedFile's are; only the result isn't a promise, and a file another
- * process holds open ('EBUSY') is refused at once, with none of readTrustedFile's further attempts. For contents that
- * are themselves secret, zero the buffer once it is used.
+ * the calling thread, the Windows open included (which an opportunistic lock can hold up for five
+ * seconds); only the result isn't a promise, and a file another process holds open ('EBUSY') is
+ * refused at once, with none of readTrustedFile's further attempts. For contents that are themselves
+ * secret, zero the buffer once it is used.
  *
  * @param path The file's path, absolute or relative to the working directory.
  * @param trust Who besides administrators is trusted; {@link KeyFileTrust.administratorsOnly} for no one.
@@ -142,7 +147,7 @@ export interface TrustedFile {
  * Opens `path` for reading once the platform's checks have passed - refusing it if another process
  * has it open for writing or without sharing it, and while it's open no one can open it for writing - hands it to `use`,
  * and closes it whatever `use` does. The arguments must already be valid. Exported from this module
- * for trustedkeyfile.ts and the tests, which check the platform dispatch, never from the package index.
+ * for the tests, which check the platform dispatch, never from the package index.
  *
  * @throws KeyFileError 'ENOENT', 'EACCES', 'EBUSY' or the system's code, as {@link readTrustedFile}.
  * @throws InvalidArgumentError `trust` names a Windows principal that can't be trusted.
@@ -154,7 +159,7 @@ export function withTrustedFile<T>(platform: string, arch: string, path: string,
     case 'win32':
       return withWindowsFile(windowsAddon(), path, trust, use);
     case 'linux':
-      return withUnixFile(path, trust, use, (given, resolved) => verifyLocalFilesystem(given, resolved));
+      return withUnixFile(path, trust, use, (given, resolved, _addon, accepted) => verifyLocalFilesystem(given, resolved, undefined, undefined, accepted));
     case 'darwin':
       // .NET and Java read struct stat at arm64 offsets; Node's lstat has no such limit, but the
       // supported platforms are kept the same in every port.
@@ -163,6 +168,15 @@ export function withTrustedFile<T>(platform: string, arch: string, path: string,
     default:
       throw new UnsupportedPlatformError('Trusted files are read on Windows, Linux and macOS only.');
   }
+}
+
+/**
+ * {@link withTrustedFile} for the async API: on Windows the open is made off the JavaScript thread,
+ * so an open an opportunistic lock holds up stalls nothing else; elsewhere the same calls.
+ */
+export async function withTrustedFileAsync<T>(platform: string, arch: string, path: string, trust: KeyFileTrust, use: (file: TrustedFile) => T): Promise<T> {
+  if (platform === 'win32') return withWindowsFileAsync(windowsAddon(), path, trust, use);
+  return withTrustedFile(platform, arch, path, trust, use);
 }
 
 /**
@@ -220,25 +234,134 @@ const ERROR_ACCESS_DENIED = 5;
 const ERROR_SHARING_VIOLATION = 32;
 const ERROR_INVALID_NAME = 123;
 const ERROR_OPERATION_ABORTED = 995;
+// What the add-on reports for a handle that is a reparse point, or isn't a file on disk.
+const ERROR_REPARSE_POINT_ENCOUNTERED = 4395;
+const ERROR_BAD_FILE_TYPE = 222;
 
-// Wires the windows.ts rules to real files through the add-on; exercised by the Windows-only real-file tests.
-function withWindowsFile<T>(addon: WindowsAddon, path: string, trust: KeyFileTrust, use: (file: TrustedFile) => T): T {
+/**
+ * Wires the windows.ts rules to real files through the add-on, opening the file on the calling
+ * thread. Exported from this module for the tests, which drive it with a fake add-on as well as the
+ * real one.
+ */
+export function withWindowsFile<T>(addon: WindowsAddon, path: string, trust: KeyFileTrust, use: (file: TrustedFile) => T): T {
+  const { full, trusted } = beforeWindowsOpen(addon, path, trust);
+  return afterWindowsOpen(addon, full, trusted, addon.openFile(full), use);
+}
+
+/**
+ * {@link withWindowsFile}, the open made on one of the add-on's own open threads (openFileAsync): an
+ * open an opportunistic lock holds up - for up to 5 seconds - keeps the JavaScript thread free
+ * meanwhile, and libuv's thread pool too. An add-on built before it existed opens on the calling
+ * thread. Exported for the tests.
+ */
+export async function withWindowsFileAsync<T>(addon: WindowsAddon, path: string, trust: KeyFileTrust, use: (file: TrustedFile) => T): Promise<T> {
+  const { full, trusted } = beforeWindowsOpen(addon, path, trust);
+  if (addon.openFileAsync === undefined) return afterWindowsOpen(addon, full, trusted, addon.openFile(full), use);
+  const openAsync = addon.openFileAsync.bind(addon);
+  // One open of a path at a time: a lookup waits for the one in flight, then checks again whether
+  // that one timed out - so concurrent lookups of a file held up by an opportunistic lock take one
+  // thread for 5 seconds between them, not one each (security review LM6). Nothing awaits between
+  // the last check and claiming the path.
+  const key = full.toLowerCase();
+  for (let pending = opensInFlight.get(key); pending !== undefined; pending = opensInFlight.get(key)) {
+    await pending;
+    refuseWhileTimedOut(full);
+  }
+  let done!: () => void;
+  const claim = new Promise<void>((resolve) => {
+    done = resolve;
+  });
+  opensInFlight.set(key, claim);
+  try {
+    const opened = await withAsyncOpenSlot(() => openAsync(full));
+    return afterWindowsOpen(addon, full, trusted, opened, use);
+  } finally {
+    if (opensInFlight.get(key) === claim) opensInFlight.delete(key);
+    done();
+  }
+}
+
+/**
+ * The most opens {@link withWindowsFileAsync} hands the add-on at once, across every path, from this
+ * copy of the module. The add-on itself makes every open on two threads of its own, shared by the
+ * whole process - every Worker and every installed copy of this package - and never on libuv's
+ * pool, which dns.lookup, async fs, crypto and zlib run on; it also opens a path once at a time, and
+ * refuses one whose open timed out in the last 30 seconds, whoever asked (security review L30).
+ * This cap, the per-path queue and the timed-out paths below are this module's own first line: they
+ * answer at once, with the reason, without queueing in the add-on.
+ */
+export const MAX_ASYNC_OPENS = 2;
+let asyncOpens = 0;
+const asyncOpenWaiters: (() => void)[] = [];
+// The lookup holding each path, by full path in lower case: settled once it is done with the file.
+const opensInFlight = new Map<string, Promise<void>>();
+
+async function withAsyncOpenSlot<T>(open: () => Promise<T>): Promise<T> {
+  while (asyncOpens >= MAX_ASYNC_OPENS) {
+    await new Promise<void>((resolve) => {
+      asyncOpenWaiters.push(resolve);
+    });
+  }
+  asyncOpens++;
+  try {
+    return await open();
+  } finally {
+    asyncOpens--;
+    asyncOpenWaiters.shift()?.();
+  }
+}
+
+// Everything checked before the file is opened: the path's form and drive, and every folder from
+// the drive's root down - so a link on the path to a server, a pipe or a device is refused before
+// anything follows it, and "not found" is an answer only from a trusted place, as it is on Linux and
+// macOS (where an untrusted account can write a folder on the path, it can remove the file as
+// easily as replace it, and a caller that takes a missing file to mean "no value here" would look
+// elsewhere). Then a path whose open timed out moments ago is refused at once.
+function beforeWindowsOpen(addon: WindowsAddon, path: string, trust: KeyFileTrust): { full: string; trusted: readonly string[] } {
   const trusted = trustedPrincipals(trust, addon.canonicalSid, addon.accountName);
-  const full = fullPath(addon, path);
-  verifyPathForm(full, full.startsWith('\\\\') ? DriveType.network : addon.driveType(win32.parse(full).root));
+  const full = fullPath(addon, path, trusted, false);
+  // A missing folder is an answer from the trusted folder above it: nothing is opened, so a junction
+  // made at its name after this walk can't lead the open anywhere (security review L21).
+  if (verifyFolders(addon, full, trusted, true) === MISSING) throw notFound(full);
+  refuseWhileTimedOut(full);
+  return { full, trusted };
+}
 
+const notFound = (full: string) => new KeyFileError('ENOENT', full, `'${full}' was not found.`);
+
+/**
+ * On Windows, the checks {@link readTrustedFile} makes before it opens a file - the path's form, and
+ * every folder above it (with `folder`, the path itself too) from the drive's root down: none a
+ * reparse point, each owned and writable only by the trusted - without opening anything. Run it
+ * before touching a trusted location with Node's own fs (stat, readdir), which follows links and
+ * reparse points: once it passes, no untrusted account can have put a link where fs would follow it
+ * to a server (security review L21). Elsewhere it does nothing: on Linux and macOS a stat can't be
+ * steered into authenticating to a server, and the read itself checks the path before following it.
+ *
+ * @param path The file or folder, absolute or relative to the working directory.
+ * @param trust Who besides administrators is trusted.
+ * @param kind Whether `path` is a 'file' (its folders are checked) or a 'folder' (it is checked too).
+ * @throws KeyFileError 'ENOENT' a folder on the path is missing; 'EACCES' as readTrustedFile.
+ * @throws InvalidArgumentError, UnsupportedPlatformError as {@link readTrustedFile}.
+ */
+export function verifyTrustedLocationSync(path: string, trust: KeyFileTrust, kind: 'file' | 'folder' = 'file'): void {
+  validateArguments(path, trust, 1);
+  if (process.platform === 'win32') verifyWindowsLocation(windowsAddon(), path, trust, kind);
+}
+
+/** {@link verifyTrustedLocationSync}'s Windows checks, through `addon`. Exported from this module for the tests. */
+export function verifyWindowsLocation(addon: WindowsAddon, path: string, trust: KeyFileTrust, kind: 'file' | 'folder'): void {
+  const trusted = trustedPrincipals(trust, addon.canonicalSid, addon.accountName);
+  const full = fullPath(addon, path, trusted, kind === 'folder');
+  if (verifyFolders(addon, full, trusted, true, kind === 'folder') === MISSING) throw notFound(full);
+}
+
+// The checks once the file is open, through its handle, then `use`; the handle is closed whatever happens.
+function afterWindowsOpen<T>(addon: WindowsAddon, full: string, trusted: readonly string[], opened: OpenFileHandle | number,
+  use: (file: TrustedFile) => T): T {
   // Read sharing only: refused if another process has it open for writing, and no one can open it
   // for writing while it's read.
-  let file: OpenFileHandle;
-  try {
-    file = open(addon, full);
-  } catch (error) {
-    // "Not found" is an answer only from a trusted place, as it is on Linux and macOS: where an
-    // untrusted account can write a folder on the path, it can remove the file as easily as replace
-    // it, and a caller that takes a missing file to mean "no value here" would look elsewhere.
-    if (error instanceof KeyFileError && error.code === 'ENOENT') verifyFolders(addon, full, trusted, true);
-    throw error;
-  }
+  const file = open(opened, full);
   try {
     verifyFinalPath(full, native(full, () => addon.finalPath(file)));
 
@@ -257,20 +380,65 @@ function withWindowsFile<T>(addon: WindowsAddon, path: string, trust: KeyFileTru
   }
 }
 
-// Checks every folder above `full`, up to and including its drive's root: none a reparse point, each
-// owned and writable only by the trusted. With `skipMissing` - for a file that wasn't found - a
-// folder that doesn't exist is passed over, and the ones that do are checked the same.
-function verifyFolders(addon: WindowsAddon, full: string, trusted: readonly string[], skipMissing: boolean): void {
-  for (let folder = win32.dirname(full); ; folder = win32.dirname(folder)) {
-    const root = win32.dirname(folder) === folder;
-    const found = addon.namedSecurity(folder);
-    if (!(skipMissing && (found === ERROR_FILE_NOT_FOUND || found === ERROR_PATH_NOT_FOUND || found === ERROR_INVALID_NAME))) {
-      const descriptor = security(found, full, folder);
-      if (!root) verifyNotReparsePoint(addon.fileAttributes(folder), full, folder);
-      verifyTrustedOnly(descriptor, full, folder, root ? GUARDED_ROOT_RIGHTS : GUARDED_RIGHTS, trusted, addon.accountName);
-    }
-    if (root) return;
+const MISSING = Symbol('missing');
+
+// Checks every folder above `full` (with `includeSelf`, `full` too), from its drive's root down: none
+// a reparse point, each owned and writable only by the trusted. A folder's attributes (read without
+// following a link) are checked before its permissions (read through it), and each folder before the
+// ones beneath it, so nothing is ever read through a link. With `skipMissing` - before the file is
+// opened - the walk stops at the first folder that doesn't exist, answering MISSING: nothing beneath
+// it exists either, and the folder above it, just checked, is one no untrusted account can write.
+function verifyFolders(addon: WindowsAddon, full: string, trusted: readonly string[], skipMissing: boolean, includeSelf = false): typeof MISSING | undefined {
+  const folders: string[] = [];
+  for (let folder = includeSelf ? full : win32.dirname(full); ; folder = win32.dirname(folder)) {
+    folders.unshift(folder);
+    if (win32.dirname(folder) === folder) break;
   }
+  for (const [index, folder] of folders.entries()) {
+    const root = index === 0;
+    if (!root) {
+      const attributes = addon.fileAttributes(folder);
+      // Missing, or its attributes can't be read: the open meets the same, and once open the walk
+      // without skipMissing refuses an unreadable folder.
+      if (skipMissing && attributes === INVALID_FILE_ATTRIBUTES) return MISSING;
+      verifyNotReparsePoint(attributes, full, folder);
+    }
+    const found = addon.namedSecurity(folder);
+    if (skipMissing && (found === ERROR_FILE_NOT_FOUND || found === ERROR_PATH_NOT_FOUND || found === ERROR_INVALID_NAME)) return MISSING;
+    verifyTrustedOnly(security(found, full, folder), full, folder, root ? GUARDED_ROOT_RIGHTS : GUARDED_RIGHTS, trusted, addon.accountName);
+  }
+}
+
+/**
+ * How long a path whose open was cancelled - held up past 5 seconds by an opportunistic lock - is
+ * refused at once afterwards, with the same 'EBUSY', rather than waited on again: 30 seconds.
+ */
+export const OPEN_TIMEOUT_BACKOFF_MS = 30_000;
+// The paths whose open timed out, by full path in lower case (as Windows compares them), and until
+// when they're refused; at most this many, the oldest forgotten first.
+const MAX_TIMED_OUT_PATHS = 256;
+const timedOut = new Map<string, { until: number; error: KeyFileError }>();
+
+function refuseWhileTimedOut(full: string): void {
+  const key = full.toLowerCase();
+  const entry = timedOut.get(key);
+  if (entry === undefined) return;
+  if (performance.now() < entry.until) {
+    throw new KeyFileError('EBUSY', full, `${entry.error.message} It is not tried again until ${OPEN_TIMEOUT_BACKOFF_MS / 1000} seconds after that.`);
+  }
+  timedOut.delete(key);
+}
+
+function rememberTimedOut(full: string, error: KeyFileError): void {
+  const key = full.toLowerCase();
+  timedOut.delete(key);
+  if (timedOut.size >= MAX_TIMED_OUT_PATHS) timedOut.delete(timedOut.keys().next().value!);
+  timedOut.set(key, { until: performance.now() + OPEN_TIMEOUT_BACKOFF_MS, error });
+}
+
+/** Tests only: forgets every path whose open timed out. */
+export function forgetTimedOutOpens(): void {
+  timedOut.clear();
 }
 
 /**
@@ -279,9 +447,28 @@ function verifyFolders(addon: WindowsAddon, full: string, trusted: readonly stri
  * its long name. A short name for something that doesn't exist stays short, and the final-path check
  * then refuses it.
  */
-function fullPath(addon: WindowsAddon, path: string): string {
+//
+// The path's form - a local fixed drive, not UNC or a device - is checked on GetFullPathNameW's
+// answer, which touches nothing on disk, before any short name is expanded (security review L21).
+// GetLongPathNameW reads each folder, following a directory link or junction on the way, which the
+// form can't show: so the folders above the path as given (with `includeSelf`, the path too) are
+// walked first, as they will be once expanded - none a reparse point, each trusted - and only then is
+// a short name expanded, through folders already checked (security review L29). A walk that meets a
+// missing folder has checked every folder above it, so expanding is safe then too; the caller's own
+// walk of the expanded path reports it. The form is checked again once expanded.
+function fullPath(addon: WindowsAddon, path: string, trusted: readonly string[], includeSelf: boolean): string {
   const full = native(path, () => addon.fullPath(path));
-  return full.includes('~') ? expandShortNames(full, addon.longPath) : full;
+  verifyForm(addon, full);
+  if (!full.includes('~')) return full;
+  verifyFolders(addon, full, trusted, true, includeSelf);
+  const expanded = expandShortNames(full, addon.longPath);
+  verifyForm(addon, expanded);
+  return expanded;
+}
+
+function verifyForm(addon: WindowsAddon, full: string): void {
+  // A UNC root is never asked about: GetDriveTypeW would contact it.
+  verifyPathForm(full, full.startsWith('\\\\') || full.startsWith('//') ? DriveType.network : addon.driveType(win32.parse(full).root));
 }
 
 /**
@@ -302,8 +489,7 @@ export function expandShortNames(full: string, longPath: (path: string) => strin
   }
 }
 
-function open(addon: WindowsAddon, full: string): OpenFileHandle {
-  const opened = addon.openFile(full);
+function open(opened: OpenFileHandle | number, full: string): OpenFileHandle {
   if (typeof opened !== 'number') return opened;
   switch (opened) {
     case ERROR_FILE_NOT_FOUND:
@@ -317,10 +503,18 @@ function open(addon: WindowsAddon, full: string): OpenFileHandle {
       sharingViolations.add(busy);
       throw busy;
     }
-    case ERROR_OPERATION_ABORTED:
+    case ERROR_OPERATION_ABORTED: {
       // The add-on cancelled an open that didn't return (OPEN_TIMEOUT_MS in hkdfguard_securefile.c).
-      throw new KeyFileError('EBUSY', full, `'${full}' didn't open within 5 seconds: another process holds an opportunistic lock on it `
+      const busy = new KeyFileError('EBUSY', full, `'${full}' didn't open within 5 seconds: another process holds an opportunistic lock on it `
         + "and hasn't released it.");
+      rememberTimedOut(full, busy);
+      throw busy;
+    }
+    case ERROR_REPARSE_POINT_ENCOUNTERED:
+      // Opened as the link itself (FILE_FLAG_OPEN_REPARSE_POINT), never followed.
+      throw windowsUntrusted(full, 'it is a symbolic link, junction or other reparse point');
+    case ERROR_BAD_FILE_TYPE:
+      throw windowsUntrusted(full, 'it is not a file on disk (a pipe or a device)');
     default:
       throw new KeyFileError('EIO', full, `Could not open '${full}' (Windows error ${opened}).`);
   }
@@ -345,18 +539,18 @@ function native<T>(path: string, call: () => T): T {
 
 // macOS: the kernel says whether each filesystem on the way is local; an add-on built before it
 // could be asked is refused, never taken to mean "local".
-function verifyLocalOnMac(path: string, resolved: string, addon: UnixAddon): void {
+function verifyLocalOnMac(path: string, resolved: string, addon: UnixAddon, accepted: readonly string[]): void {
   const filesystem = addon.filesystem;
   if (filesystem === undefined) {
     throw new UnsupportedPlatformError('The native add-on of @runsecure/hkdfguard-securefile is out of date: it can\'t say which filesystem a '
       + 'file is on. Run "npm rebuild @runsecure/hkdfguard-securefile".');
   }
-  verifyLocalMount(path, resolved, (item) => filesystem(item));
+  verifyLocalMount(path, resolved, (item) => filesystem(item), accepted);
 }
 
 // Wires the unix.ts rules to real files; exercised by the Unix-only real-file tests.
 function withUnixFile<T>(path: string, trust: KeyFileTrust, use: (file: TrustedFile) => T,
-  verifyLocal: (path: string, resolved: string, addon: UnixAddon) => void): T {
+  verifyLocal: (path: string, resolved: string, addon: UnixAddon, accepted: readonly string[]) => void): T {
   // The working directory is already a resolved path; resolveTrusted handles ".." itself.
   let absolute = path;
   if (!path.startsWith('/')) {
@@ -364,9 +558,11 @@ function withUnixFile<T>(path: string, trust: KeyFileTrust, use: (file: TrustedF
     absolute = workingDirectory.endsWith('/') ? workingDirectory + path : `${workingDirectory}/${path}`;
   }
   const addon = unixAddon(); // loaded first: no file is trusted unless its ACL can be read
-  const resolved = resolveTrusted(absolute, trust, statusOrUndefined, readLink, (p) => aclWriters(p, addon));
-  // Nothing on the way is on a network filesystem, whose own permissions the checks above can't see.
-  verifyLocal(path, resolved, addon);
+  const accepted: string[] = [];
+  const resolved = resolveTrusted(absolute, trust, statusOrUndefined, readLink, (p) => aclWriters(p, addon), (p) => accepted.push(p));
+  // Nothing on the way - the resolved file's folders, or any folder a symbolic link led away from -
+  // is on a network filesystem, or one a user mounted, whose own permissions the checks above can't see.
+  verifyLocal(path, resolved, addon, accepted);
 
   // resolved holds no symbolic link, so O_NOFOLLOW changes nothing for a file that passed; it only
   // makes certain the last component is still not one when it is opened. (libuv adds O_CLOEXEC.)

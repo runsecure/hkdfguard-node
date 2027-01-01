@@ -1,10 +1,13 @@
 import { ClosedError, InvalidArgumentError, type DataProtector, type KeyRing } from '@runsecure/hkdfguard-abstractions';
 import { RemoteSecretCache, SecretJsonBody, SecretNameMatching, type SecretValueSink } from '@runsecure/hkdfguard-cache';
 import {
-  apiBase, checkConnectionOptions, chunksOf, getTokenWithin, isValidPath, MAX_ERROR_BODY_LENGTH, putProtectedToken, readBody, readVaultErrors,
-  sendAttempt, vaultHeaders, VaultConnector, vaultRefusal, withRetries, type VaultConnectionSettings, type VaultTokenProvider,
+  apiBase, checkConnectionOptions, chunksOf, getTokenWithin, isAllowedSecretPathAfterMount, isValidPath, MAX_ERROR_BODY_LENGTH, ownConnectionOptions, putProtectedToken, readBody, readKvRefusal,
+  sendAttempt, StaticVaultToken, vaultHeaders, VaultConnector, vaultRefusal, withRetries, type KvReadRefusal, type VaultConnectionSettings, type VaultTokenProvider,
 } from '@runsecure/hkdfguard-integration-hashicorpvault';
 import { VaultKvVersion, type HashiCorpVaultSecretCacheOptions } from './options.js';
+
+// What HashiCorpVaultSecretCacheOptions adds to the options every Vault integration takes.
+const OWN_OPTIONS = ['kvVersion', 'defaultKey', 'logger', 'missLifetimeMs', 'clock'] as const;
 
 /**
  * A ProtectedReadOnlyCache over the secrets in one HashiCorp Vault KV secrets engine. The first
@@ -21,13 +24,17 @@ import { VaultKvVersion, type HashiCorpVaultSecretCacheOptions } from './options
  * isn't cached. Paths are matched exactly, as Vault matches them, and so are keys. A path that isn't
  * one - segments of ASCII letters, digits, '-', '_' and '.', no segment "." or "..", at most
  * {@link MAX_SECRET_NAME_LENGTH} characters, such as the configuration path "ConnectionStrings:Admin"
- * - is reported missing without a call.
+ * - is reported missing without a call. With KV version 1, a path with a segment sys, auth or
+ * identity, which would call Vault's own API if the mount path were really a namespace, rejects with
+ * an InvalidArgumentError, also without a call, unless
+ * {@link HashiCorpVaultSecretCacheOptions.allowReservedMountSegments}.
  *
  * A secret that doesn't exist (404 with no errors, as Vault answers), whose latest version is
  * deleted or destroyed, or that has no such key, or whose value there is empty or isn't cached, is
  * reported missing. Any other answer (403 for a token that is invalid or not allowed to read the
  * path, a 404 naming an error such as a mount that doesn't exist, a redirect, Vault sealed) rejects
- * with a {@link VaultRequestError} carrying Vault's status and errors. A request that fails
+ * with a {@link VaultRequestError} carrying Vault's status and errors; a 200 without the data object
+ * Vault always sends (a proxy's JSON, say) with an InvalidSecretDataError. A request that fails
  * transiently - no answer, a connection lost mid-response, a timed-out attempt, 429 or a 5xx other
  * than 501 - is first retried {@link HashiCorpVaultSecretCacheOptions.retryCount} times (3-10),
  * waiting {@link HashiCorpVaultSecretCacheOptions.retryDelayMs} and doubling, up to 10 seconds, plus
@@ -77,7 +84,11 @@ export class HashiCorpVaultSecretCache extends RemoteSecretCache {
   readonly #connector: VaultConnector;
   readonly #readBase: string;
   readonly #dataPath: readonly string[];
+  // The object every success response from Vault holds, for the KV version read.
+  readonly #envelopePath: readonly string[];
   readonly #defaultKey: string;
+  // Whether a KV version 1 path, which follows the mount path directly, is checked for Vault's own APIs.
+  readonly #checksReserved: boolean;
   readonly #namespace: string | undefined;
   readonly #timeoutMs: number;
   readonly #retryCount: number;
@@ -88,7 +99,9 @@ export class HashiCorpVaultSecretCache extends RemoteSecretCache {
    * @param address Vault's address, e.g. https://vault.example.com:8200 - the same value as
    *   VAULT_ADDR. Must be https, except on a loopback address (a local Vault Agent or dev server). A
    *   path, if any, is kept as a prefix (Vault behind a reverse proxy).
-   * @param tokenProvider supplies the token every read is made with, protected by tokenProtector
+   * @param tokenProvider supplies the token every read is made with, protected by tokenProtector. A
+   *   StaticVaultToken is kept encrypted under keyRing's current key from here on (keepCurrent), so
+   *   it outlives the key it was protected under
    * @param tokenProtector decrypts the token tokenProvider supplies: a protector on the key ring,
    *   `keyRing.createProtector(TOKEN_PURPOSE)`
    * @param keyRing supplies the key every fetched secret is encrypted under; owned by the caller -
@@ -96,10 +109,11 @@ export class HashiCorpVaultSecretCache extends RemoteSecretCache {
    * @param options the KV engine read and how to reach it; omitted for KV version 2 at "secret",
    *   reading the key "value"
    * @throws TypeError address, tokenProvider, tokenProtector or keyRing is missing, or options isn't an object
-   * @throws InvalidArgumentError address isn't https (or http on loopback), or holds credentials, a
+   * @throws InvalidArgumentError address isn't https (or http on loopback, without requireHttps), or holds credentials, a
    *   query or a fragment (ERR_HKDFGUARD_INVALID_VAULT_ADDRESS); an option is of the wrong type; or
    *   the mount path, default key or namespace isn't one, the KV version isn't, the timeout isn't
-   *   positive, the retry count isn't 3-10 or the retry delay isn't zero to 10 seconds
+   *   positive, the retry count isn't 3-10, the retry delay isn't zero to 10 seconds or missLifetimeMs isn't
+   *   from 0 to an hour
    */
   constructor(
     address: string | URL, tokenProvider: VaultTokenProvider, tokenProtector: DataProtector, keyRing: KeyRing,
@@ -111,16 +125,21 @@ export class HashiCorpVaultSecretCache extends RemoteSecretCache {
     }
     if (tokenProtector === undefined || tokenProtector === null) throw new TypeError('tokenProtector must not be undefined.');
     if (options === null || typeof options !== 'object') throw new TypeError('options must be a HashiCorpVaultSecretCacheOptions object.');
-    super(keyRing, SecretNameMatching.exact, options.logger);
+    // Every option is read from this copy: the caller's object also inherits from Object.prototype.
+    options = ownConnectionOptions(options, 'HashiCorpVaultSecretCacheOptions', OWN_OPTIONS);
+    super(keyRing, SecretNameMatching.exact, options.logger, options);
 
     const text = address instanceof URL ? address.href : address;
     if (typeof text !== 'string') throw new TypeError('address must be a string or a URL.');
-    const api = apiBase(text, 'a token');
+    const api = apiBase(text, 'a token', { requireHttps: options.requireHttps });
     const settings = checked(options);
     this.#tokenProvider = tokenProvider;
     this.#tokenProtector = tokenProtector;
+    // Without this, every fetch fails once the key the token was protected under retires.
+    if (tokenProvider instanceof StaticVaultToken) tokenProvider.keepCurrent(tokenProtector, keyRing);
     this.#connector = new VaultConnector(api, options.agent, options.tls);
     this.#defaultKey = settings.defaultKey;
+    this.#checksReserved = settings.kvVersion === VaultKvVersion.v1 && options.allowReservedMountSegments !== true;
     this.#namespace = settings.namespace;
     this.#timeoutMs = settings.timeoutMs;
     this.#retryCount = settings.retryCount;
@@ -128,9 +147,11 @@ export class HashiCorpVaultSecretCache extends RemoteSecretCache {
     if (settings.kvVersion === VaultKvVersion.v2) {
       this.#readBase = `${api.base}${settings.mountPath}/data/`;
       this.#dataPath = ['data', 'data'];
+      this.#envelopePath = ['data', 'metadata'];
     } else {
       this.#readBase = `${api.base}${settings.mountPath}/`;
       this.#dataPath = ['data'];
+      this.#envelopePath = ['data'];
     }
   }
 
@@ -164,6 +185,12 @@ export class HashiCorpVaultSecretCache extends RemoteSecretCache {
 
   protected override async fetch(name: string, sink: SecretValueSink, signal?: AbortSignal): Promise<void> {
     this.#ensureOpen();
+    // A failure, not a missing secret: the engine may well hold it, and a collection told it is missing
+    // would answer with a later source's value. Before the token is asked for, so nothing is sent.
+    if (this.#checksReserved && !isAllowedSecretPathAfterMount(name)) {
+      throw new InvalidArgumentError(`The secret's path (${name.length} characters) has the segment sys, auth or identity, which is Vault's own API if the `
+        + 'mount path before it is a namespace; set allowReservedMountSegments if the mount path really is a secrets engine.');
+    }
     // Asked for once per fetch; a provider's failure is its own to retry, so isn't retried here.
     const protectedToken = await getTokenWithin(this.#tokenProvider, this.#timeoutMs, signal);
     // A failed attempt has handed nothing to sink: the body is read whole before anything is parsed
@@ -190,24 +217,28 @@ export class HashiCorpVaultSecretCache extends RemoteSecretCache {
 
   async #readResponse(path: string, status: number, body: AsyncIterable<Uint8Array>, sink: SecretValueSink, signal: AbortSignal): Promise<void> {
     if (status >= 200 && status < 300) {
-      await SecretJsonBody.captureKeysAsync(body, sink, this.#dataPath, signal);
+      // Vault answers 200 only with its envelope: a data object, which for KV version 2 holds the
+      // secret's metadata. A body without it ({}, {"data":null}, a proxy's own JSON) is an error, not a
+      // secret without keys, so a collection doesn't go on to its next source.
+      await SecretJsonBody.captureKeysAsync(body, sink, this.#dataPath, signal, this.#envelopePath);
       return;
     }
 
     // A refusal holds no secret; one over the limit isn't Vault's, and is read as no errors.
     const refusal = await readBody(body, MAX_ERROR_BODY_LENGTH);
-    let errors: string[] | undefined;
+    let answer: KvReadRefusal | undefined;
     try {
-      errors = refusal === undefined ? undefined : readVaultErrors(refusal.view());
+      answer = refusal === undefined ? undefined : readKvRefusal(refusal.view());
     } finally {
       refusal?.close();
     }
 
     // Nothing at the path: Vault answers 404 with an empty error list - or, for a KV version 2
-    // secret whose latest version is deleted, with its metadata and none. A 404 naming an error (no
-    // such mount) or that isn't Vault's JSON (a proxy's page) is a failure.
-    if (status === 404 && errors !== undefined && errors.length === 0) return;
-    throw vaultRefusal(status, errors, `Couldn't read '${path}'`);
+    // secret whose latest version is deleted, with its metadata and none - and no warning. A 404
+    // naming an error (no such mount), with a warning (a KV version 2 mount read at a version 1
+    // path), or that isn't Vault's (a proxy's page) is a failure.
+    if (status === 404 && answer?.notFound === true) return;
+    throw vaultRefusal(status, answer?.errors, `Couldn't read '${path}'`);
   }
 }
 
@@ -220,7 +251,7 @@ function checked(options: HashiCorpVaultSecretCacheOptions): Settings {
   // Only an undefined member takes its default: null is a value of the wrong type.
   const or = <T>(value: T | undefined, fallback: T): T => (value === undefined ? fallback : value);
   const settings: Settings = {
-    ...checkConnectionOptions(options, 'secret'),
+    ...checkConnectionOptions(options, 'secret', 'HashiCorpVaultSecretCacheOptions', OWN_OPTIONS),
     kvVersion: or(options.kvVersion, VaultKvVersion.v2),
     defaultKey: or(options.defaultKey, 'value'),
   };

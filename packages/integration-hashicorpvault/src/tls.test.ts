@@ -1,11 +1,11 @@
 import { strict as assert } from 'node:assert';
-import { createHmac, createPrivateKey, randomBytes } from 'node:crypto';
+import { createHmac, createPrivateKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { Agent as HttpsAgent, createServer, get, type Server } from 'node:https';
+import { Agent as HttpsAgent, createServer, get, type AgentOptions, type Server } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { TLSSocket } from 'node:tls';
+import { createSecureContext, type SecureVersion, type TLSSocket } from 'node:tls';
 import { once } from 'node:events';
 import { afterEach, describe, it } from 'node:test';
 import { InvalidArgumentError, type DataProtector } from '@runsecure/hkdfguard-abstractions';
@@ -15,7 +15,7 @@ import { linuxKeyFileRoot, RecordingKey, trustedFixtureCopy, windowsCurrentUserS
 import { apiBase, checkTlsOptions } from './connection.js';
 import { createVaultAgent as createVaultAgentAsGiven, VaultConnector } from './http.js';
 import { pkcs12 } from '@runsecure/hkdfguard-abstractions/internal';
-import { UNVERIFIED_WARNING_CODE, VaultTlsOptions } from './tls.js';
+import { createSecureContextOptions, UNVERIFIED_WARNING_CODE, VaultTlsOptions } from './tls.js';
 
 /**
  * The account running the tests, besides administrators: it owns the fixtures in this checkout and
@@ -68,10 +68,10 @@ interface Answer {
 
 // An https server for vault.test, signed by the test CA, asking for - and, if `requireClient`,
 // requiring - a client certificate chaining to that CA. Answers with whom it saw.
-async function startServer(requireClient = false): Promise<number> {
+async function startServer(requireClient = false, versions: { minVersion?: SecureVersion; maxVersion?: SecureVersion; ciphers?: string } = {}): Promise<number> {
   const server: Server = createServer({
     key: readFileSync(fixture('server.key')), cert: readFileSync(fixture('server.pem')), ca: readFileSync(fixture('ca.pem')),
-    requestCert: true, rejectUnauthorized: requireClient,
+    requestCert: true, rejectUnauthorized: requireClient, ...versions,
   }, (request, response) => {
     const socket = request.socket as TLSSocket;
     const peer = socket.getPeerCertificate();
@@ -95,6 +95,14 @@ function call(agent: HttpsAgent, port: number): Promise<Answer> {
   });
 }
 
+// node:tls itself, whose DEFAULT_MIN_VERSION --tls-min-v1.0 sets: assigned here as that flag would.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const nodeTls = require('node:tls') as {
+  DEFAULT_MIN_VERSION: string;
+  DEFAULT_CIPHERS: string;
+  checkServerIdentity: AgentOptions['checkServerIdentity'];
+};
+
 const refused = (pattern: RegExp) => (error: unknown) => error instanceof InvalidArgumentError && pattern.test(error.message);
 
 // --- PKCS#12 stores these tests write: DER, enough of it for a PFX. ---
@@ -111,6 +119,26 @@ const dataInfo = (contents: Buffer) => tlv(0x30, oidTlv(DATA), tlv(0xa0, tlv(0x0
 const bag = (type: string, value: Buffer) => tlv(0x30, oidTlv(type), tlv(0xa0, value));
 const certificateBag = (der: Buffer) => bag('2a864886f70d010c0a0103', tlv(0x30, oidTlv('2a864886f70d01091601'), tlv(0xa0, tlv(0x04, der))));
 const pemDer = (file: string) => Buffer.from(readFileSync(fixture(file), 'latin1').replace(/-----[A-Z ]+-----/g, '').replace(/\s+/g, ''), 'base64');
+
+// A self-signed EC certificate for CN=`commonName`, DER, carrying `hidden` as the value of an
+// extension under a private OID. It isn't the test CA, and nothing it signs is trusted.
+function certificateHolding(commonName: string, hidden: Buffer): Buffer {
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const name = tlv(0x30, tlv(0x31, tlv(0x30, oidTlv('550403'), tlv(0x0c, Buffer.from(commonName, 'utf8')))));
+  const ecdsaSha256 = tlv(0x30, oidTlv('2a8648ce3d040302'));
+  const time = (text: string) => tlv(0x17, Buffer.from(text, 'latin1'));
+  const extension = tlv(0x30, oidTlv('2b0601040183b2630101'), tlv(0x04, tlv(0x04, hidden)));
+  const tbs = tlv(0x30,
+    tlv(0xa0, tlv(0x02, Buffer.from([2]))),
+    tlv(0x02, Buffer.from([0x01, ...randomBytes(7)])),
+    ecdsaSha256,
+    name,
+    tlv(0x30, time('240101000000Z'), time('491231235959Z')),
+    name,
+    publicKey.export({ format: 'der', type: 'spki' }),
+    tlv(0xa3, tlv(0x30, extension)));
+  return tlv(0x30, tbs, ecdsaSha256, tlv(0x03, Buffer.concat([Buffer.from([0]), sign('sha256', tbs, privateKey)])));
+}
 
 // The encodings of the elements of the one DER SEQUENCE `der` is.
 function elements(der: Buffer): Buffer[] {
@@ -222,6 +250,121 @@ describe('VaultTlsOptions: trusting Vault', () => {
     }
   });
 
+  it('connects only over TLS 1.2 or later, even when the process default allows older', async (t) => {
+    // OpenSSL 3 offers TLS 1.0 and 1.1 only at security level 0, so both ends ask for it.
+    const old = { minVersion: 'TLSv1' as const, maxVersion: 'TLSv1.1' as const, ciphers: 'DEFAULT@SECLEVEL=0' };
+    const port = await startServer(false, old);
+    try {
+      await call(new HttpsAgent({ rejectUnauthorized: false, ...old }), port);
+    } catch {
+      t.skip("this Node's OpenSSL can't speak TLS 1.1 at all, so there is nothing to refuse");
+      return;
+    }
+    const defaultMinimum = nodeTls.DEFAULT_MIN_VERSION;
+    const defaultCiphers = nodeTls.DEFAULT_CIPHERS;
+    nodeTls.DEFAULT_MIN_VERSION = 'TLSv1'; // as --tls-min-v1.0 sets it
+    // As an OpenSSL configured at security level 0 would: a secure context built
+    // for a CA or client certificate then refuses TLS 1.1 only by its own minimum.
+    nodeTls.DEFAULT_CIPHERS = old.ciphers;
+    try {
+      const options = { ciphers: old.ciphers };
+      await assert.rejects(call(createVaultAgent({ insecureSkipVerify: true }, options), port), /protocol|version/i);
+      await assert.rejects(call(createVaultAgent({ insecureSkipVerify: false, serverCertificateFile: fixture('ca.pem') }, options), port), /protocol|version/i);
+      const connector = new VaultConnector(apiBase(`https://127.0.0.1:${port}`, 'a token'));
+      cleanups.push(() => connector.close());
+      assert.equal((connector.agent as HttpsAgent & { options: { minVersion?: string } }).options.minVersion, 'TLSv1.2');
+    } finally {
+      nodeTls.DEFAULT_MIN_VERSION = defaultMinimum;
+      nodeTls.DEFAULT_CIPHERS = defaultCiphers;
+    }
+  });
+
+  it("refuses a caller's agent that allows TLS older than 1.2", () => {
+    const refusedOptions = [
+      { minVersion: 'TLSv1' }, { minVersion: 'TLSv1.1' }, { minVersion: 'TLS1.2' },
+      { secureProtocol: 'TLSv1_method' }, { secureProtocol: 'TLSv1_1_method' }, { secureProtocol: 'TLSv1_client_method' },
+      { secureProtocol: 'TLSv1_1_client_method' }, { secureProtocol: 'SSLv23_method' },
+      // No minimum but OpenSSL's, and Node refuses minVersion beside a secureProtocol.
+      { secureProtocol: 'TLS_method' }, { secureProtocol: 'TLS_client_method' },
+    ] as const;
+    for (const options of refusedOptions) {
+      // Cast: 'TLS1.2' isn't a SecureVersion, which a caller in JavaScript can still pass.
+      const agent = new HttpsAgent({ rejectUnauthorized: true, ...options } as AgentOptions);
+      cleanups.push(() => agent.destroy());
+      assert.throws(() => checkTlsOptions(agent, undefined), refused(/older than 1\.2/), JSON.stringify(options));
+    }
+    const acceptedOptions = [
+      { minVersion: 'TLSv1.2' }, { minVersion: 'TLSv1.3' }, {}, { secureContext: createSecureContext({}) },
+      { secureProtocol: 'TLSv1_2_method' }, { secureProtocol: 'TLSv1_2_client_method' },
+    ] as const;
+    for (const options of acceptedOptions) {
+      const agent = new HttpsAgent({ rejectUnauthorized: true, ...options });
+      cleanups.push(() => agent.destroy());
+      checkTlsOptions(agent, undefined);
+    }
+    // An agent that says nothing takes the process default: refused when that is lowered.
+    const defaultMinimum = nodeTls.DEFAULT_MIN_VERSION;
+    nodeTls.DEFAULT_MIN_VERSION = 'TLSv1.1';
+    try {
+      const agent = new HttpsAgent({ rejectUnauthorized: true });
+      cleanups.push(() => agent.destroy());
+      assert.throws(() => checkTlsOptions(agent, undefined), refused(/older than 1\.2/));
+    } finally {
+      nodeTls.DEFAULT_MIN_VERSION = defaultMinimum;
+    }
+  });
+
+  it("refuses a caller's agent that leaves certificate verification to Node's default, or turns it off", () => {
+    // Node's default is what NODE_TLS_REJECT_UNAUTHORIZED=0 turns off, for the whole process.
+    for (const options of [{}, { ca: readFileSync(fixture('ca.pem')) }, { rejectUnauthorized: undefined }]) {
+      const agent = new HttpsAgent(options);
+      cleanups.push(() => agent.destroy());
+      assert.throws(() => checkTlsOptions(agent, undefined), refused(/rejectUnauthorized: true/), JSON.stringify(options));
+      assert.throws(() => new VaultConnector(apiBase('https://vault.test', 'a token'), agent), refused(/rejectUnauthorized: true/));
+    }
+    const off = new HttpsAgent({ rejectUnauthorized: false });
+    cleanups.push(() => off.destroy());
+    assert.throws(() => checkTlsOptions(off, undefined), refused(/rejectUnauthorized: false.*insecureSkipVerify/));
+  });
+
+  it("refuses a caller's agent that replaces the check of Vault's host name", () => {
+    const own = new HttpsAgent({ rejectUnauthorized: true, checkServerIdentity: () => undefined });
+    const nodes = new HttpsAgent({ rejectUnauthorized: true, checkServerIdentity: nodeTls.checkServerIdentity });
+    cleanups.push(() => own.destroy(), () => nodes.destroy());
+    assert.throws(() => checkTlsOptions(own, undefined), refused(/checkServerIdentity of its own/));
+    assert.throws(() => new VaultConnector(apiBase('https://vault.test', 'a token'), own), refused(/checkServerIdentity of its own/));
+    checkTlsOptions(nodes, undefined);
+  });
+
+  it('reads PEM in time linear in its length, and at most 1 MiB of it', () => {
+    // A pattern with a lazy middle would scan to the end of the text again for each of these.
+    const unended = '-----BEGIN CERTIFICATE-----\n'.repeat(37_000);
+    const start = performance.now();
+    assert.throws(() => createSecureContextOptions({ serverCertificatePem: unended }), refused(/holds no PEM certificate/));
+    assert.ok(performance.now() - start < 1_000, `took ${performance.now() - start} ms`);
+
+    const ca = readFileSync(fixture('ca.pem'), 'latin1');
+    assert.ok(createSecureContextOptions({ serverCertificatePem: `${ca}\ntext between\n${ca}\n-----BEGIN CERTIFICATE-----\ncut` }).secureContext);
+    const tooLong = 'x'.repeat(1024 * 1024 + 1);
+    for (const tls of [{ serverCertificatePem: tooLong }, { serverCertificatePem: Buffer.from(tooLong) },
+      { clientCertificatePem: tooLong, clientCertificateKeyPem: 'x' }, { clientCertificatePem: ca, clientCertificateKeyPem: tooLong }]) {
+      assert.throws(() => createSecureContextOptions(tls), refused(/is over 1048576 bytes/));
+    }
+  });
+
+  it("checks a caller's agent again before each connector request, as its options can change", () => {
+    const agent = new HttpsAgent({ rejectUnauthorized: true, minVersion: 'TLSv1.2' });
+    cleanups.push(() => agent.destroy());
+    const connector = new VaultConnector(apiBase('https://vault.test', 'a token'), agent);
+    cleanups.push(() => connector.close());
+    const options = (agent as HttpsAgent & { options: Record<string, unknown> }).options;
+    options.rejectUnauthorized = false;
+    assert.throws(() => connector.request('GET', '/v1/secret/data/a', {}), refused(/rejectUnauthorized/));
+    options.rejectUnauthorized = true;
+    options.minVersion = 'TLSv1';
+    assert.throws(() => connector.request('GET', '/v1/secret/data/a', {}), refused(/older than 1\.2/));
+  });
+
   it('trusts any certificate with insecureSkipVerify', async () => {
     const port = await startServer();
     const answer = await call(createVaultAgent({ insecureSkipVerify: true }), port);
@@ -327,6 +470,25 @@ describe('VaultTlsOptions: trusting Vault', () => {
   });
 });
 
+// Security review LM1: node:crypto's X509Certificate reads a PEM block before DER, so a store's
+// certificate whose DER held another certificate's PEM text was trusted as that other certificate.
+describe('VaultTlsOptions: trusting exactly the certificate in the store', () => {
+  it("never trusts a certificate hidden as PEM in a trust store certificate's DER", async () => {
+    const port = await startServer();
+    const hiding = certificateHolding('outer', Buffer.concat([Buffer.from('\n', 'latin1'), readFileSync(fixture('ca.pem'))]));
+    const store = writeStore('hiding.p12', pfx(tlv(0x30, dataInfo(tlv(0x30, certificateBag(hiding)))), PASSWORD));
+
+    // Only the outer certificate is trusted, and it didn't sign the server's.
+    await assert.rejects(call(createVaultAgent({ ...trustStore(), trustStoreFile: store }), port));
+  });
+
+  it('trusts a trust store certificate as itself', async () => {
+    const port = await startServer();
+    const store = writeStore('ca.p12', pfx(tlv(0x30, dataInfo(tlv(0x30, certificateBag(pemDer('ca.pem'))))), PASSWORD));
+    await assert.doesNotReject(call(createVaultAgent({ ...trustStore(), trustStoreFile: store }), port));
+  });
+});
+
 describe('VaultTlsOptions: presenting a client certificate', () => {
   for (const file of ['client.p12', 'client-3des.p12']) {
     it(`presents the key and chain in a PKCS#12 client key store (${file})`, async () => {
@@ -374,8 +536,8 @@ describe('VaultTlsOptions: presenting a client certificate', () => {
     const safe = tlv(0x30, certificateBag(pemDer('client.pem')), bag('2a864886f70d010c0a0101', pkcs8));
     const store = writeStore('plainkey.p12', pfx(tlv(0x30, dataInfo(safe)), PASSWORD));
     assert.throws(() => createVaultAgent({ ...keyStore('client.p12'), clientKeyStoreFile: store }), refused(/holds a private key that isn't encrypted/));
-    // As a trust store, its keys aren't read: only its certificates are.
-    assert.doesNotThrow(() => createVaultAgent({ ...trustStore(), trustStoreFile: store }));
+    // As a trust store too, though its keys aren't read.
+    assert.throws(() => createVaultAgent({ ...trustStore(), trustStoreFile: store }), refused(/holds a private key that isn't encrypted/));
   });
 
   it('refuses a JKS client key store', () => {
@@ -435,7 +597,7 @@ describe('VaultTlsOptions: what is set together', () => {
   }
 
   it('refuses an agent and tls together', () => {
-    const agent = new HttpsAgent();
+    const agent = new HttpsAgent({ rejectUnauthorized: true });
     cleanups.push(() => agent.destroy());
     assert.throws(() => checkTlsOptions(agent, {}), refused(/agent or tls, not both/));
     assert.throws(() => new VaultConnector(apiBase('https://vault.test', 'a token'), agent, {}), refused(/agent or tls, not both/));
