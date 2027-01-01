@@ -1,7 +1,9 @@
 import {
-  cacheAad, cacheMatchKey, HkdfGuardError, wipe, type KeyRing, type KeyTrackingValue,
+  aeadMaxPlaintextLength, cacheAad, cacheMatchKey, HkdfGuardError, wipe, type KeyRing, type KeyTrackingValue,
 } from '@runsecure/hkdfguard-abstractions';
-import { AttributeNames, HkdfGuardTelemetry, SpanNames } from '@runsecure/hkdfguard-diagnostics';
+import {
+  AttributeNames, CacheMetrics, HkdfGuardLog, HkdfGuardTelemetry, loggedNames, Results, SpanNames, type Logger,
+} from '@runsecure/hkdfguard-diagnostics';
 
 /** An attempt to cache an empty value: decrypt reports a missing name as 0 bytes, so it would be indistinguishable from none. */
 export class EmptyValueError extends HkdfGuardError {
@@ -39,6 +41,7 @@ export class Store {
   constructor(
     private readonly ring: KeyRing,
     private readonly source?: CacheSource,
+    private readonly logger?: Logger,
   ) {}
 
   /** Encrypts `plaintext` bound to `name` under the current key; `plaintext` is zeroed whatever happens. */
@@ -70,10 +73,41 @@ export class Store {
   protected async populate(name: string, signal?: AbortSignal): Promise<boolean> {
     if (this.source === undefined) return false;
     signal?.throwIfAborted();
-    const plaintext = await this.source.fetch(name, signal);
-    if (plaintext === undefined) return false;
-    this.putIfAbsent(name, this.encrypt(name, plaintext));
-    return true;
+    return this.#fetchFrom(this.source, name, signal);
+  }
+
+  /**
+   * Fetches `name` from `source` and stores what it returns, reporting whether it returned anything.
+   * Each fetch is a SpanNames.cache.populate span, counted in CacheMetrics.operations; with sensitive
+   * logging on, the name is logged once the fetch has returned. A failure - the source's error, or an
+   * empty value - is logged and rethrown, and nothing is stored.
+   */
+  #fetchFrom(source: CacheSource, name: string, signal: AbortSignal | undefined): Promise<boolean> {
+    const telemetry = HkdfGuardTelemetry.cache;
+    const operation = SpanNames.cache.populate;
+    return telemetry.withSpan(operation, async (span) => {
+      telemetry.logSensitiveOperation(span, operation, { [AttributeNames.name]: name });
+      let outcome: string = Results.error;
+      try {
+        const plaintext = await source.fetch(name, signal);
+        if (plaintext !== undefined) this.putIfAbsent(name, this.encrypt(name, plaintext));
+        outcome = plaintext === undefined ? Results.notFound : Results.success;
+      } catch (error) {
+        try {
+          HkdfGuardLog.operationFailed(this.logger, operation, telemetry.loggedError(error, ...this.namesIn(name)));
+        } catch { /* the application's logger: the fetch's own error stands */ }
+        throw error;
+      } finally {
+        try {
+          CacheMetrics.operations.add(1, { [AttributeNames.operationName]: operation, [AttributeNames.result]: outcome });
+        } catch { /* the application's meter: it mustn't change the fetch's outcome */ }
+      }
+      // Only now: a record that says "completed" must not precede the outcome.
+      if (telemetry.enableSensitiveLogging) {
+        try { HkdfGuardLog.sensitiveOperationLogged(this.logger, operation, name); } catch { /* the application's logger: the value is stored */ }
+      }
+      return outcome === Results.success;
+    }, () => this.namesIn(name));
   }
 
   /**
@@ -89,8 +123,24 @@ export class Store {
    * Decrypts `name`'s value into `result`, returning 0 if none is stored. The ciphertext is
    * authenticated against `name`'s AAD, so a value stored under another name fails with
    * AuthenticationFailedError.
+   *
+   * Each call is counted in CacheMetrics.operations as success, not_found or error. A failure to
+   * decrypt a stored entry is logged; a failure to fetch a missing name is its fetch's to log.
    */
-  decrypt(name: string, result: Uint8Array, signal?: AbortSignal): Promise<number> {
+  async decrypt(name: string, result: Uint8Array, signal?: AbortSignal): Promise<number> {
+    let outcome: string = Results.error;
+    try {
+      const written = await this.#decrypt(name, result, signal);
+      outcome = written === 0 ? Results.notFound : Results.success;
+      return written;
+    } finally {
+      try {
+        CacheMetrics.operations.add(1, { [AttributeNames.operationName]: SpanNames.cache.decrypt, [AttributeNames.result]: outcome });
+      } catch { /* the application's meter: it mustn't fail a decrypt that has written its plaintext */ }
+    }
+  }
+
+  #decrypt(name: string, result: Uint8Array, signal: AbortSignal | undefined): Promise<number> {
     const telemetry = HkdfGuardTelemetry.root;
     return telemetry.withSpan(SpanNames.cache.decrypt, async (span) => {
       telemetry.logSensitiveOperation(span, SpanNames.cache.decrypt, { [AttributeNames.name]: name });
@@ -101,9 +151,25 @@ export class Store {
         const entry = await this.lookup(name, signal);
         if (entry === undefined) return 0;
         if (attempt === 0 && this.#expire(cacheMatchKey(name), entry)) continue;
-        return this.ring.get(entry.keyVersion).decrypt(entry.value, result, cacheAad(name));
+        try {
+          return this.ring.get(entry.keyVersion).decrypt(entry.value, result, cacheAad(name));
+        } catch (error) {
+          // Redacted by the Cache component's setting, as its other failures are.
+          try {
+            HkdfGuardLog.operationFailed(this.logger, SpanNames.cache.decrypt, HkdfGuardTelemetry.cache.loggedError(error, ...this.namesIn(name)));
+          } catch { /* the application's logger: the decrypt's own error stands */ }
+          throw error;
+        }
       }
-    });
+    }, () => this.namesIn(name));
+  }
+
+  /**
+   * Every name a failure looking `name` up could quote, for ComponentTelemetry.loggedError: `name`,
+   * and whatever the source derives from it.
+   */
+  protected namesIn(name: string): readonly string[] {
+    return loggedNames(name, this.source);
   }
 
   /** The entry stored under match key `key`, or undefined - dropping it first if its key has been retired. */
@@ -126,8 +192,44 @@ export class Store {
     return true;
   }
 
-  /** The stored ciphertext's length - an upper bound on the plaintext - or undefined when nothing is stored. */
+  /** An upper bound on the stored value's plaintext, from its length, or undefined when nothing is stored. */
   async maxDecryptedLength(name: string, signal?: AbortSignal): Promise<number | undefined> {
-    return (await this.lookup(name, signal))?.value.length;
+    const entry = await this.lookup(name, signal);
+    return entry === undefined ? undefined : aeadMaxPlaintextLength(entry.value.length);
+  }
+
+  /**
+   * Re-encrypts every entry under a superseded key with the current one, while the old key still
+   * decrypts - called when the ring rotates, so entries outlive their key's retirement. An entry is
+   * replaced only if it is still the one that was read (a write meanwhile wins). One that fails keeps
+   * its old key, and expires when that key is retired. Returns the failures, each with the match key of
+   * the entry it is about, if it is about one.
+   */
+  reEncryptUnderCurrentKey(): { error: unknown; matchKey?: string }[] {
+    const failures: { error: unknown; matchKey?: string }[] = [];
+    let current: { version: number; key: { encrypt(plaintext: Uint8Array, aad?: Uint8Array): Uint8Array } };
+    try {
+      current = this.ring.getCurrent();
+    } catch (error) {
+      return [{ error }];
+    }
+    for (const [matchKey, entry] of [...this.entries]) {
+      if (entry.keyVersion === current.version) continue;
+      const old = this.ring.tryGet(entry.keyVersion);
+      if (old === undefined) continue; // already retired: the entry has expired
+      // The match key is the name's ASCII-upper-cased form, so its AAD is the name's.
+      const aad = cacheAad(matchKey);
+      const buffer = new Uint8Array(aeadMaxPlaintextLength(entry.value.length));
+      try {
+        const written = old.decrypt(entry.value, buffer, aad);
+        const value = current.key.encrypt(buffer.subarray(0, written), aad);
+        if (this.entries.get(matchKey) === entry) this.entries.set(matchKey, { keyVersion: current.version, value });
+      } catch (error) {
+        failures.push({ error, matchKey });
+      } finally {
+        wipe(buffer);
+      }
+    }
+    return failures;
   }
 }

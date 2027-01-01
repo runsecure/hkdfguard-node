@@ -1,5 +1,5 @@
 import type { ProtectedReadOnlyCache } from '@runsecure/hkdfguard-abstractions';
-import { AttributeNames, HkdfGuardTelemetry, SpanNames } from '@runsecure/hkdfguard-diagnostics';
+import { AttributeNames, HkdfGuardTelemetry, loggedNames, SpanNames, type NameDeriver } from '@runsecure/hkdfguard-diagnostics';
 
 /**
  * Several read-only caches behind one lookup: decrypt and maxDecryptedLength ask each source in the
@@ -14,7 +14,7 @@ import { AttributeNames, HkdfGuardTelemetry, SpanNames } from '@runsecure/hkdfgu
  * remote source added first makes a network call for every local-only name on every lookup - enough
  * to be throttled, and then to fail every lookup.
  */
-export class ProtectedCacheCollection implements ProtectedReadOnlyCache {
+export class ProtectedCacheCollection implements ProtectedReadOnlyCache, NameDeriver {
   readonly #sources: ProtectedReadOnlyCache[];
 
   constructor(...sources: ProtectedReadOnlyCache[]) {
@@ -42,7 +42,12 @@ export class ProtectedCacheCollection implements ProtectedReadOnlyCache {
         if (written > 0) return written;
       }
       return 0;
-    });
+    }, () => this.loggedNames(name));
+  }
+
+  /** `name`, and every name a source derives from it: what a failure looking it up could quote. */
+  loggedNames(name: string): readonly string[] {
+    return loggedNames(name, ...this.#sources);
   }
 
   /** The bound from the first source that has `name`, or undefined. */

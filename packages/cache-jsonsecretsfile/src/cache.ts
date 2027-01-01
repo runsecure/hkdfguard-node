@@ -3,12 +3,12 @@ import { statSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import {
-  configurationAad, InvalidArgumentError, wipe, type EncryptedFormatProvider, type KeyRing, type KeyTrackingValue, type ProtectedReadOnlyCache,
+  aeadMaxPlaintextLength, configurationAad, InvalidArgumentError, wipe, type EncryptedFormatProvider, type KeyRing, type KeyTrackingValue, type ProtectedReadOnlyCache,
 } from '@runsecure/hkdfguard-abstractions';
 import { JsonReader, JsonToken, MalformedJsonError, untilAborted } from '@runsecure/hkdfguard-abstractions/internal';
 import { FilePerSecretCache, InvalidSecretDataError } from '@runsecure/hkdfguard-cache';
 import { AttributeNames, CacheMetrics, HkdfGuardLog, HkdfGuardTelemetry, Results, SpanNames, type Logger } from '@runsecure/hkdfguard-diagnostics';
-import { KeyFileError, KeyFileTrust, readTrustedFile } from '@runsecure/hkdfguard-securefile';
+import { KeyFileError, KeyFileTrust, readTrustedFile, verifyTrustedLocationSync } from '@runsecure/hkdfguard-securefile';
 
 const DEFAULT_MAX_FILE_LENGTH = 1024 * 1024;
 
@@ -100,6 +100,8 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
   #values: Map<string, KeyTrackingValue> | undefined;
   // The load in flight, shared by every lookup that arrives while it runs.
   #loading: Promise<Map<string, KeyTrackingValue> | undefined> | undefined;
+  // The names a failure of the last load could quote: the member it was reading when it failed.
+  #membersRead: readonly string[] = [];
   // The last load's failure, the file it failed on (signatureOf), and until when it stands.
   #failure: { error: unknown; signature: string; until: number } | undefined;
 
@@ -127,6 +129,9 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
     }
 
     this.filePath = resolve(filePath);
+    // On Windows the folders above it first, so the stat can't follow a link someone planted to a
+    // server (security review L21).
+    verifyTrustedLocationSync(this.filePath, trust);
     if (statSync(this.filePath, { throwIfNoEntry: false })?.isFile() !== true) {
       throw new KeyFileError('ENOENT', this.filePath, `The secrets file '${this.filePath}' doesn't exist.`);
     }
@@ -153,7 +158,7 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
       telemetry.logSensitiveOperation(span, SpanNames.cache.decrypt, { [AttributeNames.name]: name });
       const value = await this.#value(name, signal);
       return value === undefined ? 0 : this.#decryptValue(name, value, result);
-    });
+    }, () => [name, ...this.#membersRead]);
   }
 
   /**
@@ -163,7 +168,8 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
    * @throws InvalidSecretDataError, AuthenticationFailedError, KeyFileError, KeyNotFoundError (rejecting) as decrypt, when the file is loaded
    */
   async maxDecryptedLength(name: string, signal?: AbortSignal): Promise<number | undefined> {
-    return (await this.#value(name, signal))?.value.length;
+    const value = await this.#value(name, signal);
+    return value === undefined ? undefined : aeadMaxPlaintextLength(value.value.length);
   }
 
   #decryptValue(name: string, value: KeyTrackingValue, result: Uint8Array): number {
@@ -196,7 +202,7 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
   // while it read is never mistaken for the file it refused.
   async #loadUnlessRefused(): Promise<Map<string, KeyTrackingValue> | undefined> {
     const failure = this.#failure;
-    const signature = await signatureOf(this.filePath);
+    const signature = await signatureOf(this.filePath, this.#trust);
     if (failure !== undefined) {
       if (Date.now() < failure.until && signature !== undefined && signature === failure.signature) throw failure.error;
       this.#failure = undefined;
@@ -218,26 +224,34 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
     return telemetry.withSpan(SpanNames.cache.populate, async (span) => {
       if (telemetry.enableSensitiveLogging) {
         telemetry.logSensitiveOperation(span, SpanNames.cache.populate, { [AttributeNames.name]: this.filePath });
-        HkdfGuardLog.sensitiveOperationLogged(this.#logger, SpanNames.cache.populate, this.filePath);
       }
 
+      // Called only at an outcome that isn't a failure: a record that says "completed" must not precede it.
+      const completed = (): void => {
+        if (telemetry.enableSensitiveLogging) HkdfGuardLog.sensitiveOperationLogged(this.#logger, SpanNames.cache.populate, this.filePath);
+      };
       try {
         const contents = await this.#read();
         if (contents === undefined) {
+          completed();
           recordOperation(Results.notFound);
           return undefined;
         }
 
         const values = this.#parse(contents);
-        for (const [name, value] of values) this.#authenticate(name, value);
+        for (const [name, value] of values) {
+          this.#membersRead = [name];
+          this.#authenticate(name, value);
+        }
+        completed();
         recordOperation(Results.success);
         return this.#values = values;
       } catch (error) {
-        HkdfGuardLog.operationFailed(this.#logger, SpanNames.cache.populate, error);
+        HkdfGuardLog.operationFailed(this.#logger, SpanNames.cache.populate, telemetry.loggedError(error, ...this.#membersRead));
         recordOperation(Results.error);
         throw error;
       }
-    });
+    }, () => this.#membersRead);
   }
 
   // The file's contents from readTrustedFile; undefined if the file or a folder above it doesn't exist.
@@ -255,6 +269,7 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
   #parse(contents: Uint8Array): Map<string, KeyTrackingValue> {
     if (!isUtf8(contents)) throw this.#invalid("isn't valid JSON: it isn't UTF-8");
 
+    this.#membersRead = [];
     const values = new Map<string, KeyTrackingValue>();
     const reader = new JsonReader(contents);
     try {
@@ -274,6 +289,7 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
           throw this.#invalid(`names, in its member ${member}, a secret by a name of ${name.length} characters that isn't a secret's name`);
         }
 
+        this.#membersRead = [name];
         reader.read();
         const encrypted = reader.token() === JsonToken.String ? reader.getString().trim() : '';
         if (encrypted.length === 0) throw this.#invalid(`holds no value for '${name}': each must be a non-empty string`);
@@ -299,8 +315,7 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
   // Decrypts value once into a buffer that is zeroed at once, so only values that authenticate under
   // their names - and key versions the ring holds - are ever kept.
   #authenticate(name: string, value: KeyTrackingValue): void {
-    // AEAD ciphertext is always at least as long as the plaintext it encloses.
-    const plaintext = new Uint8Array(value.value.length);
+    const plaintext = new Uint8Array(aeadMaxPlaintextLength(value.value.length));
     try {
       this.#decryptValue(name, value, plaintext);
     } finally {
@@ -313,10 +328,13 @@ export class JsonSecretsFileReadOnlyCache implements ProtectedReadOnlyCache {
 export const FAILURE_RETRY_MS = 30_000;
 
 // What tells one version of the file from another: its device and inode, size, and modification
-// and change times to the nanosecond. undefined if it can't be examined (missing, say). Not a trust
-// check - the file is read only through readTrustedFile - only a way to know it has changed.
-async function signatureOf(path: string): Promise<string | undefined> {
+// and change times to the nanosecond. undefined if it can't be examined (missing, say, or its folders
+// not trusted). Not a trust check - the file is read only through readTrustedFile, which then reports
+// why - only a way to know it has changed. On Windows the folders above it are checked first, so the
+// stat can't follow a link to a server (security review L21).
+async function signatureOf(path: string, trust: KeyFileTrust): Promise<string | undefined> {
   try {
+    verifyTrustedLocationSync(path, trust);
     const status = await stat(path, { bigint: true });
     return `${status.dev}:${status.ino}:${status.size}:${status.mtimeNs}:${status.ctimeNs}`;
   } catch {

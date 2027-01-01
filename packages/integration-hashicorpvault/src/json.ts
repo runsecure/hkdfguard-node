@@ -4,6 +4,14 @@ import { SecureBuffer } from './body.js';
 import { VaultJsonError } from './client-errors.js';
 
 const MAX_DEPTH = 64;
+
+/**
+ * The most JSON values one document - one response - is read into. Each costs an object, so a
+ * response at the size limit made of `[0,0,0,...]` would otherwise become tens of millions of them.
+ */
+export const MAX_JSON_VALUES = 1_000_000;
+// What is left of each reader's MAX_JSON_VALUES, for every value read from it, whoever reads it.
+const valuesLeft = new WeakMap<JsonReader, number>();
 const HEX = '0123456789abcdef';
 const SHORT_ESCAPES = new Map<number, string>([[0x22, '\\"'], [0x5c, '\\\\'], [0x0a, '\\n'], [0x0d, '\\r'], [0x09, '\\t'], [0x08, '\\b'], [0x0c, '\\f']]);
 const encoder = new TextEncoder();
@@ -88,8 +96,14 @@ export class JsonValue {
     }
   }
 
-  /** The value `reader` has just read the first token of, leaving the reader at its last token. */
+  /**
+   * The value `reader` has just read the first token of, leaving the reader at its last token.
+   * @throws VaultJsonError more than {@link MAX_JSON_VALUES} values have been read from `reader`
+   */
   static readFrom(reader: JsonReader): JsonValue {
+    const left = valuesLeft.get(reader) ?? MAX_JSON_VALUES;
+    if (left === 0) throw new VaultJsonError(`The JSON holds more than ${MAX_JSON_VALUES} values; it isn't read.`);
+    valuesLeft.set(reader, left - 1);
     switch (reader.token()) {
       case JsonToken.Null:
         return JsonValue.NULL;

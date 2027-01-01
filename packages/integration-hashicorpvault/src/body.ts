@@ -4,7 +4,7 @@ import { STATUS_CODES } from 'node:http';
 import { wipe } from '@runsecure/hkdfguard-abstractions';
 import { VaultRequestError } from './errors.js';
 
-/** The largest refusal the transit key wrapper and the KV secret cache read, in bytes; Vault's are far smaller. */
+/** The largest refusal the KV secret cache and the pipeline writer read, in bytes; Vault's are far smaller. */
 export const MAX_ERROR_BODY_LENGTH = 64 * 1024;
 
 /**
@@ -38,11 +38,21 @@ export class SecureBuffer {
     this.#buffer[this.#length++] = b;
   }
 
-  write(data: Uint8Array | string): void {
-    const bytes = typeof data === 'string' ? Buffer.from(data, 'latin1') : data;
-    this.#reserve(bytes.length);
-    this.#buffer.set(bytes, this.#length);
-    this.#length += bytes.length;
+  /**
+   * Appends `data`: bytes, or a string encoded as `encoding`. A string is encoded straight into this
+   * buffer - never through Buffer.from, which copies one under 4 KiB through Node's shared pool,
+   * where it would stay unzeroed (security review H16).
+   */
+  write(data: Uint8Array | string, encoding: 'latin1' | 'utf8' = 'latin1'): void {
+    if (typeof data === 'string') {
+      const length = Buffer.byteLength(data, encoding);
+      this.#reserve(length);
+      this.#length += this.#buffer.write(data, this.#length, length, encoding);
+      return;
+    }
+    this.#reserve(data.length);
+    this.#buffer.set(data, this.#length);
+    this.#length += data.length;
   }
 
   /** Zeroes what the buffer holds. Safe to call more than once. */
@@ -107,6 +117,35 @@ export function readVaultErrors(body: Uint8Array): string[] | undefined {
   return listed;
 }
 
+/** A KV read's refusal, as {@link readKvRefusal} reads its body. */
+export interface KvReadRefusal {
+  /** The errors Vault listed - or, with none, the warnings it gave - for the message; undefined for a body that isn't Vault's JSON. */
+  readonly errors: string[] | undefined;
+  /** Whether a 404 with this body means nothing is at the path, as opposed to a failure. */
+  readonly notFound: boolean;
+}
+
+/**
+ * The body of a refused KV read: whether it is Vault's answer for "nothing at the path", and what to
+ * say otherwise. Nothing is at the path only when the body is one of Vault's two answers for it:
+ * `{"errors":[]}`, or - a KV version 2 secret whose latest version is deleted - its `data` holding
+ * `metadata` and a null `data`; in neither case with a warning. Every other 404 is a failure: one
+ * naming an error (no such mount), one with a warning (a KV version 2 mount read at a version 1 path
+ * answers 404 with only "Invalid path for a versioned K/V secrets engine"), or one that isn't
+ * Vault's JSON (a proxy's or gateway's page, even JSON such as `{"message":"no route"}`).
+ */
+export function readKvRefusal(body: Uint8Array): KvReadRefusal {
+  const errors = readVaultErrors(body);
+  if (errors === undefined) return { errors, notFound: false };
+  const root = JSON.parse(Buffer.from(body.buffer, body.byteOffset, body.length).toString('utf8')) as Record<string, unknown>;
+  const warnings = Array.isArray(root.warnings) ? root.warnings.map((w: unknown) => (typeof w === 'string' ? w : JSON.stringify(w))) : [];
+  const quiet = (root.warnings === undefined || root.warnings === null || warnings.length === 0) && errors.length === 0;
+  const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+  const deleted = isObject(root.data) && isObject(root.data.metadata) && root.data.data === null;
+  const notFound = quiet && ((Array.isArray(root.errors) && root.errors.length === 0) || (root.errors === undefined && deleted));
+  return { errors: errors.length === 0 && warnings.length > 0 ? warnings : errors, notFound };
+}
+
 /** How much of the errors a refusal lists its message quotes, in UTF-16 code units. */
 export const MAX_QUOTED_ERRORS_LENGTH = 512;
 
@@ -127,7 +166,7 @@ export function quotedErrors(errors: readonly string[], separator: string): stri
 }
 
 /**
- * Vault's answer as the transit key wrapper and the KV secret cache describe it: its status, the
+ * Vault's answer as the KV secret cache and the pipeline writer describe it: its status, the
  * status's name as .NET's HttpStatusCode spells it, and the errors it listed - "400 BadRequest:
  * cipher: message authentication failed".
  */
@@ -139,7 +178,7 @@ export function describeAnswer(status: number, errors: readonly string[] | undef
 
 /**
  * Vault's refusal - `status`, and the `errors` its body listed ({@link readVaultErrors}) - as the
- * {@link VaultRequestError} the transit key wrapper and the KV secret cache report: "Vault answered
+ * {@link VaultRequestError} the KV secret cache and the pipeline writer report: "Vault answered
  * 403 Forbidden: permission denied", after `what` if given ("Couldn't read 'myapp/db': Vault
  * answered ..."). Transient (429, or a 5xx other than 501) as its status says.
  */

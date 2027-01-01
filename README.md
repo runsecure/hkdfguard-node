@@ -1,114 +1,263 @@
 # hkdfguard-node
-HkdfGuard KeyWrapping and Secrets Protection Library for Node JS
+HkdfGuard data and secrets protection for Node.js
 
-The Node.js port of HkdfGuard, written in TypeScript. Span, metric and attribute names, error
-semantics, ciphertext layout and the `enc::v<version>::<base64>` format are identical to the .NET and
-Go ports, so values written by one port are read by the others.
+The Node.js port of HkdfGuard, written in TypeScript: encrypting data at rest, and secrets held in
+memory, under keys a native, platform-backed library protects - TPM2 on Linux, the Secure Enclave
+on macOS, the Platform Crypto Provider (TPM) on Windows. Application code works against a key ring
+to encrypt and decrypt, with versioned keys, AES-256-GCM or ChaCha20-Poly1305, and purpose-scoped
+additional authenticated data (AAD). Span, metric and attribute names, error semantics, ciphertext
+layout and the `enc::v<version>::<base64>` format are identical to the .NET, Java, Python and Go
+ports, so values written by one port are read by the others.
 
-**Documentation:** start with [Getting started](docs/getting-started.md), which takes one Windows PC
-or Apple-silicon Mac from nothing to a TPM- or Secure-Enclave-protected key file. Key setup -
-installing the native package and provisioning, wrapping and retiring KEKs with the `hkdfguard`
-tool - is in the [CLI reference](docs/reference/cli.md). The [docs index](docs/README.md)
-lists every page.
+**Documentation:** start with [Getting started](docs/getting-started.md), which takes one Linux
+host, Windows PC or Apple-silicon Mac from nothing to a TPM- or Secure-Enclave-protected key file.
+[Deliver a DEK from a pipeline to a host](docs/how-to/deliver-a-dek.md) is the production path.
+Key setup - installing the native package and provisioning, wrapping and retiring KEKs with the
+`hkdfguard` tool - is in the [CLI reference](docs/reference/cli.md). What changed in this release
+is in the [release notes](docs/release-notes.md). The [docs index](docs/README.md) lists every page.
+
+## Key concepts
+
+- **On a host, the DEK never enters this process.** A data encryption key (DEK) lives in a key
+  file, wrapped under a key encryption key (KEK) that the native HkdfGuard library holds for a
+  service. The library opens the key file, reveals the DEK into its own protected memory, and does
+  every encrypt and decrypt there (`NativeCryptoProvider`, from `@runsecure/hkdfguard-native`).
+  Node hands it the key file's path, the plaintext and the value, never sees the DEK, and never
+  opens a key file itself: no package that handles key file paths imports `fs`, and a test checks
+  it. A DEK is in JavaScript memory in only two places: a deployment pipeline, which generates it
+  (`PipelineDataProtector`), and a managed ephemeral key (below). No public API accepts a DEK from
+  outside; the test-only hooks shipped in `dist` are no barrier against code already running in the
+  process.
+- **Identified by service name, not a shared master key.** A KEK is identified to the native
+  library by a service name - not by any secret this library holds itself. `buildKeyRing` takes it
+  as `serviceName`, and requires it whenever the ring has a key file or a native ephemeral key.
+- **The native library runs each key's session, under the machine's policy.** A key file's DEK
+  stays in a native session between calls. A background thread re-reads the key file and reveals
+  the DEK again every `refresh_seconds` (60 by default), so a revoked KEK, a removed key file or a
+  tightened policy stops a running process within a few intervals: after `max_refresh_failures`
+  (3) failed refreshes in a row the library wipes the key, and every encrypt and decrypt throws
+  `KeyAccessSuspendedError` until a refresh succeeds, with no restart. An idle session is wiped
+  after `idle_seconds` (900) and reopened by the next call. These settings, and fail-open, are in
+  the native policy's `[session]` table, owned by an administrator; application code can't change
+  or weaken them. The library writes an audit event for each suspension, resumption and failed
+  refresh. `buildKeyRing` opens every key file's session with a throwaway encrypt, so a missing,
+  untrusted or unusable key file fails at startup, not at the first encrypt.
+- **One DEK, one algorithm.** Each key is AES-256-GCM (the default) or ChaCha20-Poly1305, fixed
+  when the ring is built: `algorithm` sets the ring's default, and each key file or ephemeral key
+  can name its own. Values are `enc::v{version}::{base64}` either way, and nothing in a value says
+  which algorithm made it: the key version decides. A key file records no algorithm either, so
+  **every consumer of a key file configures the algorithm that came with it** (the pipeline
+  delivers the two together - see [Deliver a DEK](docs/how-to/deliver-a-dek.md)). A key configured
+  with the wrong algorithm never yields wrong plaintext: every value fails with an
+  `AuthenticationFailedError` that names the key version and the algorithm configured. Opening one
+  key file under both algorithms in one process is refused (`ERR_HKDFGUARD_ALGORITHM_CONFLICT`).
+  ChaCha20-Poly1305 is keyed by a key derived from the DEK exactly as the native library derives
+  it, so a value the pipeline writes decrypts on the host, and in every port.
+- **Versioned keys in a `KeyRing`.** A ring tracks any number of keys by an integer version. The
+  highest version becomes the ring's current version, which every encrypt uses. **Every registered
+  version is trusted for every purpose**: a ring decrypts a value under any version it holds, so
+  remove a version once nothing written under it is still needed.
+- **Three kinds of key, two lifetimes.**
+  - *Key files* exist so the application can **decrypt** what its pipeline wrote. Each deployment
+    gets a fresh random DEK: the pipeline generates it, protects that deployment's configuration
+    with it, and delivers it to the host, where `hkdfguard wrap` turns it into a key file. Nothing
+    is carried forward from a previous deployment, so how often keys rotate is set by how often you
+    deploy. How old a DEK may get is the native policy's `[payloads]` limits (see
+    [Key rotation](#key-rotation)).
+  - *Ephemeral keys* (`ephemeralKeys`, registered at a version above every key file) are what the
+    running process **encrypts** with - caches and other in-process protected values. One is
+    generated at startup and is gone at the next restart, deliberately, and so is everything
+    encrypted under it. **Never persist runtime ciphertext**: after a restart nothing can decrypt
+    it. An ephemeral key is one of two kinds, chosen for the whole ring with `ephemeralKeyStorage`:
+    - *Managed* (`'Managed'`, the default): a random DEK in this process's memory, with no KEK. It
+      works where no native library is installed (`ManagedCryptoProviderFactory`). Unlike a key
+      file's DEK, **it is protected only by the process's memory**.
+    - *Native* (`'Native'`): the native library generates the DEK, wraps it under the service's
+      KEK, and runs a session for it exactly as for a key file. The ring holds only the wrapped
+      payload, in memory, and the DEK never reaches JavaScript. Closing the key (when retention
+      retires it, or the ring is closed) releases its native session at once. **A copy of the
+      payload, from a memory dump say, still opens for as long as the KEK exists**; a service
+      whose keys must not outlive the process at all should use a KEK from the native library's
+      ephemeral provider.
+- **Purpose-scoped protectors.** `ring.createProtector(name)` binds the purpose to every operation
+  as AAD, so a value protected for one purpose can never be decrypted under another, even with the
+  same key.
+- **Built-in telemetry.** The key ring, data protectors, managed crypto provider, protected cache
+  and encrypted configuration emit OpenTelemetry spans and metrics through `@opentelemetry/api`,
+  with an opt-in sensitive-logging mode that records operation metadata, never key, plaintext or
+  ciphertext bytes. The managed provider's source is `HkdfGuard.CryptoProvider.Managed`, with spans
+  `hkdfguard.crypto_provider_managed.encrypt` and `.decrypt`.
+
+## Encryption budget
+
+With random 96-bit nonces, NIST SP 800-38D caps one AES-GCM key at 2^32 encryptions, past which a
+repeated nonce - which breaks both confidentiality and integrity for everything under that key -
+is no longer negligible; the same nonce rule applies to ChaCha20-Poly1305. Decryption never
+consumes any of it. Every key counts its own encryptions and refuses to encrypt - decryption keeps
+working - past 2^31 (`MAX_ENCRYPTIONS_PER_KEY`), with `EncryptionLimitReachedError`. A managed key
+counts in `EncryptionBudget` and warns at 2^28; a native key is counted by the library, which
+writes audit event 1011 at 2^28.
+
+**The count is kept per process, by design.** It is exact for an ephemeral key, which only one
+process ever holds, and when the current ephemeral key reaches its limit the ring rotates early.
+Key files carry what the deployment pipeline encrypted and are meant to be decrypted at runtime;
+every process that loads one starts a fresh count for it. **For encrypt operations, add an
+ephemeral key** (`ephemeralKeys: [2]` beside `keyFiles: { 1: ... }`) so new values are encrypted
+under it. If an application does encrypt values that must outlive the process under a key file,
+bound that key's use by deploying a new key file at a higher version regularly, and set the native
+policy's `encrypt_max_age_seconds` to enforce it.
+
+## Key rotation
+
+| Key | Rotated when | How |
+|---|---|---|
+| DEKs in key files | Every release | The release pipeline generates a fresh DEK, encrypts that release's configuration under it, and delivers it to the host, which wraps it into a new key file deployed at a new version. |
+| Ephemeral keys | Every 24 hours by default, on every restart, and early when the current one can no longer encrypt | The ring generates a new one and adds it as the next version, so every later encrypt uses it. |
+
+A rotation keeps the key it replaced for a **retention** period (24 hours by default), so values
+encrypted just before it still decrypt. When the retention runs out the key is retired, closing it,
+and anything still encrypted under it fails with `KeyNotFoundError`. That happens on time, whether
+or not a rotation comes then. Set
+`ephemeralKeyRotationHours` (1-596; the JSON `EphemeralKeyRotationHours`),
+`ephemeralKeyRetentionMinutes` (the JSON `EphemeralKeyRetentionHours`) or
+`disableEphemeralKeyRotation`. Key files are never retired, and a ring of key files only never
+rotates.
+
+**Early rotation.** When an encrypt under the current version fails with
+`EncryptionLimitReachedError` and that version is an ephemeral key - its budget is spent, or a
+native key has reached the policy's `encrypt_max_age_seconds` - the ring starts a rotation in the
+background. The failing call still throws; a caller that retries after a short delay finds the new
+key current. Early rotations start at most once a minute, and happen even with
+`disableEphemeralKeyRotation`.
+
+`ProtectedCache` re-encrypts every value under the new key each time the ring rotates, while the
+old key still decrypts, so values outlive the retirement of the key they were stored under. The
+ring tells it through `KeyRing.addRotationCallback`. The remote secret caches fetch a secret again
+once its key is retired.
+
+**How old a DEK may get is the native policy's.** Every wrapped DEK records, authenticated, when it
+was created. The policy's `[payloads]` table limits its age, for key files and native ephemeral
+keys alike:
+
+```toml
+[payloads]
+encrypt_max_age_seconds = 7776000    # 90 days: past it, encrypt throws EncryptionLimitReachedError; decrypt still works
+max_age_seconds = 63072000           # 2 years: past it, the key can't be used at all
+```
+
+Neither is set by default. Node has no age setting of its own: a key file's write time stopped
+meaning its DEK's age once `hkdfguard rewrap` could rewrite a file without changing its DEK. When a
+limit stops a key, `NativeCryptoProvider` logs it once per key (give `NativeCryptoProviderFactory`
+a logger); the library writes audit event 2014.
+
+What this means in practice:
+
+- **Release regularly.** A DEK lives exactly as long as its release. If a release stays in
+  production for a long time, schedule a redeployment to rotate its key.
+- **Rotate by adding a version.** A key file replaced in place takes effect at the library's next
+  refresh, and values the old DEK wrote then fail to decrypt. **Replace a version's key file only
+  in the same deployment that replaces every value under that version.**
+- **Set the rotation interval below `encrypt_max_age_seconds`** with native ephemeral keys, so
+  early rotation stays the exception, and the retention below `max_age_seconds`. Managed ephemeral
+  keys have no age limit; rotation bounds them.
+- **Keep `max_wrapped_sessions` above the process's total.** Each native ephemeral key the rings
+  in a process hold is one wrapped-key session, at most `retention / interval` (rounded up) `+ 2`
+  per ring while a rotation creates its key (3 with the defaults), and the policy's `[session] max_wrapped_sessions` (16 by default) caps them. Past it, creating a key
+  fails with a message naming `max_wrapped_sessions`. Key files have a limit of their own,
+  `max_sessions` (8 by default), per process and caller identity.
+- **Expect the cache to be empty after a restart.** Treat values cached under an ephemeral key as
+  rebuildable.
 
 ## Packages
 
-Each package is published separately. Implementations depend only on the abstractions, never on each
-other, so the key wrapper, the cipher and the cache can each be swapped for another implementation.
-(The AWS KMS, Azure Key Vault, Google Cloud KMS and HashiCorp Vault transit key wrappers, the
-`cache` package's `FilePerSecretCache` and `cache-jsonsecretsfile`, use `securefile`, a helper that
-implements no interface; the `pipeline-*` writers use `pipeline`, which uses `cache` only for
+Each package is published separately. Implementations depend only on the abstractions, never on
+each other, so the crypto provider and the cache can each be swapped for another implementation.
+(`FilePerSecretCache` and `cache-jsonsecretsfile` use `securefile`, a helper that implements no
+interface; the `pipeline-*` writers use `pipeline`, which uses `cache` only for
 `FilePerSecretCache`'s file-name rule.)
 
 | Package | Port of | What it is |
 |---|---|---|
 | `@runsecure/hkdfguard-diagnostics` | HkdfGuard.Diagnostics | OpenTelemetry names and helpers, sensitive-logging flags, logging (any console-shaped logger) |
-| `@runsecure/hkdfguard-abstractions` | HkdfGuard.Abstractions | Interfaces (`KeyWrapper`, `CryptoProviderFactory`, `KeyRing`, `ProtectedCache`, `PipelineDataProtector`, `SecretPipelineWriter`, ...), shared rules and errors |
-| `@runsecure/hkdfguard-keywrapping-native-v1` | HkdfGuard.KeyWrapping.V1 | `KeyWrapper` over the OS's native KMS library (TPM2, Secure Enclave, Platform Crypto Provider) |
-| `@runsecure/hkdfguard-keywrapping-awskms` | HkdfGuard.KeyWrapping.AwsKms | `KeyWrapper` over one symmetric AWS KMS key, through the AWS SDK for JavaScript v3 (`KMSClient`) |
-| `@runsecure/hkdfguard-keywrapping-azurekeyvault` | HkdfGuard.KeyWrapping.AzureKeyVault | `KeyWrapper` over an RSA wrapping key and an EC P-256 signing key in Azure Key Vault, through `@azure/keyvault-keys` |
-| `@runsecure/hkdfguard-keywrapping-googlekms` | HkdfGuard.KeyWrapping.GoogleKms | `KeyWrapper` over one symmetric Google Cloud KMS key, through `@google-cloud/kms` (`KeyManagementServiceClient`) |
-| `@runsecure/hkdfguard-integration-hashicorpvault` | HkdfGuard.Integration.HashiCorpVault | `VaultClient`, a vault-client-go port with tokens held only protected by the key ring; and what the Vault key wrapper and cache share - `VaultTlsOptions` (PEM, or PKCS#12 key stores whose passwords the key ring protects), the token sources, retries and address checks |
-| `@runsecure/hkdfguard-keywrapping-hashicorpvault` | HkdfGuard.KeyWrapping.HashiCorpVault | `KeyWrapper` over one key in a HashiCorp Vault transit secrets engine, through Node's own HTTP client |
-| `@runsecure/hkdfguard-securefile` | HkdfGuard.SecureFile | `readTrustedKeyFile`: the native library's key-file checks in TypeScript, for key wrappers with no native library to read through; `readTrustedFile`, `readTrustedFileSync` and `readTrustedFileWith`: the same location checks for any other file (secret files, certificates), with only a caller-chosen size limit, read at most one byte past it. On Linux and macOS each path's access control list is checked as well as its permission bits, through the package's own add-on, compiled at install on every platform |
-| `@runsecure/hkdfguard-cryptoprovider-aesgcm256` | HkdfGuard.CryptoProvider.AesGcm256 | The AES-256-GCM `CryptoProviderFactory` and `PipelineDataProtector` (whose `writeDek` writes its key to the wrap tool's stdin from a buffer zeroed once written) |
+| `@runsecure/hkdfguard-abstractions` | HkdfGuard.Abstractions | Interfaces (`CryptoProvider`, `CryptoProviderFactory`, `KeyRing`, `ProtectedCache`, `PipelineDataProtector`, `SecretPipelineWriter`, ...), `AeadAlgorithm`, `EphemeralKeyStorage`, shared rules and errors |
+| `@runsecure/hkdfguard-native-interop` | HkdfGuard.Native.Interop | Loads the OS's native HkdfGuard library (TPM2, Secure Enclave, Platform Crypto Provider), with its load protections, and binds its C API: `HkdfGuardNative`, `Status`, `NativeCapabilities`, `hardenProcess`, `NativeSessionMemory`, `allowMacUserInstall` |
+| `@runsecure/hkdfguard-native` | HkdfGuard.Native | `NativeCryptoProviderFactory` (key files and native ephemeral keys, the DEK held in the native library), `NativeCryptoProvider`, `NativeSecretSource` (passwords from `hkdfguard protect` files, Linux) and `NativeKeyError` |
+| `@runsecure/hkdfguard-cryptoprovider-managed` | HkdfGuard.CryptoProvider.Managed | In-memory keys: `ManagedCryptoProviderFactory` for managed ephemeral keys, and the pipeline's `PipelineDataProtector` (whose `writeDek` writes its key to `hkdfguard wrap` or `seal-dek` from a buffer zeroed once written), each AES-256-GCM or ChaCha20-Poly1305 |
+| `@runsecure/hkdfguard-cryptoprovider-pipelineagent` | (Node, Python and Go only) | `PipelineAgent`: a pipeline's secrets encrypted by the native `hkdfguard-pipeline` agent, so the DEK never enters Node. Linux only |
 | `@runsecure/hkdfguard-dek` | HkdfGuard.DataEncryptionKey, HkdfGuard.Options | Key rings with rotation, data protectors, the stored format, `buildKeyRing`, and options read from an `appsettings.json` section |
-| `@runsecure/hkdfguard-cache` | HkdfGuard.Cache | Protected caches, pull-through `CacheSource`s and collections; `FilePerSecretCache` over a trusted local folder of one already-encrypted file per secret, each read through `readTrustedFile` on its first lookup and cached still encrypted; `RemoteSecretCache`, `SecretValueSink`, `SecretJsonBody` for caches over a secret store. Depends on `securefile` |
-| `@runsecure/hkdfguard-cache-jsonsecretsfile` | HkdfGuard.Cache.JsonSecretsFile | `JsonSecretsFileReadOnlyCache` over one trusted JSON file holding every secret, as a pipeline's `writeJsonSecrets` writes it: a single object mapping each secret's name to its already-encrypted value. The whole file is read through `readTrustedFile` on the first lookup, every value authenticated under its name (any failure refuses the whole file until it changes, or for 30 seconds), and the values kept still encrypted; names match ignoring ASCII case and follow `FilePerSecretCache`'s name rule. Depends on `cache` and `securefile` |
+| `@runsecure/hkdfguard-securefile` | HkdfGuard.SecureFile | `readTrustedFile`, `readTrustedFileSync` and `readTrustedFileWith`: the native library's location checks, for files that aren't key files (secret files, certificates), with a caller-chosen size limit, read at most one byte past it. On Linux and macOS each path's access control list is checked as well as its permission bits, through the package's own add-on |
+| `@runsecure/hkdfguard-cache` | HkdfGuard.Cache | Protected caches, pull-through `CacheSource`s and collections; `FilePerSecretCache` over a trusted local folder of one already-encrypted file per secret; `RemoteSecretCache`, `SecretValueSink`, `SecretJsonBody` for caches over a secret store. Depends on `securefile` |
+| `@runsecure/hkdfguard-cache-jsonsecretsfile` | HkdfGuard.Cache.JsonSecretsFile | `JsonSecretsFileReadOnlyCache` over one trusted JSON file holding every secret, as a pipeline's `writeJsonSecrets` writes it. Depends on `cache` and `securefile` |
 | `@runsecure/hkdfguard-cache-awssecretsmanager` | HkdfGuard.Cache.AwsSecretsManager | `AwsSecretsManagerSecretCache` over AWS Secrets Manager, through the application's `SecretsManagerClient` |
 | `@runsecure/hkdfguard-cache-azurekeyvault` | HkdfGuard.Cache.AzureKeyVault | `AzureKeyVaultSecretCache` over Azure Key Vault secrets, through `@azure/keyvault-secrets` |
 | `@runsecure/hkdfguard-cache-googlesecretmanager` | HkdfGuard.Cache.GoogleSecretManager | `GoogleSecretManagerSecretCache` over Google Cloud Secret Manager, through a `SecretManagerServiceClient` |
 | `@runsecure/hkdfguard-cache-hashicorpvault` | HkdfGuard.Cache.HashiCorpVault | `HashiCorpVaultSecretCache` over HashiCorp Vault's KV secrets engine, through Node's own HTTP client |
-| `@runsecure/hkdfguard-pipeline` | HkdfGuard.Pipeline | `SecretPipelineWriter`, the shared base of the secret stores' pipeline writers: a fixed list of secret names (`name` or `name#key`) and a `PipelineDataProtector`; each secret read once however many of its keys are listed, every value encrypted at once bound to its file name (`/` and `#` become `__`), only the ciphertext kept, and written as one file per secret - the layout `FilePerSecretCache` reads - or as one JSON file of them all (`writeJsonSecrets`), the file `JsonSecretsFileReadOnlyCache` reads; each also to a stream (`writeProtectedSecretFilesTo`, a PAX tar archive of the files; `writeJsonSecretsTo`, the JSON) for a remote command's stdin, such as `ssh -T host sudo -n tar -x ...`. No key ring; a value that isn't UTF-8 text is refused. `PinnedBody` reads a response body into a buffer of the library's own. Depends on `cache` (for `FilePerSecretCache`'s file-name rule), never on the runtime caches |
-| `@runsecure/hkdfguard-pipeline-hashicorpvault` | HkdfGuard.Pipeline.HashiCorpVault | `HashiCorpVaultSecretPipelineWriter` over one HashiCorp Vault KV engine, version 1 or 2 (`path` or `path#key`, a name without a key reading `defaultKey`), the token from a `VaultTokenSource` in a buffer zeroed after each read, through Node's own HTTP client |
-| `@runsecure/hkdfguard-pipeline-awssecretsmanager` | HkdfGuard.Pipeline.AwsSecretsManager | `AwsSecretsManagerSecretPipelineWriter` over AWS Secrets Manager (`name` for the whole SecretString, `name#key` for a member of a key/value secret), through the caller's `SecretsManagerClient` or one of its own (`create`); a middleware on each `GetSecretValueCommand` takes the body before the SDK parses it and hands the SDK `{}`; a SecretBinary is refused |
-| `@runsecure/hkdfguard-pipeline-azurekeyvault` | HkdfGuard.Pipeline.AzureKeyVault | `AzureKeyVaultSecretPipelineWriter` over one Azure Key Vault (`name` or `name#key` for a member of a JSON object value), through its own `SecretClient` whose per-retry policy takes the body before the SDK parses it; any `TokenCredential` - Workload Identity on AKS |
-| `@runsecure/hkdfguard-pipeline-googlesecretmanager` | HkdfGuard.Pipeline.GoogleSecretManager | `GoogleSecretManagerSecretPipelineWriter` over one Google Cloud project's Secret Manager (`id` or `id#key`), the latest version read on the client's gRPC stub with the writer's own deserializer; each payload checked against its CRC32C and the secret it names, and zeroed, as is gRPC's received message; `create` for a client of its own (Application Default Credentials - Workload Identity on GKE) |
+| `@runsecure/hkdfguard-integration-hashicorpvault` | HkdfGuard.Integration.HashiCorpVault | `VaultClient`, a vault-client-go port with tokens held only protected by the key ring; and what the Vault cache and pipeline writer share - `VaultTlsOptions`, the token sources, retries and address checks |
+| `@runsecure/hkdfguard-pipeline` | HkdfGuard.Pipeline | `SecretPipelineWriter`, the shared base of the secret stores' pipeline writers: a fixed list of secret names (`name` or `name#key`) and a `PipelineDataProtector`; every value encrypted bound to its file name, and written as one file per secret (`FilePerSecretCache`'s layout) or one JSON file, or streamed to a remote command. See [Name the secrets](docs/how-to/deliver-a-dek.md#name-the-secrets) |
+| `@runsecure/hkdfguard-pipeline-awssecretsmanager` | HkdfGuard.Pipeline.AwsSecretsManager | `AwsSecretsManagerSecretPipelineWriter` over AWS Secrets Manager |
+| `@runsecure/hkdfguard-pipeline-azurekeyvault` | HkdfGuard.Pipeline.AzureKeyVault | `AzureKeyVaultSecretPipelineWriter` over one Azure Key Vault; any `TokenCredential` - Workload Identity on AKS |
+| `@runsecure/hkdfguard-pipeline-googlesecretmanager` | HkdfGuard.Pipeline.GoogleSecretManager | `GoogleSecretManagerSecretPipelineWriter` over one Google Cloud project's Secret Manager, each payload checked against its CRC32C |
+| `@runsecure/hkdfguard-pipeline-hashicorpvault` | HkdfGuard.Pipeline.HashiCorpVault | `HashiCorpVaultSecretPipelineWriter` over one HashiCorp Vault KV engine, version 1 or 2 |
 | `@runsecure/hkdfguard-encryptedconfig` | HkdfGuard.EncryptedConfiguration | Reads pipeline-encrypted secrets from any configuration source (`envLookup`, `flattenJson`, `mapLookup`) |
-| `@runsecure/hkdfguard-integration-configurationresolver` | HkdfGuard.Integration.ConfigurationResolver, with the parts of ConfigurationResolver it uses | Resolves `${name}` templates from the protected caches: `ProtectedCacheValueProvider` over any cache, and `ResolvingProtectedCacheCollection`, which resolves the templates its sources hold and caches each result encrypted |
-| `@runsecure/hkdfguard-options-certificate` | HkdfGuard.Options.Certificate | `CertificateOptions` (Windows store, macOS keychain, Linux OpenSSL provider, or a password-protected PKCS#12/PEM file), its validator and `CertificateOptionsLoader`: a `LoadedCertificate` that signs and decrypts through the store - whose key is never exported - and serves TLS from a file or provider key, every file read through `readTrustedFile`. Its own N-API add-on on Windows and macOS. Depends on `securefile` |
+| `@runsecure/hkdfguard-integration-configurationresolver` | HkdfGuard.Integration.ConfigurationResolver | Resolves `${name}` templates from the protected caches |
+| `@runsecure/hkdfguard-options-certificate` | HkdfGuard.Options.Certificate | `CertificateOptions` (Windows store, macOS keychain, Linux OpenSSL provider, or a password-protected PKCS#12/PEM file) and `CertificateOptionsLoader`. Its own N-API add-on on Windows and macOS. Depends on `securefile` |
+
+0.9.4 removed `@runsecure/hkdfguard-keywrapping-awskms`, `-azurekeyvault`, `-googlekms` and
+`-hashicorpvault`, and renamed `@runsecure/hkdfguard-keywrapping-native-v1` to
+`@runsecure/hkdfguard-native-interop` and `@runsecure/hkdfguard-cryptoprovider-aesgcm256` to
+`@runsecure/hkdfguard-cryptoprovider-managed`. See the [release notes](docs/release-notes.md).
+
+## Building a ring
 
 ```ts
-import { NativeKeyWrapperV1 } from '@runsecure/hkdfguard-keywrapping-native-v1';
-import { AesGcmCryptoProviderFactory } from '@runsecure/hkdfguard-cryptoprovider-aesgcm256';
+import { AeadAlgorithm } from '@runsecure/hkdfguard-abstractions';
 import { buildKeyRing } from '@runsecure/hkdfguard-dek';
+import { NativeCryptoProviderFactory } from '@runsecure/hkdfguard-native';
 
 const ring = await buildKeyRing({
-  keyWrapper: NativeKeyWrapperV1.create('com.example.orders'), // the KEK: swap for another KeyWrapper
-  cryptoProviderFactory: new AesGcmCryptoProviderFactory(),     // the cipher: swap for another factory
-  keyRefreshInterval: 60,
-  keyFiles: { 1: '/etc/app/key.v1' },
+  serviceName: 'com.company.orders',                          // names the KEK to the native library
+  cryptoProviderFactory: new NativeCryptoProviderFactory(),
+  keyFiles: {
+    1: '/etc/hkdfguard/keys/com.company.orders/v1.key',         // AES-256-GCM, the ring's default
+    2: { path: '/etc/hkdfguard/keys/com.company.orders/v2.key', algorithm: AeadAlgorithm.ChaCha20Poly1305 },
+  },
+  ephemeralKeys: [100],                                       // what this process encrypts with
 });
 const protector = ring.createProtector('orders');
 ```
 
-The same settings can come from the `HkdfGuard` section of an `appsettings.json` shared with the .NET
-port, and pipeline-encrypted secrets from that file can be read back:
+`buildKeyRing` opens each key file in the native library straight away, resolving relative paths
+against the working directory, and refuses the same key file at two versions. On Linux, key files
+must sit beneath a folder the native policy lists in `[key_files] roots` (by default
+`/etc/hkdfguard/keys` and `/var/lib/hkdfguard/keys`), and on macOS and Windows beneath its key file
+roots; anywhere else fails with `KeyFileRefusedError` (`EACCES`, status -40, `FileOutsideRoots`).
+`ephemeralKeyStorage: 'Native'` makes the ephemeral keys native. Where no native library is
+installed (a pipeline, a test), `ManagedCryptoProviderFactory` creates managed ephemeral keys but
+can't open key files.
+
+The same settings can come from the `HkdfGuard` section of an `appsettings.json` shared with the
+.NET port - the `KeyFiles` entry a pipeline emits is `{ "Version", "Path", "Algorithm" }` - and
+pipeline-encrypted secrets from that file can be read back. Names match ignoring ASCII case, as
+.NET's do; unlike .NET's binder, a name the section doesn't have is an error, not ignored, since a
+typo would otherwise leave a default in place of what was meant:
 
 ```ts
-import { keyRingConfigFromOptions, keyRingOptionsFromJson } from '@runsecure/hkdfguard-dek';
+import { readFileSync } from 'node:fs';
+import { buildKeyRing, keyRingConfigFromOptions, keyRingOptionsFromJson } from '@runsecure/hkdfguard-dek';
 import { EncryptedConfigurationReader, flattenJson, mapLookup } from '@runsecure/hkdfguard-encryptedconfig';
+import { NativeCryptoProviderFactory } from '@runsecure/hkdfguard-native';
 
 const appsettings = readFileSync('appsettings.json', 'utf8');
-const ring = await buildKeyRing(keyRingConfigFromOptions(keyRingOptionsFromJson(appsettings), wrapper, factory));
+const ring = await buildKeyRing(keyRingConfigFromOptions(keyRingOptionsFromJson(appsettings), new NativeCryptoProviderFactory()));
 const secrets = new EncryptedConfigurationReader(ring, mapLookup(flattenJson(appsettings)));
 const n = await secrets.decrypt('ConnectionStrings:Admin', buffer);
 ```
 
-## Encryption budget
-
-With random 96-bit nonces, AES-GCM is safe for about 2^32 encryptions under one key (NIST
-SP 800-38D). Each crypto provider counts the encryptions under its key, warns at 2^28, and
-refuses to encrypt past 2^31 (`MAX_ENCRYPTIONS_PER_KEY`). Decryption is never limited.
-
-That count is kept per process, by design. It is exact for the key an application should encrypt
-with at runtime: an ephemeral key, generated at startup and held only in that process's memory, so
-no other process or restart ever adds to its use. Key files are different. They carry what the
-deployment pipeline encrypted and are meant to be decrypted at runtime; every process that loads a
-key file, and every restart, starts a fresh count for it.
-
-**For encrypt operations, add an ephemeral key** at a version above every key file
-(`ephemeralKeys: [2]` beside `keyFiles: { 1: ... }`). New values are then encrypted under it, while the pipeline's values still decrypt
-under their key files. A value encrypted under an ephemeral key can't be decrypted once the process
-exits, which suits caches and other in-process data; never persist it.
-
-If an application does encrypt values that must outlive the process under a key file, its
-encryptions under that file are not counted together across instances and restarts. Bound them by
-deploying a new key file at a higher version regularly. `keyFileMaxAgeDays` (365 days by default) enforces this: a
-current key file stops encrypting at that age, and decryption under it never stops. The age is the
-file's modification time, not the key's: a deployment that rewrites the file without keeping its
-timestamp (a plain `cp`, an image build) starts the count again, so one that does so more often
-than the limit never reaches it. Copy key files with their timestamps kept (`cp -p`, `rsync -t`).
-The AWS KMS, Azure Key Vault, Google Cloud KMS and Vault transit key wrappers read that time through
-the same open file they check and read the key from, so it can't be the time of a file put at the
-path afterwards (a custom key wrapper does the same by implementing `readKeyFileWithModified`). The
-native key wrapper's library returns only the key, so for it the time is the path's own.
-
 ## The native add-on
 
-`@runsecure/hkdfguard-keywrapping-native-v1` calls the native KMS library through its own small C
-add-on, `native/hkdfguard_native.c`, compiled by node-gyp when the package is installed - so
-installing it needs Python 3 and a C compiler (Visual Studio Build Tools on Windows). On Windows it
+`@runsecure/hkdfguard-native-interop` calls the native library through its own small C add-on,
+`native/hkdfguard_native.c`, compiled by node-gyp when the package is installed - so installing it
+needs Python 3 and a C compiler (Visual Studio Build Tools on Windows). On Windows it
 is linked with `/DEPENDENTLOADFLAG:0x800`, so the DLLs it imports - `wintrust`, `crypt32` and
 `version` among them, none a KnownDLL - resolve from System32 only: Node loads an add-on with
 `LOAD_WITH_ALTERED_SEARCH_PATH`, which would otherwise search its own folder first, letting a
@@ -132,76 +281,145 @@ where `dlopen` will. Those come from `/proc/self/environ`; if the process can't 
 isn't mounted, or the process made itself non-dumpable before first using the library), the load is
 refused, because the current environment may no longer show what the linker read at startup.
 `LD_PROFILE` and `LD_DYNAMIC_WEAK`, which change how symbols are bound and
-have no production use, refuse the load. After loading, each object `LD_PRELOAD` named without a
+have no production use, refuse the load. The Node.js executable's own `DT_RPATH`, which the linker
+searches for every library's dependencies, must also name only folders that pass the ownership
+checks (`$ORIGIN` is expanded; an empty or relative entry, or another token, is refused). It is
+ignored, as the linker ignores it, when the executable has a `DT_RUNPATH`. After loading, each object `LD_PRELOAD` named without a
 path must have been found in a trusted location. The Linux library is not
 content-pinned: the loader enforces where it and its dependencies come from, not what they contain,
 so verifying the packages when you install them is a required production step, not an optional
 one. Check the downloaded package's build-provenance attestation
-(`gh attestation verify <file> --repo <the native repository>`) before installing it, and the
+(`gh attestation verify <file> --repo <the native repository> --signer-workflow <the native repository>/.github/workflows/release.yml --source-ref refs/heads/main`,
+or `--source-ref refs/tags/v0.9.4` for 0.9.4, which was released from its tag) before installing it, and the
 installed files against the package manager's checksums (`dpkg --verify hkdfguard libhkdfguard1`,
 or `rpm -V` on an RPM distribution) after, and again whenever the host's integrity is in question;
 both print nothing when every file matches. See
-[Getting started](docs/getting-started.md#1-install-the-native-package). On macOS, any `DYLD_LIBRARY_PATH`,
-`DYLD_FALLBACK_LIBRARY_PATH` or `DYLD_FALLBACK_FRAMEWORK_PATH` refuses the load, as dyld would
-look in them for the library's dependencies as well as for the library.
+[Getting started](docs/getting-started.md#1-install-the-native-package). On macOS, any `DYLD_*` variable but the
+`DYLD_PRINT_*` diagnostics refuses the load, as dyld would look in a search path for the library's
+dependencies as well as for the library. Every dependency the library names must be an absolute
+path in dyld's shared cache, and after loading, the image dyld mapped must name the same version
+and dependencies as the verified file, each of them loaded under its own name.
 
 What the loader verifies is what the library links against - its import table and dependency
 closure - and what was actually loaded for it. A library the native library itself loads later, by
 name (`LoadLibraryExW` on Windows, `dlopen` on Linux, such as a TPM transport module), is found by
 the operating system's own search, which these checks can't see in advance. So each native release
 must keep those loads to trusted locations: on Windows, `HkdfGuard.dll` linked with
-`/DEPENDENTLOADFLAG:0x800` (System32 only), as this package's add-on is (the 0.9.2 DLL isn't yet,
-though it is built with Control Flow Guard; its runtime loads are the C runtime's, of system DLLs); on Linux, its transport modules from root's
-library directories.
+`/DEPENDENTLOADFLAG:0x800` (System32 only), as this package's add-on is; on Linux, its transport
+modules from root's library directories.
 On macOS the per-user install, `~/.hkdfguard/v1`, is loaded only when there is no system-wide one
 and the application has called `allowMacUserInstall()` before first using the library: it is
 verified by its path and then loaded by it, in a folder the user can write, so another process of
 the same user could swap in a library of its own between the two. It is for developer machines;
 production installs system-wide. Its location is found from the account database (the add-on's
-`getpwuid_r`), never `$HOME`, and the library must be at least version 0.9.2 - its `LC_ID_DYLIB` current version,
+`getpwuid_r`), never `$HOME`, and the library must be at least version 0.9.4 - its `LC_ID_DYLIB` current version,
 covered by the signature - so an older signed release can't be planted in its place. On Windows
-the same 0.9.2 floor applies to `HkdfGuard.dll`'s signed version resource, and a DLL with none is
-refused. On Linux the library carries no version that can be read before it is loaded, so the
-loader asks the package manager that owns the file (`dpkg-query`, else `rpm`, run from `/usr/bin`
-with an empty environment): the package must be 0.9.2 or later, and a library no installed package
-owns - one copied into place, or in an image whose package database was removed - is refused.
+the same 0.9.4 floor applies to `HkdfGuard.dll`'s signed version resource, and a DLL with none is
+refused. On Linux the library states its version in an ELF note from 0.9.5 on, which the loader reads
+from the file, however it was installed: by a package, from the container overlay image or from the
+tarball. 0.9.4 has no note, so the loader asks the package manager that owns the file (`dpkg-query`,
+else `rpm`, run from `/usr/bin` with an environment of its own). A library with neither a note nor an
+installed package that owns it is refused, and so is one without a note whose package is recorded as
+0.9.5 or later, since it can't be that package's file. A
+library that reports 0.9.4 but lacks the encrypt and decrypt functions is told apart by its exports:
+`HkdfGuardNative.capabilities` says what the installed library supports, and a call into a missing
+group fails with `UnsupportedPlatformError` without calling native code.
 
 Certificate revocation: on Windows, once the signature and its pins have passed, the loader asks
 WinVerifyTrust once more, now checking revocation across the signing chain and allowed to fetch
 revocation data over the network. It refuses the library only when a certificate is definitely
 revoked; if revocation can't be determined (offline, no data), it loads. A host whose network
 silently drops traffic, rather than refusing it, may stall once, on the first load, until that
-lookup times out. On macOS revocation isn't checked: the defences are the Developer ID and Team ID
-pins, the admin-only system install, and the minimum library version. A compromised signing
-identity is answered by a new release and a raised minimum version.
+lookup times out. On macOS, once the signature and its requirement have passed, the loader checks
+the signature again with `kSecCSEnforceRevocationChecks`, asking Apple's servers about the signing
+certificates and the notarization. It refuses the library only when macOS reports one definitely
+revoked (`errSecCertificateRevoked`, `errSecCSRevokedNotarization` or `CSSMERR_TP_CERT_REVOKED`);
+any other result, such as servers it can't reach, lets the load continue, as on Windows. The
+minimum library version still answers an older release signed before an identity was revoked.
 
-KMS calls run on libuv's thread pool, so a TPM operation never blocks the event loop.
+On macOS the loader also reads each path component's extended ACL, which `ls -l`'s mode bits don't
+show. An allow entry that gives anyone but the install's owners a write-type right (write, append,
+delete, delete a child, write attributes, write the ACL, change the owner, or the generic write or
+all rights, which `ls -le` doesn't show) refuses the load, as
+the same grant in the mode bits would; administrators may hold one only on the system directories
+above an install. Deny entries, read-only grants and inherit-only entries don't count. Remove an
+entry with `chmod -a`.
+
+**Which calls block.** Opening a key file, generating a native ephemeral key and releasing one run
+on libuv's thread pool, so a TPM operation there never blocks the event loop. Encrypt and decrypt
+are synchronous, as every protector and cache API is: one that has to reopen a session (after
+`idle_seconds`, or once the key file changed) does a TPM operation, tens to hundreds of
+milliseconds, on the calling thread. Keep the policy's `idle_seconds` above the application's quiet
+periods.
 
 The Windows library is `%ProgramFiles%\HkdfGuard\v1\HkdfGuard.dll`, beside the `hkdfguard.exe`
 tool; on Linux the tool is `/usr/bin/hkdfguard`. Every platform's library returns the same status
-codes, number for number (`Status` in `packages/keywrapping-native-v1/src/status.ts`): a failed
-call throws `StatusError`, whose message says what its status means - adding, on each platform,
-what to do about it there.
+codes, number for number (`Status` in `packages/native-interop/src/status.ts`), and each
+description says, on each platform, what to do about it there.
 
-**Key files are read through the native library.** `NativeKeyWrapperV1.readKeyFile`, which
-`buildKeyRing` uses for every key file, reads the file with the
-library's `hkdfguard_open_file`. It returns the bytes still wrapped and never touches a KEK, but
-first refuses a file that is missing, unreadable, the wrong size, not a wrapped DEK, or that holds
-what looks like an unwrapped key (32 raw bytes, optionally followed by one line ending (LF or
-CRLF), or their hex or base64: treat that as a key exposure) - and one whose path isn't trusted: a link, junction or other reparse point, an 8.3 short
-name, a network, mapped or SUBST drive, or a file or folder another account could write or replace.
-A refusal throws `KeyFileRefusedError`, with `status` and an fs-style `code`: `ENOENT`, `EACCES`
-(unreadable or untrusted), `ERR_HKDFGUARD_INVALID_KEY_FILE` (size or contents),
-`ERR_HKDFGUARD_INVALID_ARGUMENT` (status -1: a path the library rejects as an argument) or `EIO`. Every key
-wrapper must implement `readKeyFile`: there is no fallback that reads key files with Node's own file
-I/O, because whoever can replace a key file chooses the key new data is encrypted under, and only
-the wrapper can say which files it trusts.
+**Key files are opened only by the native library.** A key file is refused, when `buildKeyRing`
+opens it, if it is missing, unreadable, the wrong size, not a wrapped DEK, written by a build before
+0.9.4 (status -35: wrap it again), or holds what looks like an unwrapped key (32 raw bytes,
+optionally followed by one line ending, or their hex or base64: treat that as a key exposure) - and
+if its path isn't trusted (a link, junction or other reparse point, an 8.3 short name, a network,
+mapped or SUBST drive, or a file or folder another account could write or replace), or isn't
+beneath a key file root. A refusal throws `KeyFileRefusedError`, with `status` and an fs-style
+`code`: `ENOENT`, `EACCES` (unreadable, untrusted or outside the roots),
+`ERR_HKDFGUARD_INVALID_KEY_FILE` (size or contents) or `EIO`. The same status during a later call
+(the library's refresh found the file changed) throws `NativeKeyError` with the
+`KeyFileRefusedError` as its `cause`. There is no fallback that reads key files with Node's own
+file I/O: whoever can replace a key file chooses the key new data is encrypted under.
+
+### Locked session memory on Windows
+
+The Windows native library locks each session's keys into RAM with `VirtualLock`: 28 KiB a
+session, plus 4 KiB once per process. Windows bounds what a process may lock by its minimum working
+set, which starts at 200 KiB - about six sessions - and the library never raises it. Under the
+default `SessionRequireLockedMemory` of 1, the session past what fits fails with
+`Status.memoryProtectionFailed` (-118). Call `NativeSessionMemory.reserve` once, early in startup,
+before the first key ring is built:
+
+```ts
+import { NativeSessionMemory } from '@runsecure/hkdfguard-native-interop';
+
+NativeSessionMemory.reserve(8 + 2);   // SessionMaxSessions, plus the native ephemeral keys held at once
+```
+
+Count every session the process holds at once:
+
+- each key file, once per identity that uses it, up to the policy's `SessionMaxSessions` (8 by
+  default, at most 64). Rings over the same key file share its session, and the session outlives
+  the ring until it has gone unused for `SessionIdleSeconds` (15 minutes by default), so count a
+  key file a ring used recently as well as one in use.
+- each native ephemeral key held (`ephemeralKeyStorage: 'Native'`), up to
+  `SessionMaxWrappedSessions` (16 by default, at most 256). Its session ends when its ring closes.
+  Managed ephemeral keys lock nothing.
+
+Sizing for the policy's limits (`8 + 16` by default) covers anything the library will open. Add
+room for anything else the process locks. Each call adds to what earlier calls reserved, so call it
+once. A process that holds no more than two or three keys at once doesn't need it.
+
+It raises the maximum working set and then the minimum, keeping each limit hard or soft as it was
+(soft by default: Windows doesn't hold the process to it, and only locked pages are guaranteed to
+stay in RAM). It needs the "Increase a process working set" right
+(`SeIncreaseWorkingSetPrivilege`), which Windows grants to Users by default; if Windows refuses, it
+throws `WorkingSetError` (with Windows' error code as `windowsError`) and changes nothing. A count
+that isn't a whole number from 1 to 320 throws `InvalidArgumentError`.
+`NativeSessionMemory.bytesFor(sessions)` gives the number of bytes it adds.
+
+On Linux and macOS it does nothing, so cross-platform code can call it unconditionally. There the
+library locks with `mlock`, bounded by `RLIMIT_MEMLOCK`, which the service's configuration sets
+(`LimitMEMLOCK=` in a systemd unit), not the process.
+
+Don't set the policy's `SessionRequireLockedMemory` to 0 to avoid this: sessions then open with keys
+that can be paged out to disk.
 
 ### Process hardening
 
-DEKs pass through your process's memory, so a crash dump, or another process of the same user
-attaching a debugger or reading that memory, could recover them. `hardenProcess()` calls the
-native library's `hkdfguard_harden_process_with_flags` to close that off, on every platform:
+The native library holds the DEKs, but plaintexts and managed ephemeral keys pass through your
+process's memory, so a crash dump, or another process of the same user attaching a debugger or
+reading that memory, could recover them. `hardenProcess()` calls the native library's
+`hkdfguard_harden_process_with_flags` to close that off, on every platform:
 
 | Platform | What it does |
 |---|---|
@@ -213,11 +431,11 @@ Neither the native library nor any machine policy does this for you: it changes 
 state your application owns, so it is opt-in. Call it once, early in startup - after any privilege
 drop on Linux, and on Windows before the process starts threads: threads that exist at the call
 are covered, later ones keep the default access. In Node that means before the first asynchronous
-`fs`, `crypto`, `dns` or `zlib` call and the first KMS call (each starts libuv's thread pool), and
-before any `worker_threads` worker:
+`fs`, `crypto`, `dns` or `zlib` call and before building a ring (each starts libuv's thread pool),
+and before any `worker_threads` worker:
 
 ```ts
-import { hardenProcess } from '@runsecure/hkdfguard-keywrapping-native-v1';
+import { hardenProcess } from '@runsecure/hkdfguard-native-interop';
 
 hardenProcess();   // throws StatusError if it fails: don't start
 ```
@@ -249,200 +467,15 @@ An option `hardenProcess` doesn't know, or a value that isn't a boolean, throws
 later keep the default access, which lets other processes of the same user read and change their
 registers. Calling it before the first asynchronous call keeps libuv's thread pool covered, but
 nothing in a real service stays that disciplined: any dependency's first `fs.promises` or `crypto`
-call, a `worker_threads` worker, or a later KMS call starts threads that plain mode leaves open. So
+call, a `worker_threads` worker, or a later key file open starts threads that plain mode leaves open. So
 **use `requireProtectedSignature: true` for a Windows service**: it closes later threads too.
 
-## Wrapping under AWS KMS instead
-
-`@runsecure/hkdfguard-keywrapping-awskms` puts the KEK in AWS KMS instead of the machine's TPM or
-Secure Enclave: DEKs are wrapped with `Encrypt`, revealed with `Decrypt` - the key pinned, so a key
-file wrapped under any other key is refused - and generated with `GenerateDataKeyWithoutPlaintext`,
-so the plaintext of a new DEK never leaves KMS. Access is IAM's, every call is in CloudTrail, and
-no native library is involved. The application creates, configures and owns the `KMSClient`; the
-wrapper never creates or destroys one.
-
-```ts
-import { KMSClient } from '@aws-sdk/client-kms';
-import { AwsKmsKeyWrapper } from '@runsecure/hkdfguard-keywrapping-awskms';
-
-const kms = new KMSClient({});
-const ring = await buildKeyRing({
-  keyWrapper: new AwsKmsKeyWrapper(kms, 'arn:aws:kms:us-east-2:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab',
-    { encryptionContext: { purpose: 'com.example.orders' } }), // logged in plaintext by CloudTrail: no secrets
-  cryptoProviderFactory: new AesGcmCryptoProviderFactory(),
-  keyRefreshInterval: 300,
-  keyFiles: { 1: '/etc/hkdfguard/keys/orders/v1.key' },
-});
-```
-
-A KMS failure rejects with `AwsKmsError` (`ERR_HKDFGUARD_AWS_KMS`), naming the operation, the key,
-KMS's error name and the HTTP status, with the SDK's error as its `cause`. The wrapper zeroes its
-copy of a key sent to `Encrypt` and the buffer the SDK decodes `Decrypt`'s plaintext into; the
-base64 strings the SDK puts on the wire can't be zeroed.
-
-Key files are read through `@runsecure/hkdfguard-securefile`, which applies the native library's
-`hkdfguard_open_file` rules without the native library: the file and every folder above it must be
-owned and writable only by administrators (SYSTEM, Administrators, TrustedInstaller; root) or a
-`KeyFileTrust` principal, on a local fixed drive with no link, junction or substituted drive on its
-path (Windows), or through directories and links only root or a trusted user owns (Linux, Apple
-silicon macOS) - and must not look like a plaintext key. Anyone who can call `kms:Encrypt` on the
-key could otherwise replace a key file and choose your DEK. On Linux and macOS the checks are Node's
-own `fs` calls; on Windows they need Win32 calls (owner and DACL through the opened handle, final
-path, reparse points, 8.3 names, drive type), made through the package's small C add-on
-(`native/hkdfguard_securefile.c`), compiled by node-gyp at install; on Linux and macOS the same
-add-on reads a path's access control list. On Windows it links only
-`kernel32` and `advapi32`, with `/DEPENDENTLOADFLAG` restricting their resolution to System32, and
-returns facts only: every rule is TypeScript, tested on every platform.
-
-On Linux a file, or a folder above it, on a network filesystem - NFS, SMB/CIFS, NCP, AFS, Coda - is
-refused: its own access control (an NFSv4 ACL, a share's permissions on its server) isn't what the
-permission bits and POSIX ACL show, as Windows refuses every drive but a local fixed one. On macOS
-the same rule is applied by asking the kernel, through the add-on, whether each filesystem on the
-way is a local one: a file or folder on NFS, SMB, AFP or WebDAV is refused.
-
-A file that isn't there is reported missing (`ENOENT`) only where the folders that do exist on its
-path pass the same checks, on every platform: from anywhere else the answer is `EACCES`, since
-whoever could write there could have removed it. On Windows any account that may read a file can
-also hold it open: one open for writing, or without sharing it, is tried again a few times over
-about a third of a second (the asynchronous reads only) before `EBUSY`, and an open that an
-opportunistic lock keeps from returning is cancelled after five seconds, also `EBUSY` - five seconds
-in which the thread, and so the event loop, waits. Where that matters, give read access to key and
-secret files only to accounts you trust.
-
-[Wrap keys with AWS KMS](docs/how-to/use-aws-kms.md) covers the key, IAM permissions, credentials,
-key files, refresh intervals, limitations and troubleshooting.
-
-## Wrapping under Azure Key Vault instead
-
-`@runsecure/hkdfguard-keywrapping-azurekeyvault` puts the KEK in Azure Key Vault, as two keys: an RSA
-key (2048 or 3072 bits) wraps each DEK with RSA-OAEP-256, and a separate EC P-256 key signs each
-wrapped DEK with ES256. RSA-OAEP wrapping needs only the public key, so on its own anyone could make
-a key file holding a DEK they chose; the signature needs the signing key's private half, which never
-leaves Key Vault, and `unwrap` verifies it before it unwraps anything. Give `sign` to the pipeline
-that creates key files, never to the application.
-
-```ts
-import { DefaultAzureCredential } from '@azure/identity';
-import { AzureKeyVaultKeyWrapper } from '@runsecure/hkdfguard-keywrapping-azurekeyvault';
-
-const ring = await buildKeyRing({
-  keyWrapper: new AzureKeyVaultKeyWrapper('https://myvault.vault.azure.net/keys/orders-wrap',
-    'https://myvault.vault.azure.net/keys/orders-sign',
-    new DefaultAzureCredential(),             // a managed identity, deployed
-    { context: 'com.example.orders' }),       // bound into every signature; not secret
-  cryptoProviderFactory: new AesGcmCryptoProviderFactory(),
-  keyRefreshInterval: 300,
-  keyFiles: { 1: '/etc/hkdfguard/keys/orders/v1.key' },
-});
-```
-
-Both keys are pinned: a key file records only the two key versions it was made with, and the vault
-and key names always come from the constructor, so either key can be rotated in Key Vault while the
-versions existing key files name stay enabled. Key files are byte for byte those of the .NET, Java
-and Python wrappers (359 bytes under an RSA-2048 key, 487 under RSA-3072). The wrapper creates its
-Key Vault clients from the application's credential, one per key version it uses. The SDK has no
-local RSA-OAEP-256 or ES256, so every operation is a Key Vault call; `generateAndWrap` generates
-the DEK in the process, since Key Vault has no "generate data key". A failure rejects with
-`AzureKeyVaultError` (`ERR_HKDFGUARD_AZURE_KEY_VAULT`), naming the operation, the key, Key Vault's
-error code and the HTTP status, with the SDK's error as its `cause`. As with AWS KMS, the wrapper
-zeroes its own copies of keys, but not the base64 strings the SDK puts on the wire, and reads key
-files through `@runsecure/hkdfguard-securefile`.
-
-[Wrap keys with Azure Key Vault](docs/how-to/use-azure-key-vault.md) covers the two keys, the
-permissions for each identity, credentials, key files and troubleshooting.
-
-## Wrapping under Google Cloud KMS instead
-
-`@runsecure/hkdfguard-keywrapping-googlekms` puts the KEK in Google Cloud KMS: one symmetric key
-(purpose `ENCRYPT_DECRYPT`), used through `Encrypt` and `Decrypt` with a `KeyManagementServiceClient`
-(`@google-cloud/kms`) the application creates, owns and closes.
-
-```ts
-import { KeyManagementServiceClient } from '@google-cloud/kms';
-import { GoogleKmsKeyWrapper } from '@runsecure/hkdfguard-keywrapping-googlekms';
-
-const kms = new KeyManagementServiceClient();  // Application Default Credentials
-const ring = await buildKeyRing({
-  keyWrapper: new GoogleKmsKeyWrapper(kms, 'projects/my-project/locations/us-east1/keyRings/orders/cryptoKeys/orders-wrap',
-    { context: 'com.example.orders' }),        // bound into every wrapped DEK; not secret
-  cryptoProviderFactory: new AesGcmCryptoProviderFactory(),
-  keyRefreshInterval: 300,
-  keyFiles: { 1: '/etc/hkdfguard/keys/orders/v1.key' },
-});
-```
-
-The key is pinned: `Decrypt` always names the key given, never a version, and Cloud KMS refuses a
-ciphertext made under any other key; a ciphertext names its own key version, so rotation needs
-nothing here. Every wrapped DEK binds a fixed HkdfGuard label and the context as additional
-authenticated data, and every request and response carries a CRC32C checksum, as Google recommends.
-Symmetric encryption needs no secret beyond permission to use the key, so give the application
-decrypt only and the pipeline that creates key files encrypt only; key files are read through
-`@runsecure/hkdfguard-securefile`, as for AWS KMS. Key files are byte for byte those of the .NET, Java
-and Python wrappers, about 113 bytes. `generateAndWrap` generates the DEK in the process, since Cloud
-KMS has no "generate data key". A failure rejects with `GoogleKmsError` (`ERR_HKDFGUARD_GOOGLE_KMS`),
-naming the operation, the key and the gRPC status (`INVALID_ARGUMENT: Decryption failed.`), with the
-client's error as its `cause`.
-
-The wrapper zeroes its own copies of keys, and the buffer the client decodes `Decrypt`'s plaintext
-into, but not the request the client serializes. Two things about Google's client matter here:
-
-- **Keep its debug logging off.** With `GOOGLE_SDK_NODE_LOGGING` naming it, the client logs every
-  request and response - plaintext keys included.
-- **It can't cancel a call.** A `signal` that aborts stops the wrapper waiting; the request runs on
-  until it completes or the client's timeout passes, and a key it then reveals is zeroed unused.
-
-The wrapper awaits the client's `initialize` before every call, so a missing credential rejects that
-call. Called directly, the client would also raise an unhandled rejection, which ends the process.
-
-[Wrap keys with Google Cloud KMS](docs/how-to/use-google-kms.md) covers the key, the IAM roles for
-each identity, credentials, key files and troubleshooting.
-
-## Wrapping under HashiCorp Vault transit instead
-
-`@runsecure/hkdfguard-keywrapping-hashicorpvault` puts the KEK in a HashiCorp Vault transit secrets
-engine: one key (`aes256-gcm96`, Vault's default), used through `encrypt` and `decrypt`, with new
-DEKs made by `datakey/wrapped` so the plaintext never leaves Vault. HashiCorp ships no Node SDK, and
-the community client parses Vault's answers into strings that can't be zeroed, so the wrapper talks
-to Vault's HTTP API through Node's own `node:http` and `node:https`, with no third-party dependency,
-as `@runsecure/hkdfguard-cache-hashicorpvault` does.
-
-```ts
-import { HashiCorpVaultTransitKeyWrapper, StaticVaultTokenSource } from '@runsecure/hkdfguard-keywrapping-hashicorpvault';
-
-const token = new StaticVaultTokenSource(process.env.VAULT_TOKEN!); // or a VaultTokenSource over your auth method
-const wrapper = new HashiCorpVaultTransitKeyWrapper('https://vault.example.com:8200', 'orders-kek', token,
-  { context: 'com.example.orders' });          // bound as associated_data; not secret
-const ring = await buildKeyRing({
-  keyWrapper: wrapper,
-  cryptoProviderFactory: new AesGcmCryptoProviderFactory(),
-  keyRefreshInterval: 300,
-  keyFiles: { 1: '/etc/hkdfguard/keys/orders/v1.key' },
-});
-// Once the ring is closed: wrapper.close(); token.close();
-```
-
-The key is pinned by its path, and Vault's key rotation is transparent: a ciphertext names its key
-version, and stays readable while that version is at or above `min_decryption_version`. The context
-is bound into every wrapped DEK as Vault's `associated_data`; since `datakey/wrapped` ignores it,
-with a context `generateAndWrap` generates the DEK in the process and wraps it with `encrypt`. An
-answer whose warnings say Vault ignored a parameter (a Vault too old for `associated_data`) is
-refused, so a context is never silently dropped. A key file is Vault's ciphertext, `vault:v1:...`,
-about 89 bytes of ASCII, byte for byte that of the .NET, Go, Java and Python wrappers, and is read
-through `@runsecure/hkdfguard-securefile`, as for AWS KMS. The address must be https, except on
-loopback; no redirect is followed; a transient failure (no answer, 429, a 5xx other than 501) is
-retried with exponential backoff and jitter. A private CA, a client certificate, or both from password-protected
-PKCS#12 key stores, are set as `tls` (`VaultTlsOptions`, from
-`@runsecure/hkdfguard-integration-hashicorpvault`, which the wrapper and the cache share). A failure rejects with `HashiCorpVaultTransitError`
-(`ERR_HKDFGUARD_VAULT_TRANSIT`), naming the operation, the key, and Vault's status and errors
-(`Vault answered 400 BadRequest: cipher: message authentication failed`).
-
-The DEK never becomes a string: it is base64-encoded straight into a request body of the wrapper's
-own and read out of Vault's answer the same way, and every buffer that held it - and the buffer the
-token is copied into - is zeroed. What can't be zeroed is the token in the request header (Node takes
-headers only as strings) and the socket's and OpenSSL's buffers.
-
-[Wrap keys with HashiCorp Vault transit](docs/how-to/use-hashicorp-vault-transit.md) covers the key,
-the policies for each role, tokens, key files and troubleshooting.
+**Node on Linux, `worker_threads`:** clearing the dumpable flag - as `hardenProcess` does, and as
+the kernel does at a privilege drop - makes the process's `/proc/self` files root's, so its own
+account can no longer read `/proc/self/environ`. The library's load-time policy reads it, to check
+the environment the process started with; a Worker that first uses the library after either step
+fails with `UntrustedError`. Use the library from the main thread, or open each Worker's keys
+before hardening or dropping privileges.
 
 ## Reading secrets from a folder, one file per secret
 
@@ -474,17 +507,47 @@ Every file is read through `readTrustedFile` (package `@runsecure/hkdfguard-secu
 refused, with a `KeyFileError` whose `code` is `'EACCES'`, unless it and every folder above it are
 owned and modifiable only by the operating system's administrators and the principals the
 `KeyFileTrust` adds. Add the account that deploys secrets, never the one the application runs as:
-one that can rewrite its own secrets can be made to roll one back.
+one that can rewrite its own secrets can be made to roll one back. A file is refused too, with
+`EPERM`, when the file or any folder on its path is on a volume that an ordinary user mounted, or
+on a network filesystem (refused with `EACCES`). On such volumes, what the checks read is decided
+by a server, a user's disk image or FUSE daemon, or a virtual machine's host. This covers:
+- on Linux, network filesystems (NFS, SMB, AFS and the like), cluster filesystems and disks several
+  machines share (CephFS, Lustre, GPFS, BeeGFS, OCFS2, GFS2 and the like), and a virtual machine
+  host's shared folders (9P, vboxsf, vmhgfs, prl_fs, virtiofs);
+- on Linux, FUSE that root didn't mount;
+- on macOS, a volume whose owner isn't root, such as a disk image attached with
+  `hdiutil attach -owners on` or a macFUSE volume.
+
+The folders a symbolic link leads away from are checked as well as the file's own. A FUSE daemon
+that never answers can still stall the read, so keep trusted files off FUSE you don't control.
+
+Docker Desktop's bind mounts are accepted. On a Mac they are a `fakeowner` filesystem, on which a
+host folder's files read as root's inside the container, whoever owns them on the host. So the host
+account decides what passes there. That suits development. In production, keep trusted files on
+the container's own filesystem, or on the host's through a Linux bind mount, which keeps real owners.
 
 A name is a file name: 1-255 ASCII letters, digits, `-`, `_` and `.`, not starting with `.`, so it
 can't reach outside the folder. Any other name (for example `ConnectionStrings:Admin`), a missing
 or empty file and a missing folder all resolve to 0, so the cache can sit in a
 `ProtectedCacheCollection` beside other sources (before any remote one: a source that fails fails
-the lookup); a missing secret isn't remembered, so a file added later is found. A file over 64 KiB
+the lookup); a missing secret isn't remembered, but the folder is listed at most once every five
+seconds (`FilePerSecretCache.LISTING_LIFETIME_MS`), however many lookups are made, so a file added or
+renamed is found within that time. Names match ignoring
+ASCII case on every platform, as values are bound: `DB-PASSWORD` finds the file `db-password`, on
+Linux too, and a folder holding both is refused for that name. A file over 64 KiB
 is refused with a `KeyFileError` whose `code` is `ERR_HKDFGUARD_FILE_TOO_LARGE`, read no more than
 one byte past that; any other read failure rejects with the `KeyFileError` `readTrustedFile` reports.
-A file is read on the calling thread, as key files are. A cached value isn't refreshed: a changed
-file is picked up by a new cache instance.
+A file is read as `readTrustedFile` reads it: on the calling thread, except on Windows, where the
+open is made on one of the securefile add-on's two open threads. Any account that may read a file
+can hold its open up for five seconds with an opportunistic lock; after that the path is refused
+with `EBUSY` for 30 seconds without being opened again. Lookups of one path open it one at a time,
+so concurrent lookups of a held-up file wait on the one open and then are refused with it. The two
+open threads are the add-on's own, shared by the whole process - the main thread, every Worker and
+every installed copy of the package - and the per-path queue and the 30 seconds are too, so held-up
+files take at most those two threads, never libuv's thread pool (`dns.lookup`, async `fs`, crypto
+and zlib), and other lookups wait their turn. Limit who may read the folder to the service and its
+deployers. A cached
+value isn't refreshed: a changed file is picked up by a new cache instance.
 
 ### All the secrets in one JSON file
 
@@ -518,7 +581,9 @@ name, and from then on holds only the ciphertext. Nothing is listed or fetched u
 secret's name, optionally followed by `#` and a key: `app-config#api-key` is the `api-key` member of
 the JSON object the secret `app-config` holds, and `app-config` is the whole value. One fetch caches
 the whole value and every key, and concurrent lookups of one secret share that fetch. A missing
-secret reads as 0 bytes and isn't remembered. Aborting a lookup's `signal` stops that lookup; the
+secret reads as 0 bytes, and is remembered as missing for `missLifetimeMs` (5 seconds by default, 0 to
+turn it off, at most 1,024 names at once), so repeated lookups of it don't each call the store and a
+secret just created can take that long to appear; a fetch that fails is never remembered. Aborting a lookup's `signal` stops that lookup; the
 fetch is aborted only when it was that lookup's own.
 
 The response body is taken out of the SDK's response before the SDK parses it, so the secret never
@@ -545,6 +610,21 @@ const written = await caches.decrypt('prod/app-config#api-key', result);
 | Azure Key Vault | `@runsecure/hkdfguard-cache-azurekeyvault` | a per-retry pipeline policy on the cache's own `SecretClient`, reading the body as a stream |
 | Google Cloud Secret Manager | `@runsecure/hkdfguard-cache-googlesecretmanager` | the gRPC call made on the client's own channel with the cache's response deserializer, so no protobuf message holds the payload |
 | HashiCorp Vault | `@runsecure/hkdfguard-cache-hashicorpvault` | the HTTPS response streamed straight into the parser |
+
+A cache or pipeline writer refuses, with `InvalidArgumentError`, a connection that wouldn't protect
+the secret:
+
+- **AWS**: a request to an `http` endpoint other than loopback, or through the SDK's own request
+  handler with an `https.Agent` that doesn't verify certificates or replaces the host name check. A
+  request handler of your own makes its own connections, which can't be checked.
+- **Azure**: `redirectOptions`, `allowInsecureConnection` or an `agent` that doesn't verify
+  certificates among the client options. No redirect is followed: Key Vault sends none, and
+  following one would send the bearer token again. `tlsOptions` may hold only `ca`, `cert`, `key`,
+  `passphrase`, `pfx` and `rejectUnauthorized: true`.
+- **Vault**: see [Use the HashiCorp Vault client](docs/how-to/use-hashicorp-vault-client.md). The same rules
+  for the address, the agent and the mount path hold for the cache and the writer.
+
+`NODE_TLS_REJECT_UNAUTHORIZED=0` counts as not verifying, unless the agent sets `rejectUnauthorized: true`.
 
 Each package's module documentation (`src/index.ts`) covers its names, options and errors.
 
@@ -576,36 +656,59 @@ each runs the shared `SecretPipelineWriter` contract (`secretPipelineWriterContr
 
 ## Writing secrets from a store as files, in a pipeline
 
-The four `pipeline-*` packages are the end of a provisioning pipeline that runs before a durable
-KEK exists. Each `SecretPipelineWriter` is given a fixed list of secret names and a
+The four `pipeline-*` packages are the end of a deployment pipeline, which runs where no native
+library or KEK is. Each `SecretPipelineWriter` is given a fixed list of secret names and a
 `PipelineDataProtector`; `pullSecrets()` reads each secret once - however many of its keys are
 listed - and encrypts every value at once, bound to its file name, keeping only the ciphertext;
 `writeProtectedSecretFiles(folder)` then writes one file per secret, the folder layout
 `FilePerSecretCache` reads at runtime. No key ring is involved: the protector's key is the only one,
-handed to the native wrap process once the files are written. The writers never depend on the
+delivered to the host's `hkdfguard wrap` once the files are written (see
+[Deliver a DEK](docs/how-to/deliver-a-dek.md)). The writers never depend on the
 runtime `cache-*` packages.
+
+On a Linux runner the DEK can stay out of Node altogether.
+`@runsecure/hkdfguard-cryptoprovider-pipelineagent`'s `PipelineAgent` goes where the protector does, and has
+the native `hkdfguard-pipeline` tool generate the DEK in locked memory, encrypt each value and seal the
+DEK to the hosts. See
+[Keep the DEK out of the pipeline's process](docs/how-to/deliver-a-dek.md#keep-the-dek-out-of-the-pipelines-process-linux).
 
 A name is a secret's name, optionally followed by `#` and a key: `prod/app#password` is the
 `password` member of the JSON object `prod/app` holds, written as `prod__app__password` (each `/`
 and `#` becomes `__`) and bound to that file name, so it decrypts as that name in
 `FilePerSecretCache` and a renamed file fails authentication. A name whose file name
 `FilePerSecretCache` can't read, or two whose file names differ only in case, are refused when the
-writer is created. A missing secret, key or empty value is reported once every secret has been
-read, by a `SecretsNotFoundError` naming them all - the rest are kept, and can still be written; any
-other failure keeps nothing. A value that isn't UTF-8 text is refused with `InvalidSecretDataError`:
+writer is created. So that a file name comes from only one secret name, so is a name that holds
+`__`, has `_` beside `/` or `#` (`a_/b`, `a#_b`), has an empty part (`/a`, `a/`, `a//b`) or has `/`
+or `#` in its key (`a#b/c`); a `_` anywhere else is fine (`orders_db/api_key#value_1` is
+`orders_db__api_key__value_1`). The one pair left, `a/b` (the secret at `a/b`) and `a#b` (key `b`
+of the secret `a`), both write `a__b`: one writer refuses the two together, and where several runs
+or writers share a folder, `writeProtectedSecretFiles(folder, { replaceExisting: false })` writes
+nothing if any of its files (in any case) is already there, rejecting with an `EEXIST` error, so
+one run can't replace another's value. The default replaces each file, as before. See
+[Name the secrets](docs/how-to/deliver-a-dek.md#name-the-secrets). A missing secret, key or empty value is reported once every secret has been
+read, by a `SecretsNotFoundError` naming them all. The rest are kept, but writing them is refused
+(`ERR_HKDFGUARD_INVALID_STATE`) until a pull finds every secret, so a pipeline that carries on after
+the error can't deliver an incomplete set. If some secrets really are optional, make the writer with
+`allowPartial: true`. Any other failure keeps nothing. A value that isn't UTF-8 text is refused with `InvalidSecretDataError`:
 the protector encrypts text. As in the caches, each response body is taken before the SDK parses
 it, so no value becomes a JavaScript string, and every buffer that held one is zeroed.
 `writeProtectedSecretFiles` and `writeJsonSecrets` write each file whole to a temporary name in its
 folder and rename it into place, mode 0644 in a 0755 folder (never wider, whatever the umask), so a
 reader never sees a partial file and a symbolic link planted at a secret's path is replaced rather
-than written through; a folder that is itself a symbolic link is refused.
+than written through; a folder that is itself a symbolic link is refused. So is one that anyone but
+this user and administrators could change, or swap for another through a folder above it. On Linux
+and macOS that is read from the owner, the mode and the access control list, the list through
+`securefile`'s add-on, so the add-on must be built where the pipeline runs. On Windows
+that is read from the owner and access control list of the folder and every folder above it, and
+includes most folders made directly under a drive's root.
 
 ```ts
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-aesgcm256';
+import { AeadAlgorithm } from '@runsecure/hkdfguard-abstractions';
+import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { AwsSecretsManagerSecretPipelineWriter } from '@runsecure/hkdfguard-pipeline-awssecretsmanager';
 
-const protector = new AesGcmPipelineDataProtector(new DefaultFormatProvider(), 3);
+const protector = new PipelineDataProtector(new DefaultFormatProvider(), 3, AeadAlgorithm.Aes256Gcm);
 const writer = AwsSecretsManagerSecretPipelineWriter.create(protector, ['prod/app#username', 'prod/app#password', 'prod/api-key']);
 try {
   await writer.pullSecrets();
@@ -613,8 +716,8 @@ try {
 } finally {
   await writer.close();
 }
-// Then hand the key to the wrap tool on standard input - protector.writeDek(wrap.stdin), then
-// wrap.stdin.end() - register the key at version 3, and close the protector.
+// Then deliver the key - protector.writeDek(child.stdin) into hkdfguard seal-dek or wrap --dek-stdin -
+// emit the host's KeyFiles entry { Version: 3, Path, Algorithm: 'Aes256Gcm' }, and close the protector.
 ```
 
 The same secrets can go to another host without touching the local disk: each writer streams them
@@ -627,8 +730,10 @@ object, each file name mapped to its encrypted value, in ordinal order, indented
 BOM, byte for byte what the .NET writer writes on the same platform - for
 `JsonSecretsFileReadOnlyCache` to read. Each resolves once the stream has accepted the last byte,
 writing the next piece only once the stream has accepted the one before, and leaves the stream
-open: end it, so the remote command sees the end of its input. The protector's
-`writeDek(stdin)` writes its key the same way, as the wrap tool's `--dek-stdin` reads it, from a
+open: end it, so the remote command sees the end of its input. The remote `tar` replaces any file
+already there, as `writeProtectedSecretFiles` does by default: where runs share a folder, unpack
+into one just emptied, or add GNU tar's `--keep-old-files`. The protector's
+`writeDek(stdin)` writes its key the same way, as `hkdfguard wrap --dek-stdin` and `seal-dek --dek-stdin` read it, from a
 buffer zeroed once the write calls back - so use a stream that is done with the bytes by then, as a
 child process's stdin is, never one that hands the buffer on, such as a `PassThrough`.
 
@@ -678,8 +783,10 @@ const length = await resolver.resolve(template, connectionString);
 ```
 
 `ResolvingProtectedCacheCollection` is a `ProtectedCacheCollection` that resolves the templates its
-sources hold, on their first lookup, and caches each result encrypted under the key ring, so anything
-that reads a cache reads resolved templates. See
+template sources hold, on their first lookup, and caches each result encrypted under the key ring, so
+anything that reads a cache reads resolved templates. Only a source added with `addTemplateSource`
+holds templates: one added with `add`, such as a shared secret store, has its values returned as
+stored. See
 [Resolve configuration templates](docs/how-to/resolve-configuration-templates.md).
 
 ## Opening a certificate from a store, a provider or a file
@@ -726,34 +833,15 @@ published package to check it ships no tests or sources - from any host:
 
 ```sh
 scripts/check.sh                                 # everything
-scripts/check.sh packages/keywrapping-native-v1  # one package's tests
-npx -y -p node@22 -c scripts/check.sh            # with an older node on PATH
+scripts/check.sh packages/native-interop         # one package's tests
+npx -y -p node@22.24.0 -p npm@10.9.11 -c scripts/check.sh # with an older node or npm on PATH
 ```
 
-The AWS KMS key wrapper's tests use an in-process fake KMS that really encrypts (AES-GCM, binding the
-key and encryption context), a real `KMSClient` whose HTTP handler answers in-process, and a real
-refused connection; its integration tests against a real KMS key are reported as skipped unless
-`HKDFGUARD_TEST_AWS_KMS_KEY_ID` names one - see
-[Run the AWS KMS integration tests](docs/how-to/run-aws-kms-integration-tests.md). The Azure Key
-Vault key wrapper's tests run the real Azure SDK against an in-process fake vault that answers its
-HTTP requests - really wrapping with RSA-OAEP-256 and signing ES256 digests - and its integration
-tests against real keys are reported as skipped unless `HKDFGUARD_TEST_AZURE_WRAP_KEY_ID` and
-`HKDFGUARD_TEST_AZURE_SIGN_KEY_ID` name them, in the environment or a git-ignored
-`azure.test.properties` at the repository root - see
-[Run the Azure Key Vault integration tests](docs/how-to/run-azure-key-vault-integration-tests.md). The
-Google Cloud KMS key wrapper's tests run a real `KeyManagementServiceClient` against a fake Cloud KMS,
-a gRPC server on the loopback address that really encrypts (AES-GCM, binding the key, its version
-and the additional authenticated data) and checks the request's checksums; its integration tests
-against a real key are reported as skipped unless `HKDFGUARD_TEST_GOOGLE_KMS_KEY_NAME` names one, in
-the environment or a git-ignored `google.test.properties` at the repository root - see
-[Run the Google Cloud KMS integration tests](docs/how-to/run-google-kms-integration-tests.md). The
-HashiCorp Vault transit key wrapper's tests serve a fake transit engine from `node:http` on 127.0.0.1,
-called through the wrapper's real http client, that really encrypts (AES-GCM per key version, the
-context as AAD); its integration tests against a real Vault are reported as skipped unless
-`HKDFGUARD_TEST_VAULT_TRANSIT_KEY` names a transit key, in the environment or a git-ignored
-`vault.test.properties` at the repository root - see
-[Run the HashiCorp Vault transit integration tests](docs/how-to/run-hashicorp-vault-transit-integration-tests.md). The
-securefile package's rules are tested against simulated filesystems and security descriptors on every
+With an older node or npm, `nvm use` (which reads `.nvmrc`) is the simpler switch. The `npx` line
+pins exact versions on purpose: `npx` installs whatever a range such as `node@22` matches, without
+asking, and runs its install scripts.
+
+The securefile package's rules are tested against simulated filesystems and security descriptors on every
 platform, and against real files on Windows, Linux and macOS (each platform's suite skipped on the
 others); on Linux the real-file tests use `keyFileDirectory`'s private folder, so run them as a
 non-root user to cover the refusals root would pass.
@@ -764,18 +852,18 @@ files, with TLS handshakes over a local server; their suites against real key st
 afterwards), `HKDFGUARD_TEST_MACOS_KEYCHAIN=1`, and `HKDFGUARD_TEST_OPENSSL_PROVIDER` with a provider
 key - see [Open a certificate from a store, a provider or a file](docs/how-to/use-certificate-options.md).
 
-The native key wrapper's tests make real calls against a provisioned service. They are reported as
-skipped, never passed, unless the test service exists: on Windows and macOS the tests find it by
-themselves (through the library's `hkdfguard_kek_exists` export, and the provisioning tool's
-`status` command, respectively); on Linux, and for any other service, set `HKDFGUARD_TEST_SERVICE`.
+The native tests make real calls against a provisioned service. They are reported as skipped,
+never passed, unless the test service exists: on Windows and macOS the tests find it by themselves
+(by generating a wrapped DEK under it, and through the provisioning tool's `status` command,
+respectively); on Linux, and for any other service, set `HKDFGUARD_TEST_SERVICE`.
 `HKDFGUARD_TEST_SERVICE_OTHER` names a second provisioned service for the cross-service isolation
-tests. To provision a test host, run from `packages/keywrapping-native-v1`:
+tests. To provision a test host, run from `packages/native-interop`:
 
-- Linux: `sudo scripts/provision-linux-test-key.sh` (the TPM-backed test KEK and policy; `--remove` undoes it)
+- Linux: `sudo scripts/provision-linux-test-key.sh` (the TPM-backed test KEK, `<service>.other`, the
+  policy, and the key file folder `/var/lib/hkdfguard/keys/<user>-tests`; `--remove` undoes it)
 - macOS: `scripts/provision-macos-test-key.sh` as the account that runs the tests (`--remove` retires the KEK)
-- Windows: `./scripts/provision-windows-test-key.ps1` from an elevated PowerShell (`-Remove` retires
-  the KEK; a provisioning run also retires the legacy `com.hkdfguard.native.windows.test`, after
-  asking - `-KeepLegacyKey` keeps it)
+- Windows: `./scripts/provision-windows-test-key.ps1` from an elevated PowerShell (the KEK and the
+  key file folder `%SystemDrive%\HkdfGuardKeys\<user>-tests`; `-Remove` retires the KEK)
 
 Each checks the installed tool (`hkdfguard.exe`, `/usr/bin/hkdfguard`, or the macOS install directory's
 `hkdfguard`) against the same pins the loader applies before
@@ -783,33 +871,53 @@ running it, and prints the `npm test` command to run next. Every platform's scri
 same default test service, `com.hkdfguard.integration.test.221` (`DEFAULT_TEST_SERVICE` in the
 tests) - the KEKs every port's copy provisions, so one host serves all the ports' tests.
 
-**Linux key files:** the Linux native library refuses a key file if any directory up its chain is
-writable by its group or others, sticky or not - so never one under `/tmp`, `/var/tmp` or
-`/dev/shm`. The tests that write key files it reads (and the `hkdfguard wrap` test) put them in a
-private (0700) folder from `keyFileDirectory` in `packages/test-support`: under `$XDG_RUNTIME_DIR`
-when that passes the same check, else under `~/.cache/hkdfguard-tests`, every directory up the chain
-owned by root or the test user and writable by neither group nor others - and removed after each
-test. Without such a directory those tests are skipped, saying why.
+**Key files beneath the roots:** the native library opens a key file only beneath its policy's key
+file roots, so the tests that write key files put them in private folders from
+`nativeKeyFileDirectory` in `packages/test-support`: inside `/var/lib/hkdfguard/keys/<user>-tests`
+on Linux, `~/.hkdfguard/node-tests` on macOS (a Mac with a policy installed must list `~/.hkdfguard`
+in `KeyFileRoots`), and `<first root>\<user>-tests` on Windows. Without that folder those tests are
+skipped, saying why. The test that a key file outside the roots is refused (-40) runs only with
+`HKDFGUARD_TEST_KEY_FILE_ROOTS=1`. Two policy-gated tests run only when the policy matches:
+`HKDFGUARD_TEST_MAX_WRAPPED_SESSIONS=1` (with `[session] max_wrapped_sessions = 1`) and
+`HKDFGUARD_TEST_ENCRYPT_MAX_AGE_SECONDS=60` (with `[payloads] encrypt_max_age_seconds = 60`).
+
+**Benchmark:** `node packages/integration/dist/native-benchmark.js` (after a build) times
+`NativeCryptoProvider`'s encrypt and decrypt over a key file and over a native ephemeral key, at
+32 B, 1 KiB and 64 KiB for both algorithms, plus a `DataProtector` round trip through a ring over
+each. It finds the service and key file folder as the tests do, and prints the median of several
+samples (`--samples=7`, `--sample-ms=200` by default). It isn't a test, so `npm test` never runs it.
 
 The tests against the real system and the installed native library are in three platform suites
-in `packages/keywrapping-native-v1/src`, each skipped as a whole on the other platforms and each
+in `packages/native-interop/src`, each skipped as a whole on the other platforms and each
 case skipped with its reason when what it needs is missing - never passed:
 
 | Suite | Runs | Needs, beyond its platform |
 |---|---|---|
-| Linux: `linux.test.ts` (loader against the real filesystem and dynamic linker; the library's contract: exact statuses, its own service-name and length checks, tampering, capacities, concurrency, the `hkdfguard` deployment path) | Linux | Path, `/proc` and libc checks: nothing. Installed-library checks: the `libhkdfguard1` package. Contract tests: the package and `HKDFGUARD_TEST_SERVICE`; some also `HKDFGUARD_TEST_SERVICE_OTHER`, `tpm.require_pinned_names = true` in `/etc/hkdfguard/policy.toml`, or `/usr/bin/hkdfguard` |
+| Linux: `linux.test.ts` (loader against the real filesystem and dynamic linker; the library's contract) | Linux | Path, `/proc` and libc checks: nothing. Installed-library checks: the `libhkdfguard1` package. Contract tests: the package and `HKDFGUARD_TEST_SERVICE`; some also `HKDFGUARD_TEST_SERVICE_OTHER` or `/usr/bin/hkdfguard` |
 | macOS: the `macOS loader` suite in `native.test.ts` (location and signature checks, the provisioning tool refused as a library, probes, the default test service found only when provisioned) | macOS | The library and `hkdfguard` installed (system or per-user); the rest need nothing |
-| Windows: `windows.test.ts` (loader: fixed path, planted file, junction, unsigned, tampered, not a PE image, the installed signer and mapped module, `hkdfguard.exe` refused as not a DLL, `hkdfguard_kek_exists`) and the key-file suite in `native.test.ts` | Windows | `%ProgramFiles%\HkdfGuard\v1\HkdfGuard.dll` (and `hkdfguard.exe`) installed; reading back a real key file also the test service |
+| Windows: `windows.test.ts` (loader: fixed path, planted file, junction, unsigned, tampered, not a PE image, the installed signer and mapped module, `hkdfguard.exe` refused as not a DLL) | Windows | `%ProgramFiles%\HkdfGuard\v1\HkdfGuard.dll` (and `hkdfguard.exe`) installed |
 
-What every platform shares - loading once, round trips, direct binding calls, too-small buffers,
-corrupt payloads, another service's payload - is the `installed native library` suite in
-`native.test.ts`; the gating all of them use is in `src/installed.test-support.ts`.
+What every platform shares - loading once, encrypt and decrypt round trips under both algorithms,
+direct binding calls, too-small buffers, tampered values, another service's payload - is the
+`installed native library` suite in `native.test.ts`; the gating all of them use is in
+`src/installed.test-support.ts`.
 
-`packages/integration` holds the end-to-end tests over the real native KEK - a pipeline encrypting
-configuration, the native KEK wrapping its key, an application reading it back, and runtime keys
-generated through the KEK - the port of the .NET `NativeEndToEndTests`. It is a private workspace,
-never published, so the published packages never depend on each other; it runs against the same
-test service and is skipped the same way.
+**Pipeline agent:** `@runsecure/hkdfguard-cryptoprovider-pipelineagent` is tested end to end against the
+real `hkdfguard-pipeline` (`pipeline-agent.test.ts` in `packages/integration`), on Linux. The tests need
+no installed library or provisioned service, only a checkout of `hkdfguard-native-linux` and Rust to
+build it with. `scripts/check.sh` reports them as skipped; this runs them:
+
+```sh
+scripts/check-pipeline-agent.sh ../hkdfguard-native-linux
+```
+
+`packages/integration` holds the end-to-end tests over the real native library - the port of the
+.NET `NativeEndToEndTests`: key files (`native-keyfiles.test.ts`), native ephemeral keys and their
+rotation (`native-ephemeral.test.ts`), a pipeline's values read back on the host under each
+algorithm (`pipeline-to-host.test.ts`), the policy-gated tests (`native-policy.test.ts`) and
+protected-secret files (`native-secrets.test.ts`, Linux). It is a private workspace, never
+published, so the published packages never depend on each other; it runs against the same test
+service and is skipped the same way.
 
 **macOS:** in the native library's legacy keychain mode the KEK's access list names the binary
 that created it, so the first native call from each `node` executable is answered with a keychain
@@ -826,7 +934,7 @@ second process of that account - Windows PowerShell, calling `OpenProcess` by th
 pid - so the shipped add-on carries no test-only export:
 
 ```sh
-cd packages/keywrapping-native-v1
+cd packages/native-interop
 HKDFGUARD_TEST_PROCESS_HARDENING=1 node --test-name-pattern="closes the process" dist/hardening.test.js
 HKDFGUARD_TEST_PROCESS_HARDENING=1 node --test-name-pattern="requireProtectedSignature" dist/hardening.test.js
 ```
@@ -837,35 +945,51 @@ The **CI** workflow (`.github/workflows/ci.yml`) runs on every push to `main` or
 pull request, and on demand. It calls the reusable `build.yml`, which runs `scripts/check.sh` on
 Ubuntu, macOS (Apple silicon) and Windows - so the native add-on is compiled by each platform's own
 C toolchain. GitHub's runners have no HkdfGuard native library, so the native round trips are
-reported as skipped there; a self-hosted runner with a provisioned test service runs them too. No
-secrets, no write permissions.
+reported as skipped there; a self-hosted runner with a provisioned test service runs them too. Its
+`pipeline-agent` job runs `scripts/check-pipeline-agent.sh` against a commit of `hkdfguard-native-linux`
+pinned in `build.yml`. Nothing moves that commit automatically: when `hkdfguard-pipeline` changes, update
+it there, so that CI tests the agent against the new tool. No secrets, no write permissions.
 
-Every package is released together, at one version, by one tag:
+Every package is released together, at one version. A release is started by hand from `main`,
+never by pushing a tag:
 
 ```sh
 node scripts/set-version.mjs 0.2.0 && npm install   # every package, and every pin between them
-git commit -am "Release 0.2.0"
-git tag v0.2.0 && git push origin main v0.2.0
+git commit -am "Release 0.2.0"                      # then merge it to main
+gh workflow run release.yml --ref main -f version=0.2.0
 ```
 
 The **Release** workflow (`release.yml`) then:
 
-1. **version**: refuses a tag whose commit isn't on `main`, so a tag pushed on an unmerged commit
-   releases nothing; then checks the tag (`scripts/release-tag.sh`), refusing it unless every
-   package and every reference between them is already at that version.
+1. **version**: requires `main`; checks the version (`scripts/release-tag.sh`), refusing it unless
+   every package and every reference between them is already at it; and refuses a version whose
+   tag already exists.
 2. **build**: the same `build.yml` CI runs, on every OS.
-3. **pack**: packs every published package once, from the tagged commit, and attests the
-   tarballs' build provenance (`gh attestation verify <file> --repo runsecure/hkdfguard-node`).
-   It runs in the `release` environment, so nothing is attested until its reviewers approve.
-4. **publish-npm**: publishes exactly those tarballs to npm with **provenance** - a
-   Sigstore-signed statement of the repository, workflow and commit each was built from, which
-   `npm audit signatures` verifies - through npm **trusted publishing**, so no long-lived npm token
-   is stored. It runs in the `release` environment, and only once the repository variable
-   `HKDFGUARD_PUBLISH_NPM` is `true`. A pre-release suffix (`v1.0.0-rc.1`) goes to the `next`
-   dist-tag.
-5. **github-release**: creates the GitHub Release with the tarballs and their SHA-256s, in the
-   `release` environment too. Versions
-   `0.x`, and any with a pre-release suffix, are published as GitHub pre-releases.
+3. **pack**: builds and packs every published package once, from that commit, recording each
+   tarball's SHA-256. It has no signing rights, so nothing that runs from the lockfile can mint a
+   token.
+4. **attest**: checks each tarball against its SHA-256 and attests its build provenance
+   (`gh attestation verify <file> --repo runsecure/hkdfguard-node --signer-workflow runsecure/hkdfguard-node/.github/workflows/release.yml --source-ref refs/heads/main`),
+   in the `release` environment, so nothing is attested until its reviewers approve. Name the
+   workflow and the branch when you verify: `--repo` alone accepts an attestation made by any
+   workflow of the repository, on any branch.
+5. **publish-npm**: checks the tarballs again and publishes exactly those to npm with
+   **provenance** - a Sigstore-signed statement of the repository, workflow and commit each was
+   built from, which `npm audit signatures` verifies - through npm **trusted publishing**, so no
+   long-lived npm token is stored. It runs in the `release` environment, and only once the
+   repository variable `HKDFGUARD_PUBLISH_NPM` is `true`. A pre-release suffix (`1.0.0-rc.1`)
+   goes to the `next` dist-tag, and `latest` never moves to a lower version.
+6. **github-release**: creates the tag `v<version>` on that commit, and the GitHub Release with
+   the tarballs and their SHA-256s, in the `release` environment too. Versions `0.x`, and any with
+   a pre-release suffix, are published as GitHub pre-releases.
+
+What keeps a release to reviewed code is set in GitHub, not in the workflow, which anyone who can
+push a branch can edit. The `release` environment deploys only from the `main` branch, and needs
+one reviewer: the maintainer, who also starts releases. So a release started from any other
+account waits for the maintainer, but self-review isn't prevented. The gate doesn't hold against
+an administrator either: one can turn the environment's rules off, publish, and turn them back on.
+A tag ruleset on `v*` restricts who can create tags. npm's trusted publisher for each package names that environment, so a run of an
+edited workflow from another branch can't publish.
 
 npm has no author signing like Authenticode; provenance, the registry's own signature and the
 GitHub attestation are how a package's origin is proved. Nothing shipped is a binary - the add-ons

@@ -1,4 +1,4 @@
-import { lstatSync, readlinkSync, statfsSync } from 'node:fs';
+import { lstatSync, readFileSync, readlinkSync, statfsSync, statSync } from 'node:fs';
 import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
 import { KeyFileError } from './errors.js';
 import { unixAddon, type MacAclEntry, type MountedFilesystem, type UnixAddon } from './native.js';
@@ -38,10 +38,15 @@ export interface AclWriter {
   readonly rights: string;
 }
 
-/** The macOS extended-ACL rights the add-on reports, in the order of its bits; every one lets a principal change a path. */
+/**
+ * The macOS extended-ACL rights the add-on reports, in the order of its bits; every one lets a
+ * principal change a path. The generic rights, which the kernel expands (GENERIC_WRITE to write,
+ * GENERIC_ALL to everything), are read from the entry's whole rights word, since libc can't test
+ * them; so is any right the add-on doesn't know, which counts as one that lets a principal write.
+ */
 export const MAC_WRITE_RIGHTS: readonly string[] = [
   'write data (add file)', 'append data (add subdirectory)', 'delete', 'delete child', 'write attributes', 'write extended attributes',
-  'write security', 'change owner',
+  'write security', 'change owner', 'generic all', 'generic write', 'a right this check does not know',
 ];
 
 // POSIX ACL entry tags (acl_ea.h), and the one permission bit that matters here.
@@ -87,6 +92,20 @@ export function macAclWriters(entries: readonly MacAclEntry[]): AclWriter[] {
     }));
 }
 
+/**
+ * Whom the access control list of the folder at `path` lets change it - and, with `contents`, what
+ * is created in it: on macOS an entry can apply only to that, giving an account rights to every new
+ * file. On Linux a folder's default ACL can't: the mode a file is created with masks it.
+ * @throws KeyFileError 'EACCES' when the ACL can't be read or understood
+ * @throws UnsupportedPlatformError the add-on isn't built
+ */
+export function unixAclWriters(path: string, contents: boolean, addon: UnixAddon = unixAddon(), platform: string = process.platform): readonly AclWriter[] {
+  if (platform !== 'darwin' || !contents) return aclWriters(path, addon, platform);
+  const entries = addon.extendedAcl!(path);
+  if (typeof entries === 'number') throw untrusted(path, `the access control list of '${path}' could not be read (errno ${entries})`);
+  return entries === null ? [] : macAclWriters(entries.map((entry) => ({ ...entry, inheritOnly: false })));
+}
+
 /** The kernel's own limit on symbolic links followed in one lookup. */
 export const MAX_SYMBOLIC_LINKS = 40;
 
@@ -110,17 +129,22 @@ export const MAX_SYMBOLIC_LINKS = 40;
  * @param getStatus lstat-style status of a path, or undefined if nothing is there.
  * @param readLink A symbolic link's stored target, or undefined if it can't be read as one.
  * @param getAclWriters Whom a path's ACL lets change it; none by default (the simulated filesystems).
+ * @param accepted Called with each path it accepted - '/', every directory it passed through (those
+ *   before a symbolic link too) and the file - each holding no symbolic link, so that the filesystem
+ *   checks can cover the folders a link led away from as well as the resolved file's own.
  * @throws KeyFileError 'ENOENT' when nothing is at the path or a directory on it is missing; 'EACCES'
  *   when a component is not trusted or the path isn't a regular file.
  * @throws InvalidArgumentError the path is not absolute.
  */
 export function resolveTrusted(path: string, trust: KeyFileTrust, getStatus: (path: string) => UnixFileStatus | undefined,
-  readLink: (path: string) => string | undefined, getAclWriters: (path: string) => readonly AclWriter[] = () => []): string {
+  readLink: (path: string) => string | undefined, getAclWriters: (path: string) => readonly AclWriter[] = () => [],
+  accepted: (path: string) => void = () => undefined): string {
   if (!path.startsWith('/')) throw new InvalidArgumentError(`'${path}' is not an absolute path.`);
 
   const root = getStatus('/');
   if (root === undefined) throw new KeyFileError('EACCES', path, "'/' could not be examined.");
   requireTrusted('/', root, trust, path, getAclWriters);
+  accepted('/');
 
   const pending: string[] = [];
   pushComponents(pending, path);
@@ -161,6 +185,7 @@ export function resolveTrusted(path: string, trust: KeyFileTrust, getStatus: (pa
     }
 
     requireTrusted(candidate, status, trust, path, getAclWriters);
+    accepted(candidate);
     resolved = candidate;
     resolvedType = status.type;
   }
@@ -268,29 +293,141 @@ export function readLink(path: string): string | undefined {
 }
 
 /**
- * The Linux filesystems a trusted file is never read from, by statfs's f_type: network filesystems
- * whose own access control - an NFSv4 ACL, a share's permissions on its server - isn't what lstat
- * and the POSIX ACL show, so an account the checks never see could write there. (Windows refuses
- * every drive but a local fixed one for the same reason.) A filesystem that keeps POSIX permissions
- * and ACLs itself - CephFS, Lustre - and FUSE, which a rootless container's own root can be, aren't
- * among them.
+ * The Linux filesystems a trusted file is never read from, by statfs's f_type (linux/magic.h, and
+ * the out-of-tree drivers' own): those whose files another machine holds or can write, so that an
+ * account the checks never see could change one. They are network filesystems, whose own access
+ * control - an NFSv4 ACL, a share's permissions on its server - isn't what lstat and the POSIX ACL
+ * show; cluster filesystems, and disks several machines share (OCFS2, GFS2), which may keep POSIX
+ * permissions, but where root on any of those machines can write; and the folders a virtual machine
+ * shares with its host (9p, as WSL2's /mnt/c, vboxsf, vmhgfs, prl_fs). (Windows refuses every drive
+ * but a local fixed one for the same reason.) Any type not listed counts as local. FUSE, which a
+ * rootless container's own root can be, isn't among them, but is only accepted when root mounted it
+ * (see {@link FUSE}). The other language bindings refuse the same types.
+ *
+ * Docker Desktop's bind mounts (type "fakeowner", 0x6a656a63, on macOS hosts) are accepted, by
+ * decision D22: inside the container a host folder's files read as root's, whoever owns them on the
+ * host, so the host account decides what passes. That is how a developer bind-mounts key files; in
+ * production, keep trusted files on the container's or host's own filesystem.
  */
 export const NETWORK_FILESYSTEMS: ReadonlyMap<number, string> = new Map([
-  [0x6969, 'NFS'], [0xff534d42, 'CIFS (SMB)'], [0xfe534d42, 'SMB2'], [0x517b, 'SMB'], [0x564c, 'NCP'], [0x5346414f, 'AFS'], [0x73757245, 'Coda'],
+  [0x6969, 'NFS'], [0xff534d42, 'CIFS (SMB)'], [0xfe534d42, 'SMB2'], [0x517b, 'SMB'], [0x564c, 'NCP'], [0x5346414f, 'AFS'],
+  [0x6b414653, 'AFS (kAFS)'], [0x73757245, 'Coda'], [0x01021997, '9P'], [0x786f4256, 'VirtualBox shared folder (vboxsf)'],
+  [0xbacbacbc, 'VMware shared folder (vmhgfs)'], [0x7c7c6673, 'Parallels shared folder (prl_fs)'],
+  [0x00c36400, 'CephFS'], [0x0bd00bd0, 'Lustre'], [0x47504653, 'GPFS'], [0x19830326, 'BeeGFS'], [0x7461636f, 'OCFS2'],
+  [0x01161970, 'GFS2'], [0x20030528, 'OrangeFS'], [0xaad7aaea, 'PanFS'], [0xbeefdead, 'StorNext (SNFS)'], [0x61636673, 'ACFS'],
+  [0x013111a8, 'Ibrix'],
 ]);
 
 /**
- * Refuses `resolved` - a file's path with every link resolved, as {@link resolveTrusted} returns it -
- * if it or any folder above it, up to /, is on one of the {@link NETWORK_FILESYSTEMS}. A path whose
- * filesystem can't be read is refused too. Linux only: on macOS, where a filesystem's type number
- * isn't fixed, {@link verifyLocalMount} asks the kernel instead.
+ * statfs's f_type for FUSE. A FUSE filesystem's daemon answers every lstat, ACL read and open, so it
+ * decides what the checks see: a daemon an ordinary user runs can report its files as root's, mode
+ * 0644. FUSE is accepted only where root mounted it - the mount's user_id, in /proc/self/mountinfo,
+ * is 0 - as a rootless container's own filesystems are.
+ */
+export const FUSE = 0x65735546;
+
+/** One line of /proc/self/mountinfo: the parts {@link fuseMountOf} needs. */
+export interface MountEntry {
+  /** st_dev of the mount's files, as "major:minor". */
+  readonly device: string;
+  /** Where it is mounted, with the kernel's octal escapes undone. */
+  readonly mountPoint: string;
+  /** The filesystem type, such as "fuse.sshfs". */
+  readonly fstype: string;
+  /** The superblock's options, such as "rw,user_id=1000,group_id=1000". */
+  readonly superOptions: string;
+}
+
+/**
+ * Parses /proc/self/mountinfo: "id parent major:minor root mount-point options [optional...] -
+ * fstype source super-options" per line (proc(5)). A line not of that form is skipped.
+ */
+export function parseMountinfo(text: string): MountEntry[] {
+  const mounts: MountEntry[] = [];
+  for (const line of text.split('\n')) {
+    const fields = line.split(' ');
+    const separator = fields.indexOf('-', 6);
+    if (fields.length < 7 || separator < 0 || fields.length < separator + 4) continue;
+    mounts.push({
+      device: fields[2]!,
+      mountPoint: fields[4]!.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8))),
+      fstype: fields[separator + 1]!,
+      superOptions: fields[separator + 3]!,
+    });
+  }
+  return mounts;
+}
+
+/**
+ * The mount `path` (with every link resolved) is on: of the mounts whose files have the device
+ * `device` ("major:minor", from st_dev), the one with the longest mount point holding `path`, and
+ * of those the last mounted, which hides the others. Undefined when none matches.
+ */
+export function fuseMountOf(mounts: readonly MountEntry[], path: string, device: string): MountEntry | undefined {
+  let found: MountEntry | undefined;
+  for (const mount of mounts) {
+    if (mount.device !== device) continue;
+    const point = mount.mountPoint;
+    const holds = point === '/' || path === point || path.startsWith(`${point}/`);
+    if (holds && (found === undefined || point.length >= found.mountPoint.length)) found = mount;
+  }
+  return found;
+}
+
+/** The user id a FUSE mount's user_id= option names, or undefined when it has none or it isn't a number. */
+export function fuseMountOwner(mount: MountEntry): number | undefined {
+  const option = mount.superOptions.split(',').find((each) => each.startsWith('user_id='));
+  const value = option?.slice('user_id='.length);
+  return value !== undefined && /^\d+$/.test(value) ? Number(value) : undefined;
+}
+
+/**
+ * Refuses `item`, which statfs reports as FUSE, unless root mounted it.
  *
  * @param path The path as given, for messages.
- * @param typeOf statfs's f_type for a path; throws when it can't be read.
- * @throws KeyFileError 'EACCES'
+ * @param mountOf The mount `item` is on, or undefined when it can't be found.
+ * @throws KeyFileError 'EPERM'
  */
-export function verifyLocalFilesystem(path: string, resolved: string, typeOf: (path: string) => number = filesystemType): void {
-  for (let item = resolved; ; item = parentOf(item)) {
+export function verifyFuseMount(path: string, item: string, mountOf: (item: string) => MountEntry | undefined): void {
+  let mount: MountEntry | undefined;
+  try {
+    mount = mountOf(item);
+  } catch (error) {
+    throw new KeyFileError('EPERM', path, `'${path}' is not trusted: '${item}' is on FUSE, and its mount couldn't be read from /proc/self/mountinfo (${(error as NodeJS.ErrnoException).code ?? 'EIO'}).`, { cause: error });
+  }
+  // virtiofs reports FUSE's magic number: a folder a virtual machine's host shares (Docker Desktop's
+  // bind mounts, a VM's shared folder), whose owners and modes the host decides (security review R3).
+  if (mount?.fstype === 'virtiofs') {
+    throw new KeyFileError('EPERM', path, `'${path}' is not trusted: '${item}' is in a host-shared virtiofs folder, whose owners and modes `
+      + 'the host decides, not this system. Trusted files are only read from a local filesystem: copy the file into the container or VM.');
+  }
+  if (mount === undefined || !mount.fstype.startsWith('fuse')) {
+    throw new KeyFileError('EPERM', path, `'${path}' is not trusted: '${item}' is on FUSE, and its mount wasn't found in /proc/self/mountinfo.`);
+  }
+  const owner = fuseMountOwner(mount);
+  if (owner !== 0) {
+    throw new KeyFileError('EPERM', path, `'${path}' is not trusted: '${item}' is on a FUSE filesystem (${mount.fstype}) that `
+      + `${owner === undefined ? 'an unknown account' : `user id ${owner}`} mounted, whose daemon decides what every check reads. `
+      + 'Trusted files are only read from FUSE that root mounted.');
+  }
+}
+
+/**
+ * Refuses `resolved` - a file's path with every link resolved, as {@link resolveTrusted} returns it -
+ * if it or any folder above it, up to /, or any of `accepted`, is on one of the
+ * {@link NETWORK_FILESYSTEMS}, or on {@link FUSE} that root didn't mount. A path whose filesystem
+ * can't be read is refused too. Linux only: on macOS, where a filesystem's type number isn't fixed,
+ * {@link verifyLocalMount} asks the kernel instead.
+ *
+ * @param path The path as given, for messages.
+ * @param accepted Every path {@link resolveTrusted} accepted, those before a symbolic link included.
+ * @param typeOf statfs's f_type for a path; throws when it can't be read.
+ * @param mountOf The mount a FUSE path is on (by default from /proc/self/mountinfo and st_dev).
+ * @throws KeyFileError 'EACCES', or 'EPERM' for FUSE that root didn't mount
+ */
+export function verifyLocalFilesystem(path: string, resolved: string, typeOf: (path: string) => number = filesystemType,
+  mountOf: (item: string) => MountEntry | undefined = mountFromProc, accepted: Iterable<string> = []): void {
+  for (const item of itemsToCheck(resolved, accepted)) {
     let type: number;
     try {
       type = typeOf(item);
@@ -300,35 +437,76 @@ export function verifyLocalFilesystem(path: string, resolved: string, typeOf: (p
     // f_type is a signed word where long is 32 bits: compared as the unsigned value the kernel defines.
     const network = NETWORK_FILESYSTEMS.get(type >>> 0);
     if (network !== undefined) {
-      throw untrusted(path, `'${item}' is on ${network}, a network filesystem whose own access control the checks can't see; `
+      throw untrusted(path, `'${item}' is on ${network}, a filesystem other machines can write, by access control the checks can't see; `
         + 'trusted files are only read from a local filesystem');
     }
-    if (item === '/') return;
+    if (type >>> 0 === FUSE) verifyFuseMount(path, item, mountOf);
   }
 }
 
 /**
  * macOS's {@link verifyLocalFilesystem}: refuses `resolved` if it or any folder above it, up to /,
- * is on a filesystem the kernel doesn't count as local - NFS, SMB, AFP, WebDAV - for the same
- * reason: who may write there is decided on a server, where these checks can't see. A path whose
- * filesystem can't be read is refused too.
+ * or any of `accepted`, is on a filesystem the kernel doesn't count as local - NFS, SMB, AFP, WebDAV
+ * - for the same reason: who may write there is decided on a server, where these checks can't see.
+ * A volume an ordinary user mounted - a disk image attached with owners honoured, a FUSE volume - is
+ * refused too: its owners and modes are whatever that user's image or daemon says. So is a path
+ * whose filesystem can't be read.
  *
  * @param path The path as given, for messages.
  * @param filesystemOf The filesystem a path is on (the add-on's statfs), or the errno.
- * @throws KeyFileError 'EACCES'
+ * @param accepted Every path {@link resolveTrusted} accepted, those before a symbolic link included.
+ * @throws KeyFileError 'EACCES', or 'EPERM' for a volume root didn't mount
  */
-export function verifyLocalMount(path: string, resolved: string, filesystemOf: (path: string) => MountedFilesystem | number): void {
-  for (let item = resolved; ; item = parentOf(item)) {
+export function verifyLocalMount(path: string, resolved: string, filesystemOf: (path: string) => MountedFilesystem | number,
+  accepted: Iterable<string> = []): void {
+  for (const item of itemsToCheck(resolved, accepted)) {
     const mounted = filesystemOf(item);
     if (typeof mounted === 'number') throw untrusted(path, `the filesystem '${item}' is on couldn't be read (errno ${mounted})`);
     if (!mounted.local) {
       throw untrusted(path, `'${item}' is on ${mounted.type === '' ? 'a filesystem that isn\'t local' : mounted.type}, a network filesystem whose `
         + "own access control the checks can't see; trusted files are only read from a local filesystem");
     }
-    if (item === '/') return;
+    // Ownership ignored, every file and folder reads as the caller's own, whoever wrote it: the
+    // ownership checks would pass for anything on it.
+    if (mounted.ownershipIgnored === true) {
+      throw untrusted(path, `'${item}' is on a volume mounted with ownership ignored, where every file reads as this account's own; `
+        + "trusted files are only read from a volume that keeps owners (turn off 'Ignore ownership on this volume' in its Get Info)");
+    }
+    if (mounted.owner !== 0) {
+      throw new KeyFileError('EPERM', path, `'${path}' is not trusted: '${item}' is on a volume (${mounted.type}) that `
+        + `${mounted.owner === undefined ? 'an unknown account (the add-on is out of date: run "npm rebuild @runsecure/hkdfguard-securefile")' : `user id ${mounted.owner}`} `
+        + 'mounted, such as a disk image or a FUSE volume, whose owners and modes that account chose. Trusted files are only read from volumes root mounted.');
+    }
   }
+}
+
+// `resolved` and every folder above it, up to /, then each of `accepted` not among them: every
+// directory the path passed through, also those a symbolic link led away from (security review LM7).
+function itemsToCheck(resolved: string, accepted: Iterable<string>): string[] {
+  const items: string[] = [];
+  for (let item = resolved; ; item = parentOf(item)) {
+    items.push(item);
+    if (item === '/') break;
+  }
+  const seen = new Set(items);
+  for (const item of accepted) {
+    if (!seen.has(item)) {
+      seen.add(item);
+      items.push(item);
+    }
+  }
+  return items;
 }
 
 function filesystemType(path: string): number {
   return statfsSync(path).type;
+}
+
+/** The mount `item` is on, from its st_dev and /proc/self/mountinfo. Linux only. */
+export function mountFromProc(item: string): MountEntry | undefined {
+  const dev = statSync(item, { bigint: true }).dev;
+  // glibc's dev_t encoding (gnu_dev_major and gnu_dev_minor).
+  const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn);
+  const minor = (dev & 0xffn) | ((dev >> 12n) & ~0xffn);
+  return fuseMountOf(parseMountinfo(readFileSync('/proc/self/mountinfo', 'utf8')), item, `${major}:${minor}`);
 }

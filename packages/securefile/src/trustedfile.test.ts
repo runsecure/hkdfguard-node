@@ -1,8 +1,10 @@
 import { strict as assert } from 'node:assert';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { describe, it, type TestContext } from 'node:test';
+import { Worker } from 'node:worker_threads';
 import { InvalidArgumentError } from '@runsecure/hkdfguard-abstractions';
 import { keyFileDirectory, windowsCurrentUserSid } from '@runsecure/hkdfguard-test-support';
 import { FILE_TOO_LARGE, KeyFileError, UnsupportedPlatformError } from './errors.js';
@@ -75,8 +77,8 @@ describe('trusted file contents', () => {
   });
 
   it('applies none of a key file\'s rules', () => {
-    // readTrustedKeyFile refuses exactly 32 bytes as a probable plaintext key; a trusted file leaves
-    // its contents to its caller.
+    // The native library refuses a 32-byte key file as a probable plaintext key; a trusted file
+    // leaves its contents to its caller.
     const contents = random(32);
     assert.deepEqual(readBytes(contents), contents);
   });
@@ -171,7 +173,7 @@ describe('readTrustedFile, real files', { skip: !isWindows && !isUnix && 'Window
   it('reads a file through either form with the user trusted, contents unchecked', async (t) => {
     const directory = trustedDirectory(t);
     if (directory === undefined) return;
-    const contents = random(32); // a key file's size: refused by readTrustedKeyFile, not here
+    const contents = random(32); // a key file's size: refused by the native library as a key file, not here
     const path = join(directory, 'secret.enc');
     writeFileSync(path, contents);
 
@@ -256,5 +258,166 @@ describe('readTrustedFile on Linux and macOS, system files', { skip: !isUnix && 
   it('reports a missing file as not found', async () => {
     await assert.rejects(readTrustedFile(`/hkdfguard-missing-${randomBytes(8).toString('hex')}.enc`, KeyFileTrust.administratorsOnly, LIMIT),
       fileError('ENOENT'));
+  });
+});
+
+const MAC_MOUNT_OPT_IN = 'attaches and detaches a disk image: set HKDFGUARD_TEST_MACOS_MOUNT=1';
+
+describe('readTrustedFile on a volume an ordinary user mounted (macOS)', () => {
+  it('refuses a file on it, and a link on it to a trusted file elsewhere', {
+    skip: !(process.platform === 'darwin' && process.arch === 'arm64') ? 'Apple silicon macOS only.'
+      : process.env.HKDFGUARD_TEST_MACOS_MOUNT !== '1' && MAC_MOUNT_OPT_IN,
+  }, (t) => {
+    // `hdiutil attach -owners on` needs no privilege, and gives a local APFS volume that keeps owners,
+    // which only its owner (f_owner) shows to be this account's (security review L28 and LM7).
+    const directory = trustedDirectory(t);
+    if (directory === undefined) return;
+    const image = join(directory, 'volume.dmg');
+    const mountPoint = join(directory, 'mnt');
+    mkdirSync(mountPoint);
+    execFileSync('hdiutil', ['create', '-size', '8m', '-fs', 'APFS', '-volname', 'hkdfguard-probe', image], { stdio: 'ignore' });
+    execFileSync('hdiutil', ['attach', image, '-owners', 'on', '-mountpoint', mountPoint, '-nobrowse'], { stdio: 'ignore' });
+    // Detached here, not in an after hook: the folder's own cleanup would run first and fail on the mount.
+    try {
+      readThroughVolume(directory, mountPoint);
+    } finally {
+      execFileSync('hdiutil', ['detach', mountPoint, '-force'], { stdio: 'ignore' });
+    }
+  });
+});
+
+function readThroughVolume(directory: string, mountPoint: string): void {
+  const outside = join(directory, 'secret.enc');
+  writeFileSync(outside, random(16));
+  assert.equal(readTrustedFileSync(outside, trustCurrentUser(), LIMIT).length, 16);
+
+  const onVolume = join(mountPoint, 'secret.enc');
+  writeFileSync(onVolume, random(16));
+  assert.throws(() => readTrustedFileSync(onVolume, trustCurrentUser(), LIMIT), fileError('EPERM', `user id ${process.geteuid!()} mounted`));
+
+  const link = join(mountPoint, 'link.enc');
+  symlinkSync(outside, link);
+  assert.throws(() => readTrustedFileSync(link, trustCurrentUser(), LIMIT), fileError('EPERM', `'${mountPoint}' is on a volume (apfs)`));
+}
+
+
+describe('KeyFileTrust options (security review L34, H16)', () => {
+  it('refuses a member it does not know, naming the one meant', () => {
+    assert.throws(() => new KeyFileTrust({ unixUserId: [1001] } as never),
+      (e: unknown) => e instanceof InvalidArgumentError && /'KeyFileTrustOptions' has an unknown option 'unixUserId'\. Did you mean 'unixUserIds'\?/.test(e.message));
+  });
+
+  it('reads only its own lists, never a polluted prototype\'s', () => {
+    Object.defineProperty(Object.prototype, 'unixUserIds', { value: [1001], configurable: true, writable: true });
+    try {
+      assert.deepEqual(new KeyFileTrust({}).unixUserIds, []);
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).unixUserIds;
+    }
+  });
+});
+
+// Security review L30 (D18): the add-on makes every async open on two threads of its own, shared by
+// the whole process, and hands each result back to the JavaScript thread - main or Worker - that
+// asked. An open can't be held up on demand here (that takes another process's opportunistic lock),
+// so these show the threads and the hand-back working across threads, and surviving a Worker's end.
+describe('readTrustedFile on Windows, the add-on\'s open threads', { skip: !isWindows && 'Windows only.' }, () => {
+  const WORKER = `
+    const { parentPort, workerData } = require('node:worker_threads');
+    const { readTrustedFile } = require(workerData.trustedfile);
+    const { KeyFileTrust } = require(workerData.trust);
+    const trust = new KeyFileTrust({ windowsPrincipals: [workerData.sid] });
+    Promise.all(workerData.paths.map((path) => readTrustedFile(path, trust, 1024))).then(
+      (read) => parentPort.postMessage({ read: read.map((bytes) => Buffer.from(bytes).toString('hex')) }),
+      (error) => parentPort.postMessage({ error: String(error) }));
+  `;
+  const workerData = (paths: string[]) => ({
+    paths, sid: windowsCurrentUserSid(), trustedfile: join(__dirname, 'trustedfile.js'), trust: join(__dirname, 'trust.js'),
+  });
+
+  function files(directory: string, count: number): { paths: string[]; contents: Uint8Array[] } {
+    const contents = Array.from({ length: count }, () => random(16));
+    const paths = contents.map((bytes, i) => {
+      const path = join(directory, `secret-${i}.enc`);
+      writeFileSync(path, bytes);
+      return path;
+    });
+    return { paths, contents };
+  }
+
+  it('reads many files at once, from the main thread and two Workers, every result to the thread that asked', async (t) => {
+    const directory = trustedDirectory(t);
+    if (directory === undefined) return;
+    const { paths, contents } = files(directory, 24);
+    const expected = contents.map((bytes) => Buffer.from(bytes).toString('hex'));
+    const worker = (slice: string[]) => new Promise<{ read?: string[]; error?: string }>((resolve, reject) => {
+      const running = new Worker(WORKER, { eval: true, workerData: workerData(slice) });
+      running.once('message', (message: { read?: string[]; error?: string }) => {
+        resolve(message);
+        void running.terminate();
+      });
+      running.once('error', reject);
+    });
+    const [main, first, second] = await Promise.all([
+      Promise.all(paths.map((path) => readTrustedFile(path, trustCurrentUser(), LIMIT))),
+      worker(paths.slice(0, 12)),
+      worker(paths.slice(12)),
+    ]);
+    assert.deepEqual(main.map((bytes) => Buffer.from(bytes).toString('hex')), expected);
+    assert.deepEqual(first, { read: expected.slice(0, 12) });
+    assert.deepEqual(second, { read: expected.slice(12) });
+  });
+
+  it('survives a Worker ending with its opens in flight', async (t) => {
+    const directory = trustedDirectory(t);
+    if (directory === undefined) return;
+    const { paths, contents } = files(directory, 16);
+    for (let round = 0; round < 4; round++) {
+      const running = new Worker(WORKER, { eval: true, workerData: workerData(paths) });
+      await new Promise((resolve) => running.once('online', resolve));
+      await running.terminate();
+    }
+    const read = await Promise.all(paths.map((path) => readTrustedFile(path, trustCurrentUser(), LIMIT)));
+    assert.deepEqual(read.map((bytes) => Buffer.from(bytes)), contents.map((bytes) => Buffer.from(bytes)));
+  });
+
+  // In a process of its own, which a request handed to a freed thread-safe function aborts; and one
+  // where only Workers ever load the add-on, so Node would unload it as each ends, its threads running.
+  it('survives Workers ending while their opens are being handed back, the add-on loaded by Workers alone', async (t) => {
+    const directory = trustedDirectory(t);
+    if (directory === undefined) return;
+    const { paths } = files(directory, 16);
+    const script = `
+      const { Worker } = require('node:worker_threads');
+      const workerData = ${JSON.stringify(workerData(paths))};
+      const code = ${JSON.stringify(`${WORKER}; parentPort.postMessage('started');`)};
+      (async () => {
+        for (let round = 0; round < 100; round++) {
+          const running = new Worker(code, { eval: true, workerData });
+          await new Promise((resolve, reject) => { running.once('message', resolve); running.once('error', reject); });
+          await new Promise((resolve) => setTimeout(resolve, round % 5));
+          await running.terminate();
+        }
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        process.stdout.write('done');
+      })();
+    `;
+    const { status, stdout, stderr } = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 100_000 });
+    assert.deepEqual({ status, stdout, stderr }, { status: 0, stdout: 'done', stderr: '' });
+  });
+
+  // Security review H16, to confirm on Windows: GetFinalPathNameByHandleW names one path of a file,
+  // and the final-path check expects the one opened. With two hard links, which does it give?
+  it('reads a file with two hard links through either name', async (t) => {
+    const directory = trustedDirectory(t);
+    if (directory === undefined) return;
+    const contents = random(16);
+    const first = join(directory, 'first.enc');
+    const second = join(directory, 'second.enc');
+    writeFileSync(first, contents);
+    linkSync(first, second);
+    assert.deepEqual(await readTrustedFile(first, trustCurrentUser(), LIMIT), contents);
+    assert.deepEqual(await readTrustedFile(second, trustCurrentUser(), LIMIT), contents);
+    assert.deepEqual(readTrustedFileSync(second, trustCurrentUser(), LIMIT), contents);
   });
 });

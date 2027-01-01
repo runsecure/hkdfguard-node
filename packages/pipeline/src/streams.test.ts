@@ -7,15 +7,15 @@ import { EOL, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
 import { describe, it, type TestContext } from 'node:test';
-import { configurationPurpose, type PipelineDataProtector } from '@runsecure/hkdfguard-abstractions';
+import { configurationPurpose } from '@runsecure/hkdfguard-abstractions';
 import { FilePerSecretCache } from '@runsecure/hkdfguard-cache';
-import { AesGcmCryptoProviderFactory, AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-aesgcm256';
+import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DataEncryptionKey, DefaultFormatProvider, KeyRing } from '@runsecure/hkdfguard-dek';
 import { KeyFileTrust } from '@runsecure/hkdfguard-securefile';
 import {
-  CollectingStream, decryptPipelineValue, FakeKeyWrapper, keyFileDirectory, PIPELINE_FORMAT_LIMIT, readTar, windowsCurrentUserSid,
+  CollectingStream, decryptPipelineValue, dekOf, keyFileDirectory, PIPELINE_FORMAT_LIMIT, readTar, TestProvider, windowsCurrentUserSid,
 } from '@runsecure/hkdfguard-test-support';
-import { SecretPipelineWriter, type SecretRequest } from './index.js';
+import { SecretPipelineWriter, type SecretPipelineWriterOptions, type SecretRequest } from './index.js';
 import { tarArchive } from './tar.js';
 
 // The stream writes - a tar archive of the files, and the JSON object - beyond what the shared
@@ -27,8 +27,9 @@ const utf8 = (s: string) => new TextEncoder().encode(s);
 
 /** A writer over values held in memory: a name maps to its whole value, or is missing when absent. */
 class InMemoryWriter extends SecretPipelineWriter {
-  constructor(protector: PipelineDataProtector, private readonly secrets: ReadonlyMap<string, string>, names = [...secrets.keys()]) {
-    super(protector, names, () => true);
+  constructor(protector: PipelineDataProtector, private readonly secrets: ReadonlyMap<string, string>, names = [...secrets.keys()],
+    options?: SecretPipelineWriterOptions) {
+    super(protector, names, () => true, undefined, options);
   }
 
   protected override async readSecret(name: string, requests: readonly SecretRequest[], values: Map<string, string>): Promise<void> {
@@ -48,8 +49,8 @@ const SECRETS = new Map([
   [LONG_NAME, 'long'],
 ]);
 
-async function pulled(t: TestContext, secrets: ReadonlyMap<string, string> = SECRETS): Promise<{ protector: AesGcmPipelineDataProtector; writer: InMemoryWriter }> {
-  const protector = new AesGcmPipelineDataProtector(new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT), 3);
+async function pulled(t: TestContext, secrets: ReadonlyMap<string, string> = SECRETS): Promise<{ protector: PipelineDataProtector; writer: InMemoryWriter }> {
+  const protector = new PipelineDataProtector(new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT), 3);
   t.after(() => protector.close());
   const writer = new InMemoryWriter(protector, secrets);
   await writer.pullSecrets();
@@ -58,8 +59,9 @@ async function pulled(t: TestContext, secrets: ReadonlyMap<string, string> = SEC
 
 /** The key ring the application holds once the protector's key is wrapped and unwrapped. */
 async function ringFor(t: TestContext, protector: PipelineDataProtector): Promise<KeyRing> {
-  const key = new Uint8Array(Buffer.from(new TextDecoder().decode(protector.keyBase64()), 'base64'));
-  const provider = await new AesGcmCryptoProviderFactory().create(new FakeKeyWrapper(key), utf8('wrapped'), { expirySeconds: 60 });
+  const key = await dekOf(protector);
+  const provider = new TestProvider(); // AES-256-GCM over the key, as a key file's provider would be
+  provider.key.set(key);
   const ring = new KeyRing(new DefaultFormatProvider());
   ring.add(protector.keyVersion, new DataEncryptionKey(provider));
   t.after(() => ring.close());
@@ -95,9 +97,9 @@ describe('SecretPipelineWriter: the JSON object', () => {
   });
 
   it('is an empty object when the pull found nothing', async (t) => {
-    const protector = new AesGcmPipelineDataProtector(new DefaultFormatProvider(), 3);
+    const protector = new PipelineDataProtector(new DefaultFormatProvider(), 3);
     t.after(() => protector.close());
-    const writer = new InMemoryWriter(protector, new Map(), ['absent']);
+    const writer = new InMemoryWriter(protector, new Map(), ['absent'], { allowPartial: true });
     await assert.rejects(writer.pullSecrets(), { code: 'ERR_HKDFGUARD_SECRETS_NOT_FOUND' });
     const folder = await scratchFolder(t);
     const stdin = new CollectingStream();
@@ -111,9 +113,9 @@ describe('SecretPipelineWriter: the JSON object', () => {
 
   it('escapes what a format provider might write as valid JSON', async (t) => {
     const formatter = new DefaultFormatProvider();
-    const odd = { format: (v: Parameters<typeof formatter.format>[0]) => `"\\\n${formatter.format(v)}`, parse: formatter.parse.bind(formatter),
+    const odd = { format: (version: number, value: Uint8Array) => `"\\\n${formatter.format(version, value)}`, parse: formatter.parse.bind(formatter),
       maxDecryptedLength: formatter.maxDecryptedLength.bind(formatter) };
-    const protector = new AesGcmPipelineDataProtector(odd, 3);
+    const protector = new PipelineDataProtector(odd, 3);
     t.after(() => protector.close());
     const writer = new InMemoryWriter(protector, new Map([['item', 'x']]));
     await writer.pullSecrets();

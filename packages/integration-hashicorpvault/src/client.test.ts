@@ -1,5 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { Readable } from 'node:stream';
+import { inspect } from 'node:util';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { ClosedError, HkdfGuardError } from '@runsecure/hkdfguard-abstractions';
 import { readBody } from './body.js';
@@ -152,6 +153,15 @@ describe('VaultClient requests', () => {
     assert.throws(() => client.setCustomHeaders({ 'X-Vault-Token': ['x'] }), RangeError);
     assert.throws(() => client.setCustomHeaders({ Host: ['x'] }), RangeError);
     assert.throws(() => client.setCustomHeaders({ 'X-Bad': ['a\nb'] }), RangeError);
+  });
+
+  it('sends custom headers named like Object.prototype properties as given', async () => {
+    const client = h.client();
+    client.setCustomHeaders({ constructor: ['c'], toString: ['t'] });
+    await client.read('a');
+    const received = h.vault.single();
+    assert.equal(received.header('constructor'), 'c');
+    assert.equal(received.header('toString'), 't');
   });
 
   it("replaces the client's content type with a custom one", async () => {
@@ -308,6 +318,12 @@ describe('VaultClient requests', () => {
       }
     }
     assert.equal(h.vault.requests.length, 0);
+    // The path isn't quoted: a caller's path may hold a credential.
+    const secret = 'hvs.CAESIs3cret';
+    for (const path of [`${secret}?x`, `${secret}/../a`]) {
+      await assert.rejects(client.read(path), (e: Error) => !e.message.includes(secret) && /The path \(\d+ characters\)/.test(e.message), path);
+    }
+    await assert.rejects(client.secrets.kvV2Read(`${secret}/..`), (e: Error) => !e.message.includes(secret) && /A path parameter \(\d+ characters\)/.test(e.message));
     // A dot inside a name is a name.
     await client.read('secret/data/app.v2/..config');
     assert.equal(h.vault.single().target, '/v1/secret/data/app.v2/..config');
@@ -379,22 +395,52 @@ describe('VaultClient requests', () => {
     }
   });
 
-  it("quotes no more than the start of a body that isn't Vault's, and none of a JSON one listing no errors", async () => {
+  it("quotes none of a body that isn't Vault's error list, keeping it in rawResponseBytes", async () => {
     const page = `<html>${'proxy error '.repeat(200)}</html>`;
     h.vault.answer(502, page);
     // A KV v2 read of a deleted version: 404, the secret's metadata, no errors.
     h.vault.answer(404, '{"data":{"data":null,"metadata":{"custom_metadata":{"owner":"payroll"},"deletion_time":"2026-01-01T00:00:00Z"}}}');
     const client = h.client({ retry: { retryMax: 0 } });
     await assert.rejects(client.read('a'), (error: VaultResponseError) => {
-      assert.ok(error.message.startsWith('502 Bad Gateway: <html>proxy error'));
-      assert.ok(error.message.endsWith(`... (${Buffer.byteLength(page)} bytes)`), error.message);
-      assert.ok(error.message.length < 600);
+      assert.equal(error.message, '502 Bad Gateway');
       assert.equal(Buffer.from(error.rawResponseBytes!).toString(), page);
       return true;
     });
     await assert.rejects(client.read('a'), (error: VaultResponseError) => {
       assert.equal(error.message, '404 Not Found');
       assert.ok(Buffer.from(error.rawResponseBytes!).toString().includes('payroll'));
+      return true;
+    });
+  });
+
+  it('keeps the body out of JSON, its own keys and inspect, and keeps at most 64 KiB of it', async () => {
+    const secret = '{"data":{"metadata":{"custom_metadata":{"password":"hunter2-secret"}}}}';
+    h.vault.answer(404, secret);
+    h.vault.answer(502, 'x'.repeat(VaultResponseError.MAX_RAW_RESPONSE_BYTES + 10));
+    h.vault.answer(400, `{"errors":["bad\\nline ${'e'.repeat(5000)}"]}`);
+    const client = h.client({ retry: { retryMax: 0 } });
+    await assert.rejects(client.read('a'), (error: VaultResponseError) => {
+      const json = JSON.stringify(error);
+      assert.ok(!json.includes('hunter2') && !json.includes('rawResponseBytes'), json);
+      assert.deepEqual(JSON.parse(json), {
+        name: error.name, code: 'ERR_HKDFGUARD_VAULT_REQUEST', message: '404 Not Found', statusCode: 404,
+        requestMethod: 'GET', requestUrl: error.requestUrl, errors: [],
+      });
+      assert.ok(!Object.keys(error).includes('rawResponseBytes'));
+      assert.ok(!inspect(error).includes('hunter2'));
+      assert.equal(Buffer.from(error.rawResponseBytes!).toString(), secret);
+      assert.throws(() => { (error as { rawResponseBytes: unknown }).rawResponseBytes = undefined; }, TypeError);
+      return true;
+    });
+    await assert.rejects(client.read('a'), (error: VaultResponseError) => {
+      assert.equal(error.rawResponseBytes!.length, VaultResponseError.MAX_RAW_RESPONSE_BYTES);
+      return true;
+    });
+    await assert.rejects(client.read('a'), (error: VaultResponseError) => {
+      const errors = JSON.parse(JSON.stringify(error)).errors as string[];
+      assert.equal(errors.length, 1);
+      assert.ok(errors[0]!.length < 1000 && !errors[0]!.includes('\n'), errors[0]);
+      assert.equal(error.errors[0]!.length, 5009);
       return true;
     });
   });
@@ -466,6 +512,25 @@ describe('VaultClient requests', () => {
       assert.equal(error.redirectLocation, `${h.vault.address}/v1/elsewhere`);
       return true;
     });
+  });
+
+  it("keeps a redirect's and a request's query, fragment and user info out of the error", async () => {
+    h.vault.answer(307, '', { Location: '/v1/elsewhere?token=hvs.s3cret#frag' });
+    await assert.rejects(h.client().read('a'), (error: VaultRedirectError) => {
+      assert.equal(error.redirectLocation, `${h.vault.address}/v1/elsewhere`);
+      assert.ok(!JSON.stringify({ ...error, message: error.message }).includes('s3cret'));
+      return true;
+    });
+    h.vault.answer(403, '{"errors":["permission denied"]}');
+    await assert.rejects(h.client({ retry: { retryMax: 0 } }).list('secret/metadata'), (error: VaultResponseError) => {
+      assert.ok(!error.requestUrl.includes('?'), error.requestUrl);
+      return true;
+    });
+    const response = new VaultResponseError('400', 400, [], undefined, 'GET', 'https://user:hvs.s3cret@vault.example.com/v1/a?x=hvs.s3cret#hvs.s3cret');
+    assert.equal(response.requestUrl, 'https://vault.example.com/v1/a');
+    const redirect = new VaultRedirectError(302, 'redirects are disabled', 'https://u:p@b.example.com/v1/b?q=1', 'GET', 'https://a.example.com/v1/a?q=1');
+    assert.equal(redirect.redirectLocation, 'https://b.example.com/v1/b');
+    assert.equal(redirect.requestUrl, 'https://a.example.com/v1/a');
   });
 
   it('reads a value of JSON the generic methods return', async () => {

@@ -1,11 +1,12 @@
 import { strict as assert } from 'node:assert';
+import { Agent as HttpsAgent } from 'node:https';
 import { Readable } from 'node:stream';
 import { describe, it, type TestContext } from 'node:test';
 import {
   GetSecretValueCommand, SecretsManagerClient, SecretsManagerServiceException, type SecretsManagerClientConfig,
 } from '@aws-sdk/client-secrets-manager';
-import { HkdfGuardError, InvalidArgumentError, isZero, type PipelineDataProtector } from '@runsecure/hkdfguard-abstractions';
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-aesgcm256';
+import { HkdfGuardError, InvalidArgumentError, isZero } from '@runsecure/hkdfguard-abstractions';
+import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { decryptPipelineValue, PIPELINE_FORMAT_LIMIT, secretPipelineWriterContract } from '@runsecure/hkdfguard-test-support';
 import { AwsSecretsManagerSecretPipelineWriter, InvalidSecretDataError, SecretsNotFoundError, type GetSecretValueClient } from './index.js';
@@ -141,7 +142,7 @@ function recordOutputs(client: SecretsManagerClient): Record<string, unknown>[] 
   return outputs;
 }
 
-const newProtector = () => new AesGcmPipelineDataProtector(new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT), 3);
+const newProtector = () => new PipelineDataProtector(new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT), 3);
 
 /** A fake, a client sending to it, a protector, and writers over them - all closed when the test ends. */
 function setUp(t: TestContext) {
@@ -165,7 +166,7 @@ secretPipelineWriterContract('AwsSecretsManagerSecretPipelineWriter over a fake 
     const client = aws.client(t);
     return {
       // No key ring anywhere: the only key is the protector's.
-      createWriter: (protector, secretNames) => new AwsSecretsManagerSecretPipelineWriter(protector, secretNames, client),
+      createWriter: (protector, secretNames, options) => new AwsSecretsManagerSecretPipelineWriter(protector, secretNames, client, options),
       setText: (name, text) => aws.setString(name, text),
       setKeys: (name, json) => aws.setString(name, json),
       failReads: () => {
@@ -253,6 +254,21 @@ describe('AwsSecretsManagerSecretPipelineWriter', () => {
     });
   }
 
+  for (const [body, answered] of [
+    ['{"Name":"other","SecretString":"s3cret"}', "'other'"],
+    ['{"Name":"ITEM","SecretString":"s3cret"}', "'ITEM'"],
+    ['{"SecretString":"s3cret"}', 'no name'],
+  ] as const) {
+    it(`refuses a response for another secret, keeping nothing: ${body}`, async (t) => {
+      const { aws, create } = setUp(t);
+      aws.rawBody = body;
+      const writer = create(['item']);
+      await assert.rejects(writer.pullSecrets(), (e: unknown) => e instanceof InvalidSecretDataError
+        && e.message === `Secrets Manager answered a request for secret 'item' with ${answered}.`);
+      assert.equal(writer.protectedSecrets.size, 0);
+    });
+  }
+
   it('refuses a client whose send never runs the command\'s middleware', async (t) => {
     const { protector } = setUp(t);
     const canned: GetSecretValueClient = { send: async () => ({ SecretString: 's3cret' }) };
@@ -306,4 +322,49 @@ describe('AwsSecretsManagerSecretPipelineWriter', () => {
     assert.equal(AwsSecretsManagerSecretPipelineWriter.isValidSecretName(undefined), false);
     assert.equal(AwsSecretsManagerSecretPipelineWriter.isValidSecretName('a:b'), false);
   });
+});
+
+describe('AwsSecretsManagerSecretPipelineWriter: a client that would not protect the secret', () => {
+  const credentials = { accessKeyId: 'testing', secretAccessKey: 'testing' };
+
+  it('refuses http but to this host, before the request is sent', async (t) => {
+    const aws = new FakeSecretsManager();
+    aws.setString('item', 's3cret');
+    for (const endpoint of ['http://10.0.0.1', 'http://localhost.example']) {
+      await assert.rejects(read(t, new SecretsManagerClient({ region: 'us-east-1', credentials, requestHandler: aws.requestHandler as never, endpoint })),
+        (e: unknown) => e instanceof InvalidArgumentError && /must be https/.test(e.message), endpoint);
+    }
+    assert.deepEqual(aws.gets, []);
+    for (const endpoint of ['http://127.0.0.1:4566', 'http://localhost:4566', 'http://[::1]:4566']) {
+      await read(t, new SecretsManagerClient({ region: 'us-east-1', credentials, requestHandler: aws.requestHandler as never, endpoint }));
+    }
+    assert.equal(aws.gets.length, 3);
+  });
+
+  it("refuses an agent that doesn't verify the server's certificate", async (t) => {
+    // Never reached: 192.0.2.1 is reserved for documentation.
+    const endpoint = 'https://192.0.2.1';
+    const refused = (why: RegExp) => (e: unknown) => e instanceof InvalidArgumentError && why.test(e.message);
+    const client = (httpsAgent?: HttpsAgent) => new SecretsManagerClient({ region: 'us-east-1', credentials, endpoint, maxAttempts: 1,
+      requestHandler: { httpsAgent, connectionTimeout: 50 } });
+    await assert.rejects(read(t, client(new HttpsAgent({ rejectUnauthorized: false }))), refused(/rejectUnauthorized: false/));
+    await assert.rejects(read(t, client(new HttpsAgent({ checkServerIdentity: () => undefined }))), refused(/checkServerIdentity of its own/));
+
+    const saved = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+    try {
+      await assert.rejects(read(t, client()), refused(/NODE_TLS_REJECT_UNAUTHORIZED=0/));
+      // This agent verifies whatever the variable says, so the request is sent, to no one.
+      await assert.rejects(read(t, client(new HttpsAgent({ rejectUnauthorized: true }))), (e: unknown) => !(e instanceof InvalidArgumentError));
+    } finally {
+      if (saved === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+      else process.env.NODE_TLS_REJECT_UNAUTHORIZED = saved;
+    }
+  });
+
+  async function read(t: TestContext, client: SecretsManagerClient): Promise<void> {
+    const protector = newProtector();
+    t.after(() => { client.destroy(); protector.close(); });
+    await new AwsSecretsManagerSecretPipelineWriter(protector, ['item'], client).pullSecrets();
+  }
 });

@@ -1,5 +1,6 @@
 import { INVALID_SPAN_CONTEXT, metrics, SpanStatusCode, trace, type Attributes, type Meter, type Span, type Tracer } from '@opentelemetry/api';
 import { AttributeNames, EventNames } from './names.js';
+import { redactedError } from './redact.js';
 
 /** Runs a call into the application's tracer so that an exception from it can't change what the operation being traced does. */
 function quietly(action: () => void): void {
@@ -57,7 +58,9 @@ export class ComponentTelemetry {
     return this.#flag.value;
   }
 
+  /** @throws TypeError `value` isn't a boolean: 'false' or 0 from an environment variable would read as on (security review L35). */
   set enableSensitiveLogging(value: boolean) {
+    if (typeof value !== 'boolean') throw new TypeError(`enableSensitiveLogging must be true or false, not a ${value === null ? 'null' : typeof value}.`);
     this.#flag.value = value;
   }
 
@@ -68,19 +71,42 @@ export class ComponentTelemetry {
    *
    * The tracer is the application's code, and nothing it throws changes the outcome: `operation`
    * runs exactly once, and what it returned or threw is what the caller gets, whether the tracer
-   * failed to start the span, to record on it or to end it. Otherwise a tracing fault could fail an
+   * failed to start the span, to record on it or to end it, and whatever its startActiveSpan returns
+   * (a wrapper that drops the callback's result, or never calls it). Otherwise a tracing fault could fail an
    * operation that had already taken effect - a key added to a ring, say - or hide its real error.
+   * A tracer that doesn't call back before startActiveSpan returns gets the operation run untraced
+   * then; if it calls back later, that span is only ended, and the operation doesn't run again.
+   *
+   * Give `names` when the error could quote a secret's name: called once `operation` has failed, it
+   * returns every such name, and the span records the error as {@link loggedError} gives it. The
+   * caller still gets the error itself.
    */
-  withSpan<T>(spanName: string, operation: (span: Span) => T): T {
+  withSpan<T>(spanName: string, operation: (span: Span) => T, names?: () => readonly string[]): T {
+    const record = (span: Span, error: unknown): void => quietly(() => {
+      let recorded: unknown;
+      try {
+        recorded = names === undefined ? error : this.loggedError(error, ...names());
+      } catch {
+        // The names are unknown (what was looked up wasn't a string, say), so the message can't be shown.
+        recorded = new Error('The failure could not be described.');
+      }
+      recordException(span, recorded);
+    });
     // Held in an object: the compiler can't see a closure's assignment to a local variable.
-    const ran: { outcome?: { value: T } | { error: unknown } } = {};
+    const ran: { outcome?: { value: T } | { error: unknown }; abandoned?: boolean } = {};
     const traced = (span: Span): T => {
+      // Called after the fallback ran the operation untraced, or a second time: never run it again
+      // - a late decrypt would write plaintext into a buffer the caller may already have wiped.
+      if (ran.abandoned || ran.outcome !== undefined) {
+        quietly(() => span.end());
+        return undefined as T;
+      }
       let result: T;
       try {
         result = operation(span);
       } catch (error) {
         ran.outcome = { error };
-        quietly(() => recordException(span, error));
+        record(span, error);
         quietly(() => span.end());
         throw error;
       }
@@ -92,7 +118,7 @@ export class ComponentTelemetry {
             return value;
           },
           (error: unknown) => {
-            quietly(() => recordException(span, error));
+            record(span, error);
             quietly(() => span.end());
             throw error;
           },
@@ -106,15 +132,38 @@ export class ComponentTelemetry {
     };
 
     try {
-      return this.tracer.startActiveSpan(spanName, traced);
+      // What the tracer returns is ignored: a wrapper that drops the callback's result would otherwise
+      // make encrypt and decrypt return undefined.
+      this.tracer.startActiveSpan(spanName, traced);
     } catch {
-      const { outcome } = ran;
-      // The tracer threw before running the operation: run it untraced.
-      if (outcome === undefined) return operation(trace.wrapSpanContext(INVALID_SPAN_CONTEXT));
-      // The operation ran: its own error, or its result, stands - not whatever the tracer threw after it.
-      if ('error' in outcome) throw outcome.error;
-      return outcome.value;
+      // Whatever the tracer threw is ignored as well: the operation's own outcome, below, stands.
     }
+    const { outcome } = ran;
+    // The tracer threw before running the operation, or never ran it: run it untraced, and make a
+    // later call of traced a no-op.
+    if (outcome === undefined) {
+      ran.abandoned = true;
+      return operation(trace.wrapSpanContext(INVALID_SPAN_CONTEXT));
+    }
+    // The operation ran: its own error (even one the tracer swallowed), or its result, stands.
+    if ('error' in outcome) throw outcome.error;
+    return outcome.value;
+  }
+
+  /**
+   * `error` as a log entry or span may show it: `error` itself while sensitive logging is enabled;
+   * otherwise a copy with every occurrence of each of `names` replaced by {@link REDACTED_NAME}, so a
+   * failure never names a secret unless sensitive logging is on. Pass every name the failure could
+   * quote: the one looked up, and any it was looked up under (see {@link loggedNames}).
+   *
+   * A name is matched ignoring ASCII case, as written and as a URL, a quoted string or JSON escapes
+   * it, wherever it appears - also inside a longer word, since a service may quote it with something
+   * attached (an AWS ARN ends "name-AbCdEf"). So a message can lose more than the name. Only a name of
+   * one or two bytes is matched as a whole token. The copy keeps the error's name, message, stack and
+   * code; its causes appear in the stack alone. Throw the original: this is for logs and spans.
+   */
+  loggedError(error: unknown, ...names: readonly string[]): unknown {
+    return this.enableSensitiveLogging ? error : redactedError(error, names);
   }
 
   /**
@@ -153,13 +202,12 @@ const root = new ComponentTelemetry('HkdfGuard');
 /**
  * One {@link ComponentTelemetry} per component in the library. Root, Cache, DataProtection, and
  * EncryptedConfiguration share one sensitive-logging flag (set any of them, all four read the new
- * value); CryptoProviderAesGcm256 and KeyWrapping each keep their own.
+ * value); CryptoProviderManaged keeps its own.
  */
 export const HkdfGuardTelemetry = {
   root,
   cache: new ComponentTelemetry('HkdfGuard.Cache', root),
   dataProtection: new ComponentTelemetry('HkdfGuard.DataEncryptionKey', root),
   encryptedConfiguration: new ComponentTelemetry('HkdfGuard.EncryptedConfiguration', root),
-  cryptoProviderAesGcm256: new ComponentTelemetry('HkdfGuard.CryptoProvider.AesGcm256'),
-  keyWrapping: new ComponentTelemetry('HkdfGuard.KeyWrapping.V1'),
+  cryptoProviderManaged: new ComponentTelemetry('HkdfGuard.CryptoProvider.Managed'),
 } as const;

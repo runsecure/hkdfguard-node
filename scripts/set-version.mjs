@@ -12,7 +12,12 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const version = process.argv[2];
-if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$/.test(version ?? '')) {
+// Semantic versioning's own rule, as npm applies it: no number with a leading zero, in the version or
+// as a numeric pre-release identifier.
+const NUMBER = '(0|[1-9]\\d*)';
+const IDENTIFIER = '(0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)';
+const SEMVER = new RegExp(`^${NUMBER}\\.${NUMBER}\\.${NUMBER}(-${IDENTIFIER}(\\.${IDENTIFIER})*)?$`);
+if (!SEMVER.test(version ?? '')) {
   console.error('usage: node scripts/set-version.mjs <MAJOR.MINOR.PATCH[-suffix]>');
   process.exit(2);
 }
@@ -42,4 +47,4 @@ for (const file of files) {
     console.log(`updated ${file.slice(root.length + 1)}`);
   }
 }
-console.log(`\nEvery published package is now ${version}. Next: npm install, commit, git tag v${version}.`);
+console.log(`\nEvery published package is now ${version}. Next: npm install, commit and merge to main, then gh workflow run release.yml --ref main -f version=${version}.`);

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { CertificateOptionsValidator, currentPlatform, InvalidCertificateOptionsError, validateCertificateOptions, type CertificateOptions } from './index.js';
+import {
+  certificateOptionsFromJson, CertificateOptionsLoader, CertificateOptionsValidator, currentPlatform, InvalidCertificateOptionsError, validateCertificateOptions,
+  type CertificateOptions,
+} from './index.js';
 
 const store = { storeLocation: 'LocalMachine', storeName: 'My', subject: 'CN=api.example.com' };
 // A path is judged by the host's rules, as .NET judges it: these are absolute on the host the tests run on.
@@ -56,6 +59,27 @@ describe('CertificateOptionsValidator', () => {
     }
   });
 
+  it('takes an optional Thumbprint of 40 or 64 hex digits, and an optional Issuer that is a distinguished name', () => {
+    const validator = new CertificateOptionsValidator('windows');
+    for (const thumbprint of ['ab'.repeat(20), 'AB'.repeat(32), 'ab:'.repeat(31) + 'ab', ' \u200eAB-cd\tEF'.repeat(1) + '0'.repeat(34), '\ufeff' + 'a'.repeat(64) + '\u200f']) {
+      assert.deepEqual(validator.validate({ windows: { subject: 'CN=a' }, thumbprint }), [], thumbprint);
+    }
+    for (const thumbprint of ['', 'ab'.repeat(19), 'a'.repeat(63), 'g'.repeat(40), 'ab_'.repeat(20), 'a'.repeat(40) + ' '.repeat(217)]) {
+      assert.ok(validator.validate({ windows: { subject: 'CN=a' }, thumbprint }).some((f) => f.startsWith("Thumbprint must be a certificate's SHA-1 (40 hex digits)")),
+        JSON.stringify(thumbprint));
+    }
+    assert.ok(validator.validate({ file: { path: abs('a.pfx'), passwordSecretName: 'pw' }, thumbprint: 42 as unknown as string })
+      .includes("Thumbprint must be a certificate's SHA-1 (40 hex digits) or SHA-256 (64 hex digits) thumbprint, not a value of type number."));
+    // Subject is optional only with a Thumbprint.
+    assert.deepEqual(validator.validate({ windows: {}, thumbprint: 'ab'.repeat(20) }), []);
+    assert.ok(validator.validate({ windows: {} }).includes(
+      'Windows.Subject is required unless Thumbprint is set: the certificate\'s subject distinguished name, e.g. "CN=api.example.com".'));
+    assert.deepEqual(validator.validate({ windows: { subject: 'CN=a', issuer: 'CN=Contoso CA, O=Contoso' } }), []);
+    for (const issuer of ['', 'Contoso CA', 'XX=a']) {
+      assert.ok(validator.validate({ windows: { subject: 'CN=a', issuer } }).some((f) => f.startsWith('Windows.Issuer must be a distinguished name')), issuer);
+    }
+  });
+
   it('refuses a store location or name that is not one', () => {
     const failures = new CertificateOptionsValidator('windows').validate({ windows: { storeLocation: 'Nowhere', storeName: 'Mine', subject: 'CN=a' } });
     assert.ok(failures.includes('Windows.StoreLocation must be CurrentUser or LocalMachine, not Nowhere.'));
@@ -96,6 +120,29 @@ describe('CertificateOptionsValidator', () => {
       const failures = validator.validate({ linux: { keyUri, certificateFile: abs('a') } });
       assert.ok(failures.some((f) => f.startsWith('Linux.KeyUri must be')), keyUri);
       assert.ok(!failures.join('\n').includes('1234'), keyUri);
+    }
+  });
+
+  it("refuses a pkcs11: URI holding the token's PIN, on every host, without repeating it", () => {
+    const withPin = ['pkcs11:token=t;object=k?pin-value=1234', 'pkcs11:token=t;pin-value=1234;object=k', 'pkcs11:token=t?module-name=p11&pin-value=1234',
+      'pkcs11:token=t;PIN-VALUE=1234', 'pkcs11:token=t; pin-value =1234', 'pkcs11:token=t;pin%2Dvalue=1234', 'pkcs11:token=t;%70in-value=1234',
+      'pkcs11:pin-value=1234', 'pkcs11:token=t?pin-value'];
+    for (const platform of ['linux', 'windows', 'macos']) {
+      const validator = new CertificateOptionsValidator(platform);
+      for (const keyUri of withPin) {
+        const failures = validator.validate({ linux: { provider: 'pkcs11', keyUri, certificateFile: abs('a') } });
+        assert.ok(failures.some((f) => f.startsWith("Linux.KeyUri holds the token's PIN (pin-value)") && f.includes('pin-source=file:')), `${platform} ${keyUri}`);
+        assert.ok(!failures.join('\n').includes('1234'), `${platform} ${keyUri}`);
+      }
+    }
+    // Off Linux the scheme is matched in any case, since no other rule refuses the URI there.
+    assert.ok(new CertificateOptionsValidator('windows').validate({ linux: { keyUri: 'PKCS11:token=t?pin-value=1234', certificateFile: abs('a') } })
+      .some((f) => f.startsWith("Linux.KeyUri holds the token's PIN")));
+    // Another attribute naming a PIN's source, or holding "pin-value" in a value, is not a PIN.
+    const linux = new CertificateOptionsValidator('linux');
+    for (const keyUri of ['pkcs11:token=t;object=k?pin-source=file:/run/pin', 'pkcs11:token=pin-value;object=k', 'pkcs11:token=t;object=pin-value=x',
+      'pkcs11:token=t;pin-values=1', 'pkcs11:token=t;object=k%ZZ']) {
+      assert.deepEqual(linux.validate({ linux: { provider: 'pkcs11', keyUri, certificateFile: abs('a') } }), [], keyUri);
     }
   });
 
@@ -148,5 +195,45 @@ describe('CertificateOptionsValidator', () => {
     assert.equal(new CertificateOptionsValidator().platform, currentPlatform());
     assert.deepEqual(validateCertificateOptions({ file: { path: abs('tls.pfx'), passwordSecretName: 'pw' } }), []);
     assert.throws(() => new CertificateOptionsValidator().validate(null as unknown as CertificateOptions), TypeError);
+  });
+});
+
+describe('strict option names (security review L33, L34, H16)', () => {
+  const file = { path: '/etc/myapp/tls.pfx', passwordSecretName: 'tls-pfx-password' };
+  const thumbprint = 'a'.repeat(64);
+
+  it('refuses a member spelt as configuration spells it, naming the spelling meant', () => {
+    const validator = new CertificateOptionsValidator('linux');
+    assert.deepEqual(validator.validate({ file, Thumbprint: thumbprint } as CertificateOptions),
+      ["'CertificateOptions' has an unknown option 'Thumbprint'. Options built in code spell it 'thumbprint'."]);
+    assert.deepEqual(new CertificateOptionsValidator('windows').validate({ windows: { subject: 'CN=api', Issuer: 'CN=CA' } } as CertificateOptions),
+      ["'CertificateOptions.windows' has an unknown option 'Issuer'. Options built in code spell it 'issuer'."]);
+    assert.match(validator.validate({ file: { ...file, allowUnprotectedPrivatekey: true } } as CertificateOptions)[0]!,
+      /'CertificateOptions\.file' has an unknown option 'allowUnprotectedPrivatekey'/);
+  });
+
+  it('the loader refuses one before opening anything, whatever its validator says', async () => {
+    const lenient = { validate: () => [] } as unknown as CertificateOptionsValidator;
+    await assert.rejects(new CertificateOptionsLoader({ validator: lenient }).load({ file, Thumbprint: thumbprint } as CertificateOptions, 'api'),
+      (e: unknown) => e instanceof InvalidCertificateOptionsError && /unknown option 'Thumbprint'/.test(e.message));
+  });
+
+  it('reads only the options\' own members, never a polluted prototype\'s', () => {
+    Object.defineProperty(Object.prototype, 'allowUnprotectedPrivateKey', { value: true, configurable: true, writable: true });
+    try {
+      const failures = new CertificateOptionsValidator('linux').validate({ file: { path: '/etc/myapp/tls.pfx' } });
+      assert.ok(failures.some((f) => f.startsWith('File.PasswordSecretName is required')), failures.join('\n'));
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).allowUnprotectedPrivateKey;
+    }
+  });
+
+  it('folds configuration names by ASCII case only, refusing a look-alike letter', () => {
+    // U+212A KELVIN SIGN lowers to "k" in full Unicode folding, and renders as "K".
+    assert.throws(() => certificateOptionsFromJson('{"Certificate":{"File":{"Path":"/x.pem","Format":"Pem","\\u212AeyPath":"/evil.key"}}}'),
+      /'Certificate:File' has an unknown key '\\u212AeyPath'/);
+    assert.throws(() => certificateOptionsFromJson('{"Certificate":{"Thumbprint":"a"},"certificate":{"Thumbprint":"b"}}'),
+      /gives 'Certificate' more than once/);
+    assert.deepEqual(certificateOptionsFromJson('{"CERTIFICATE":{"file":{"keypath":"/k"}}}'), { file: { keyPath: '/k' } });
   });
 });

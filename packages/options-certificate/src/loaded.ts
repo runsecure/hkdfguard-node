@@ -27,6 +27,16 @@ export interface KeySource {
  * A key a store holds: every use is a call into it, and it is never exported - so Node's TLS, which
  * takes a key only as PEM or through an OpenSSL provider, can't use it.
  */
+// Refuses RSA PKCS #1 v1.5 decryption with a key held outside Node - by a store, or behind an OpenSSL
+// provider - before the key sees the ciphertext: it answers bad padding with an error of its own,
+// with no implicit rejection to hide it.
+function refusePkcs1Decryption(decryption: Decryption, description: string, holder: string): void {
+  if (decryption.scheme !== 'pkcs1') return;
+  throw new UnsupportedCertificateError(`RSA PKCS #1 v1.5 decryption with a key held by ${description} is refused: ${holder} answers `
+    + "bad padding with an error of its own, which lets whoever submits ciphertexts recover a plaintext (Bleichenbacher's attack), "
+    + 'and it has no implicit rejection to prevent that. Decrypt with OAEP.');
+}
+
 export class StoreKeySource implements KeySource {
   constructor(private readonly key: StoreKey, readonly description: string) {}
 
@@ -39,11 +49,7 @@ export class StoreKeySource implements KeySource {
     // CNG and the keychain answer bad PKCS #1 v1.5 padding with an error of its own - the oracle
     // Bleichenbacher's attack needs - where Node's own keys answer with implicit rejection; refused, as
     // Node refuses it for a key that can't (decryptionRefused), before the store sees the ciphertext.
-    if (decryption.scheme === 'pkcs1') {
-      throw new UnsupportedCertificateError(`RSA PKCS #1 v1.5 decryption with a key held by ${this.description} is refused: the store answers `
-        + "bad padding with an error of its own, which lets whoever submits ciphertexts recover a plaintext (Bleichenbacher's attack), "
-        + 'and it has no implicit rejection to prevent that. Decrypt with OAEP.');
-    }
+    refusePkcs1Decryption(decryption, this.description, 'the store');
     return this.key.decrypt(Buffer.from(ciphertext), decryption.scheme, decryption.hash, decryption.label);
   }
 
@@ -162,6 +168,11 @@ export class ProviderKeySource implements KeySource {
   }
 
   async decrypt(ciphertext: Uint8Array, decryption: Decryption): Promise<Buffer> {
+    // Refused here, not left to Node: Node's implicit-rejection check refuses a provider key only
+    // when the provider refuses the parameter it sets, which a provider build that ignores unknown
+    // parameters - or Node run with --security-revert=CVE-2023-46809 - doesn't (security review L18).
+    // The TPM or token would then answer bad padding with an error of its own, as a store would.
+    refusePkcs1Decryption(decryption, this.description, 'the provider');
     try {
       return privateDecrypt({ key: this.#object(), ...decryptOptions(decryption) }, ciphertext);
     } catch (error) {
@@ -232,7 +243,7 @@ function kept(server: Server, options: SecureContextOptions): SecureContextOptio
  */
 export class LoadedCertificate {
   readonly #leaf: ParsedCertificate;
-  readonly #chain: readonly ParsedCertificate[];
+  #chain: readonly ParsedCertificate[];
   #key: KeySource | undefined;
   readonly #releases: { close(): void }[];
   #inFlight = 0;
@@ -245,6 +256,14 @@ export class LoadedCertificate {
     this.#chain = certificates.slice(1);
     this.#key = key;
     this.#releases = releases;
+  }
+
+  /**
+   * @internal Drops the certificates its source gave with it, for a certificate without its key that
+   * Thumbprint pins: trusted alone, as the pin says, not with every other certificate in its file.
+   */
+  keepOnlyCertificate(): void {
+    this.#chain = [];
   }
 
   /** The certificate itself. */

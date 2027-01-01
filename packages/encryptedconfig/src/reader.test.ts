@@ -7,7 +7,7 @@ import {
 import { ProtectedCache, ProtectedCacheCollection } from '@runsecure/hkdfguard-cache';
 import { HkdfGuardTelemetry } from '@runsecure/hkdfguard-diagnostics';
 import { DataEncryptionKey, InvalidFormatError, KeyRing } from '@runsecure/hkdfguard-dek';
-import { TestProvider } from '@runsecure/hkdfguard-test-support';
+import { TestProvider, useSpanRecorder } from '@runsecure/hkdfguard-test-support';
 import { DuplicateKeyError, envLookup, flattenJson, mapLookup } from './lookup.js';
 import { EncryptedConfigurationReader } from './reader.js';
 
@@ -28,6 +28,17 @@ async function read(r: ProtectedReadOnlyCache, name: string): Promise<string | u
 }
 
 describe('EncryptedConfigurationReader', () => {
+  it("doesn't put a failing key's name on the span while sensitive logging is off", async () => {
+    const recorder = useSpanRecorder();
+    try {
+      const reader = new EncryptedConfigurationReader(newRing(), (key) => { throw new Error(`no provider for ${key}`); });
+      await assert.rejects(reader.decrypt('ConnectionStrings:Admin', new Uint8Array(8)), /ConnectionStrings:Admin/);
+      assert.equal(recorder.spans().at(-1)!.status.message, 'no provider for [redacted]');
+    } finally {
+      await recorder.dispose();
+    }
+  });
+
   it('decrypts a value protected for its key', async () => {
     const ring = newRing();
     const reader = new EncryptedConfigurationReader(ring, mapLookup({
@@ -139,6 +150,16 @@ describe('lookups', () => {
       delete process.env[name];
     }
     assert.equal(envLookup('', { odd: 7 } as unknown as Record<string, string>)('odd'), undefined);
+  });
+
+  it('flattenJson refuses a member named twice in one object, instead of taking the last', () => {
+    for (const [document, name] of [
+      ['{"ConnectionStrings":{"Admin":"enc::v1::AAAA","Admin":"plain"}}', 'Admin'],
+      ['{"a":1,"a":1}', 'a'], ['{"Hosts":[{"n":"x","n":"y"}]}', 'n'], ['{"k":1,"\u006b":2}', 'k'],
+    ] as const) {
+      assert.throws(() => flattenJson(document), (e: unknown) => e instanceof DuplicateKeyError && e.message === `'${name}' appears more than once in one object.`, document);
+    }
+    assert.deepEqual(flattenJson('{"a":{"k":"1"},"b":{"k":"2"}}'), { 'a:k': '1', 'b:k': '2' });
   });
 
   it('flattenJson keeps a "__proto__" key as an ordinary entry', () => {

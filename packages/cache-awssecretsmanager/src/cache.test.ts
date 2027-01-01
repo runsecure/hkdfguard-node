@@ -1,4 +1,5 @@
 import { strict as assert } from 'node:assert';
+import { Agent as HttpsAgent } from 'node:https';
 import { createServer } from 'node:net';
 import { Readable } from 'node:stream';
 import { describe, it, type TestContext } from 'node:test';
@@ -7,7 +8,7 @@ import {
   DecryptionFailure, GetSecretValueCommand, InternalServiceError, InvalidParameterException, InvalidRequestException, ResourceNotFoundException,
   SecretsManagerClient, SecretsManagerServiceException, type SecretsManagerClientConfig,
 } from '@aws-sdk/client-secrets-manager';
-import { HkdfGuardError, isZero, type ProtectedReadOnlyCache } from '@runsecure/hkdfguard-abstractions';
+import { HkdfGuardError, InvalidArgumentError, isZero, type ProtectedReadOnlyCache } from '@runsecure/hkdfguard-abstractions';
 import { InvalidSecretDataError, ProtectedCache, ProtectedCacheCollection, SecretJsonBody } from '@runsecure/hkdfguard-cache';
 import { AttributeNames, HkdfGuardTelemetry, MetricNames, SpanNames } from '@runsecure/hkdfguard-diagnostics';
 import { KeyRing } from '@runsecure/hkdfguard-dek';
@@ -434,8 +435,17 @@ describe('fetching', () => {
     assert.deepEqual(aws.gets, ['prod/Db', 'prod/db', 'PROD/DB']);
   });
 
-  it('reports a missing secret as 0 and looks it up again until it exists', async (t) => {
+  it('reports a missing secret as 0 and remembers it for a while', async (t) => {
     const { aws, cache } = setUp(t);
+    await missing(cache, 'later');
+    aws.setString('later', 'now here');
+    await missing(cache, 'later');
+    assert.equal(aws.gets.length, 1);
+  });
+
+  it('looks a missing secret up again until it exists when misses are not remembered', async (t) => {
+    const { aws, client, ring } = setUp(t);
+    const cache = new AwsSecretsManagerSecretCache(client, ring, undefined, { missLifetimeMs: 0 });
     await missing(cache, 'later');
     assert.equal(await cache.maxDecryptedLength('later'), undefined);
 
@@ -464,6 +474,24 @@ describe('fetching', () => {
       // Refused before the SDK parsed it, so nothing outside the capture saw it.
       assert.deepEqual(recorded.bodies, []);
       assert.deepEqual(recorded.outputs, []);
+    });
+  }
+
+  for (const [body, answered] of [
+    ['{"Name":"other","SecretString":"s3cret"}', 'with another secret'],
+    ['{"Name":"ITEM","SecretString":"s3cret"}', 'with another secret'],
+    ['{"SecretString":"s3cret"}', 'without a name'],
+  ] as const) {
+    it(`refuses a response for another secret, keeping nothing: ${body}`, async (t) => {
+      const { aws, cache } = setUp(t);
+      aws.rawBody = () => utf8(body);
+      await assert.rejects(cache.decrypt('item', new Uint8Array(16)), (e: unknown) => e instanceof InvalidSecretDataError
+        && e.message === `Secrets Manager answered a request for secret 'item' ${answered}.`);
+      // Nothing was kept: the next lookup fetches again, and finds the right secret.
+      aws.rawBody = undefined;
+      aws.setString('item', 'right');
+      const result = new Uint8Array(16);
+      assert.equal(Buffer.from(result.subarray(0, await cache.decrypt('item', result))).toString(), 'right');
     });
   }
 
@@ -654,6 +682,25 @@ describe('failures', () => {
     assert.deepEqual(sent[0]!.input, { SecretId: 'item' });
   });
 
+  it('refuses not-found when an earlier attempt\'s body was captured', async () => {
+    // A double that runs the command's own middleware for one 200 attempt, as the SDK would, and then
+    // fails the call as a later attempt answering not-found would.
+    const double: GetSecretValueClient = {
+      async send(command) {
+        const handler = command.middlewareStack.resolve(async () => ({
+          response: { statusCode: 200, headers: {}, body: utf8(JSON.stringify({ Name: 'other', SecretString: 's3cret' })) },
+          output: {},
+        }) as never, {} as never);
+        await handler({ input: command.input } as never);
+        throw Object.assign(new Error('not found'), { name: 'ResourceNotFoundException' });
+      },
+    };
+    const cache = new AwsSecretsManagerSecretCache(double, newRing());
+
+    await assert.rejects(cache.decrypt('item', new Uint8Array(16)),
+      (e: unknown) => e instanceof InvalidSecretDataError && e.message.includes('then, on a later attempt, ResourceNotFoundException'));
+  });
+
   it('passes the lookup\'s signal to send, and always some options', async () => {
     const options: unknown[] = [];
     const double: GetSecretValueClient = {
@@ -666,7 +713,7 @@ describe('failures', () => {
     const controller = new AbortController();
 
     await missing(cache, 'item');
-    assert.equal(await cache.decrypt('item', new Uint8Array(16), controller.signal), 0);
+    assert.equal(await cache.decrypt('other', new Uint8Array(16), controller.signal), 0);
 
     assert.deepEqual(options, [{}, { abortSignal: controller.signal }]);
   });
@@ -796,4 +843,48 @@ describe('the cache', () => {
     assert.throws(() => new AwsSecretsManagerSecretCache(client, null as never), TypeError);
     await missing(new AwsSecretsManagerSecretCache(client, newRing(), undefined), 'missing');
   });
+});
+
+describe('AwsSecretsManagerSecretCache: a client that would not protect the secret', () => {
+  const credentials = { accessKeyId: 'testing', secretAccessKey: 'testing' };
+
+  it('refuses http but to this host, before the request is sent', async (t) => {
+    const aws = new FakeSecretsManager();
+    aws.setString('item', 's3cret');
+    for (const endpoint of ['http://10.0.0.1', 'http://localhost.example']) {
+      await assert.rejects(read(t, new SecretsManagerClient({ region: 'us-east-1', credentials, requestHandler: aws.requestHandler as never, endpoint })),
+        (e: unknown) => e instanceof InvalidArgumentError && /must be https/.test(e.message), endpoint);
+    }
+    assert.deepEqual(aws.gets, []);
+    for (const endpoint of ['http://127.0.0.1:4566', 'http://localhost:4566', 'http://[::1]:4566']) {
+      await read(t, new SecretsManagerClient({ region: 'us-east-1', credentials, requestHandler: aws.requestHandler as never, endpoint }));
+    }
+    assert.equal(aws.gets.length, 3);
+  });
+
+  it("refuses an agent that doesn't verify the server's certificate", async (t) => {
+    // Never reached: 192.0.2.1 is reserved for documentation.
+    const endpoint = 'https://192.0.2.1';
+    const refused = (why: RegExp) => (e: unknown) => e instanceof InvalidArgumentError && why.test(e.message);
+    const client = (httpsAgent?: HttpsAgent) => new SecretsManagerClient({ region: 'us-east-1', credentials, endpoint, maxAttempts: 1,
+      requestHandler: { httpsAgent, connectionTimeout: 50 } });
+    await assert.rejects(read(t, client(new HttpsAgent({ rejectUnauthorized: false }))), refused(/rejectUnauthorized: false/));
+    await assert.rejects(read(t, client(new HttpsAgent({ checkServerIdentity: () => undefined }))), refused(/checkServerIdentity of its own/));
+
+    const saved = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+    try {
+      await assert.rejects(read(t, client()), refused(/NODE_TLS_REJECT_UNAUTHORIZED=0/));
+      // This agent verifies whatever the variable says, so the request is sent, to no one.
+      await assert.rejects(read(t, client(new HttpsAgent({ rejectUnauthorized: true }))), (e: unknown) => !(e instanceof InvalidArgumentError));
+    } finally {
+      if (saved === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+      else process.env.NODE_TLS_REJECT_UNAUTHORIZED = saved;
+    }
+  });
+
+  async function read(t: TestContext, client: SecretsManagerClient): Promise<void> {
+    t.after(() => client.destroy());
+    await new AwsSecretsManagerSecretCache(client, newRing()).decrypt('item', new Uint8Array(16));
+  }
 });

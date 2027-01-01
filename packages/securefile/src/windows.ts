@@ -10,6 +10,11 @@ import type { KeyFileTrust } from './trust.js';
  *
  * - The path names a file on a local fixed drive. UNC paths, device paths (\\?\, \\.\) and network
  *   drives are refused before anything is opened, so no server named in a path is ever contacted.
+ *   Every folder on the path is then checked from the drive's root down - its attributes, read
+ *   without following a link, before its permissions - before the file is opened, and the file is
+ *   opened with a link in its last component opened as itself and refused. So no link on the path
+ *   is followed to a server, a pipe or a device - unless one is swapped in after its folder was
+ *   checked, which the final-path check below then refuses, nothing read.
  * - The opened file's final path - with every symbolic link, junction, mount point and substituted
  *   drive resolved - is the path that was asked for, once the full path has expanded any 8.3 short
  *   name (it expands each one that exists on disk; a path still spelled with a short name doesn't
@@ -53,10 +58,13 @@ export const ALWAYS_TRUSTED: readonly string[] = [SYSTEM, ADMINISTRATORS, TRUSTE
 /**
  * Principals that stand for whole classes of accounts, so trusting one trusts strangers: Everyone,
  * Authenticated Users, Users, Guests and Anonymous; every account signed in a given way (Interactive,
- * Network, Batch, Service, Remote Interactive, Console Logon, Local) or of a given kind (Local
- * account, This Organization); every app container (All Application Packages, All Restricted
+ * Network, Batch, Service, Remote Interactive, Console Logon, Local, Terminal Server User, or by
+ * NTLM, SChannel or Digest) or of a given kind (Local account, This Organization, Other
+ * Organization, Power Users, Remote Desktop Users); every service (All Services, and the Local
+ * Service and Network Service accounts many services share); every app container (All Application Packages, All Restricted
  * Application Packages); and the placeholders for whoever owns or creates an item (Creator Owner,
- * Owner Rights). A domain's Domain Users, Domain Guests and Domain Computers groups are refused too
+ * Creator Group, Owner Rights), or whatever vouched for a logon (authentication authority and
+ * service asserted identity). A domain's Domain Users, Domain Guests and Domain Computers groups are refused too
  * (see {@link isNeverTrusted}).
  */
 export const NEVER_TRUSTED: ReadonlySet<string> = new Set([
@@ -77,7 +85,27 @@ export const NEVER_TRUSTED: ReadonlySet<string> = new Set([
   'S-1-15-2-1', // All Application Packages
   'S-1-15-2-2', // All Restricted Application Packages
   'S-1-3-0', // Creator Owner
+  'S-1-3-1', // Creator Group: whatever the creator's primary group is
   'S-1-3-4', // Owner Rights
+  'S-1-5-13', // Terminal Server User
+  'S-1-5-10', // Self: whichever account the object (a user or computer) stands for
+  'S-1-5-12', // Restricted: every process running with a restricted token
+  'S-1-5-33', // Write Restricted: every process running with a write-restricted token
+  'S-1-5-17', // IUSR: the account every anonymous IIS request runs as
+  'S-1-5-32-568', // IIS_IUSRS: every IIS application pool
+  'S-1-5-32-554', // Pre-Windows 2000 Compatible Access
+  'S-1-18-1', // Authentication authority asserted identity: every account a domain controller vouched for
+  'S-1-18-2', // Service asserted identity: every service logon
+  'S-1-5-1000', // Other Organization
+  'S-1-5-64-10', // NTLM Authentication
+  'S-1-5-64-14', // SChannel Authentication
+  'S-1-5-64-21', // Digest Authentication
+  'S-1-5-80-0', // All Services
+  'S-1-5-32-547', // Power Users
+  'S-1-5-32-555', // Remote Desktop Users
+  // Local Service and Network Service: accounts, but every service that runs as one shares it.
+  'S-1-5-19', // Local Service
+  'S-1-5-20', // Network Service
 ]);
 
 // A domain's Domain Users (513), Domain Guests (514) and Domain Computers (515).
@@ -123,6 +151,21 @@ export const GUARDED_RIGHTS = Rights.writeData | Rights.appendData | Rights.writ
 /** On the drive root, only what lets a principal rename or delete an entry directly beneath it. */
 export const GUARDED_ROOT_RIGHTS = Rights.deleteSubdirectoriesAndFiles | Rights.changePermissions | Rights.takeOwnership | Rights.genericAll;
 
+/**
+ * On a folder above one being written into, what lets a principal rename or delete that folder or
+ * another entry in it: the root's rights, and Delete, which a drive root - never deleted or renamed -
+ * may grant.
+ */
+export const GUARDED_PARENT_RIGHTS = GUARDED_ROOT_RIGHTS | Rights.delete;
+
+/** OWNER RIGHTS: whoever owns the item at the time. */
+export const OWNER_RIGHTS = 'S-1-3-4';
+/**
+ * CREATOR OWNER: in an inherit-only entry, replaced by whoever creates the file. (CREATOR GROUP
+ * becomes that user's primary group, which can be every user of a domain, so it isn't trusted.)
+ */
+export const CREATOR_OWNER = 'S-1-3-0';
+
 /** ACE types (winnt.h). */
 export const AceType = {
   allowed: 0x00,
@@ -141,6 +184,7 @@ export const INHERIT_ONLY_ACE = 0x08;
 /** INVALID_FILE_ATTRIBUTES, which has every bit set - the reparse-point bit included. */
 export const INVALID_FILE_ATTRIBUTES = 0xffff_ffff;
 export const FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+export const FILE_ATTRIBUTE_DIRECTORY = 0x10;
 
 /** One DACL entry: its type, flags (inheritance), the access mask it allows or denies, and its trustee's SID - null for a type with no plain SID. */
 export interface WinAce {
@@ -239,11 +283,16 @@ export function verifyNotReparsePoint(attributes: number, fullPath: string, fold
  */
 export function verifyTrustedOnly(security: WinSecurity, fullPath: string, item: string, guardedRights: number, trusted: readonly string[],
   accountName: AccountName): void {
+  const why = whyUntrusted(security, item, guardedRights, trusted, 'SYSTEM, Administrators, TrustedInstaller or a trusted deployer', accountName);
+  if (why !== undefined) throw untrusted(fullPath, why);
+}
+
+/** Why `item` fails {@link verifyTrustedOnly}'s rules, or undefined if it passes; `owners` names who may own it. */
+function whyUntrusted(security: WinSecurity, item: string, guardedRights: number, trusted: readonly string[], owners: string,
+  accountName: AccountName): string | undefined {
   const owner = security.owner;
-  if (owner === null || !trusted.includes(owner)) {
-    throw untrusted(fullPath, `'${item}' is owned by ${describe(owner, accountName)}, not SYSTEM, Administrators, TrustedInstaller or a trusted deployer`);
-  }
-  if (security.daclAbsent) throw untrusted(fullPath, `'${item}' has no DACL, which grants every user full control`);
+  if (owner === null || !trusted.includes(owner)) return `'${item}' is owned by ${describe(owner, accountName)}, not ${owners}`;
+  if (security.daclAbsent) return `'${item}' has no DACL, which grants every user full control`;
 
   for (const ace of security.aces) {
     if ((ace.flags & INHERIT_ONLY_ACE) !== 0) continue;
@@ -256,13 +305,43 @@ export function verifyTrustedOnly(security: WinSecurity, fullPath: string, item:
       case AceType.allowed:
       case AceType.allowedCallback:
         if ((ace.mask & guardedRights) !== 0 && (ace.sid === null || !trusted.includes(ace.sid))) {
-          throw untrusted(fullPath, `'${item}' grants ${describeRights(ace.mask)} to ${describe(ace.sid, accountName)}`);
+          return `'${item}' grants ${describeRights(ace.mask)} to ${describe(ace.sid, accountName)}`;
         }
         continue;
       default:
-        throw untrusted(fullPath, `'${item}' has an access control entry of type 0x${hex(ace.type, 2)}, which this check can't evaluate`);
+        return `'${item}' has an access control entry of type 0x${hex(ace.type, 2)}, which this check can't evaluate`;
     }
   }
+  return undefined;
+}
+
+/** Where a folder is on the path to the one being written into. */
+export type FolderPlace = 'root' | 'above' | 'last';
+
+/**
+ * Why `folder` - the one files are to be written into ('last'), one above it, or their drive's root -
+ * could be changed by someone other than `user` and the administrators, or undefined if it couldn't.
+ *
+ * - It is owned by SYSTEM, Administrators, TrustedInstaller or `user`.
+ * - The last folder grants no one else any right to create, change or delete what is in it, or to
+ *   change the folder itself; nor any of those rights on what is created in it, through an
+ *   inherit-only entry, since each file written there would take it. That holds for a drive's root
+ *   when it is the last folder, too.
+ * - A folder above grants no one else the right to delete or rename what is in it, or to take it over.
+ *   Creating new entries there is allowed: it can't affect a folder that already exists. On the
+ *   drive root, Delete is ignored: a root can't be deleted, and a data drive's grants it to
+ *   Authenticated Users.
+ */
+export function whyNotPrivateFolder(security: WinSecurity, folder: string, place: FolderPlace, user: string, accountName: AccountName): string | undefined {
+  const trusted = [...ALWAYS_TRUSTED, user, OWNER_RIGHTS]; // whoever owns it is one of the trusted
+  const owners = 'this user, SYSTEM, Administrators or TrustedInstaller';
+  const guarded = place === 'last' ? GUARDED_RIGHTS : place === 'root' ? GUARDED_ROOT_RIGHTS : GUARDED_PARENT_RIGHTS;
+  const why = whyUntrusted(security, folder, guarded, trusted, owners, accountName);
+  if (why !== undefined || place !== 'last') return why;
+
+  const inherited = security.aces.filter((ace) => (ace.flags & INHERIT_ONLY_ACE) !== 0).map((ace) => ({ ...ace, flags: ace.flags & ~INHERIT_ONLY_ACE }));
+  const whyCreated = whyUntrusted({ ...security, aces: inherited }, folder, guarded, [...trusted, CREATOR_OWNER], owners, accountName);
+  return whyCreated === undefined ? undefined : `${whyCreated}, on what is created in it`;
 }
 
 // How describeRights names an access mask's bits: .NET's FileSystemRights names, then the generic bits.

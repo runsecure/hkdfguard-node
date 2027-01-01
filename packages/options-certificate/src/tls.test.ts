@@ -2,6 +2,7 @@
 // and chain a PKCS#12 or PEM file gives (configureServer, and an SNICallback's context), a client
 // that trusts it alone, and client authentication.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -30,6 +31,33 @@ describe('createSecureContext with a file key', { skip }, () => {
       await trusted.close();
     });
   }
+
+  // Security review L20: a pinned trust-only file trusted its pinned certificate and the rest of the file.
+  it('trusts only the certificate Thumbprint pins in a trust-only bundle, not the rest of its file', async () => {
+    const caKey = rsaKey(1);
+    const ca = certificate(caKey, { subject: 'CN=Bundled CA', now: new Date(), notAfterDays: 2 });
+    const serverLeaf = certificate(ecKey(), { issuer: { key: caKey, name: 'CN=Bundled CA' }, ca: false, now: new Date(), notAfterDays: 2 });
+    const pinned = certificate(rsaKey(), { subject: 'CN=Pinned CA', now: new Date(), notAfterDays: 2 });
+    const write = (name: string, data: Buffer | string) => {
+      const path = join(directory!, name);
+      writeFileSync(path, data);
+      return path;
+    };
+    const server = await loader({ passwords: new FakePasswords(), ...realNow }).load(pemOptions(write('l20-server.crt', pem(serverLeaf)),
+      write('l20-server.key', ecKey().privateKey.export({ format: 'pem', type: 'pkcs8', cipher: 'aes-256-cbc', passphrase: utf8() }))));
+    const bundle = pemOptions(write('l20-bundle.crt', pem(pinned, ca)), undefined, null, { requirePrivateKey: false });
+
+    const unpinned = await loader(realNow).load(bundle);
+    assert.equal(unpinned.chain.length, 1);
+    assert.ok((await handshake((s) => server.configureServer(s), unpinned.createSecureContext())).serverCertificate.equals(serverLeaf));
+
+    const pin = await loader(realNow).load({ ...bundle, thumbprint: createHash('sha256').update(pinned).digest('hex') });
+    assert.ok(pin.certificate.raw.equals(pinned));
+    assert.deepEqual(pin.chain, []);
+    await assert.rejects(handshake((s) => server.configureServer(s), pin.createSecureContext()));
+
+    for (const loaded of [server, unpinned, pin]) await loaded.close();
+  });
 
   it('serves the chain of a PEM file with an encrypted key, and authenticates a client', async () => {
     const caKey = rsaKey(1);

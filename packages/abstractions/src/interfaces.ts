@@ -1,123 +1,94 @@
 import type { Writable } from 'node:stream';
-import type { RefreshFailurePolicy } from './policy.js';
+import type { AeadAlgorithm } from './rules.js';
 
 /**
- * Protects (wrap) and reveals (unwrap) an encryption key against a single, implicitly identified
- * KEK - a native KMS-backed key identified by service name, or a remote KMS/HSM key. unwrap takes
- * the wrapped payload as an argument, so one instance can reveal any number of wrapped keys sharing
- * the same KEK. Asynchronous so network-backed KEKs can be awaited; `signal` cancels.
- */
-export interface KeyWrapper {
-  /** Wraps `plaintext` into `result`, resolving to the number of bytes written. */
-  wrap(plaintext: Uint8Array, result: Uint8Array, signal?: AbortSignal): Promise<number>;
-
-  /**
-   * Reveals a wrapped key into `result`, resolving to its exact length. Implementations must write
-   * the complete key, must fail (never return unauthenticated bytes) when `wrapped` was tampered
-   * with, and should zero `result` on failure.
-   */
-  unwrap(wrapped: Uint8Array, result: Uint8Array, signal?: AbortSignal): Promise<number>;
-
-  /**
-   * Generates a fresh key and wraps it under the same KEK, into `result` - the plaintext key never
-   * leaves this call. Resolves to the number of bytes written.
-   */
-  generateAndWrap(result: Uint8Array, signal?: AbortSignal): Promise<number>;
-
-  /**
-   * Reads a key file holding a key this wrapper wrapped, resolving to its bytes still wrapped -
-   * ready for unwrap. buildKeyRing reads every key file through its key wrapper, and there is no
-   * fallback: whoever can replace a key file chooses the key new data is encrypted under, so an
-   * implementation must refuse a file that an account other than a trusted one could have written
-   * or replaced, as well as anything that isn't a wrapped key. The native key wrapper does this
-   * through the native library's hkdfguard_open_file, which also refuses a file holding what looks
-   * like an unwrapped key.
-   *
-   * Failures follow Node's fs errors where they match - `code` 'ENOENT' for a missing file,
-   * 'EACCES' for one this account may not read or the wrapper doesn't trust - and
-   * ERR_HKDFGUARD_INVALID_KEY_FILE for a file that isn't a wrapped key.
-   */
-  readKeyFile(path: string, signal?: AbortSignal): Promise<Uint8Array>;
-
-  /**
-   * {@link readKeyFile}, with when the file was last written. Optional: a key wrapper that can read
-   * that time through the same open file it checked and read the key from implements it, so the
-   * time belongs to that very file and not to whatever its path names a moment later. buildKeyRing
-   * takes a key file's age from it, and from the path's own modification time only when a key
-   * wrapper doesn't have it. Fails as readKeyFile does.
-   */
-  readKeyFileWithModified?(path: string, signal?: AbortSignal): Promise<KeyFileContents>;
-}
-
-/** A key file as {@link KeyWrapper.readKeyFileWithModified} reads it. */
-export interface KeyFileContents {
-  /** The file's bytes, still wrapped - ready for unwrap. */
-  readonly wrapped: Uint8Array;
-  /** When the file was last written, in milliseconds since the Unix epoch. */
-  readonly modifiedMs: number;
-}
-
-/**
- * Owns one revealed DEK - how it is revealed, refreshed and eventually zeroed - and performs the
- * AEAD with it. close() zeroes the key and stops any background refresh.
+ * One data encryption key (DEK) and the AEAD it is used with: encrypts and decrypts in the value
+ * form. A value is the canonical, padded standard base64 of nonce(12) ‖ ciphertext ‖ tag(16), as
+ * ASCII bytes with no NUL and no whitespace - exactly the text after `enc::v<n>::` in a stored value
+ * - so formatting and parsing a value only copy it. For n bytes of plaintext it is
+ * aeadValueLength(n) bytes. Every member takes or gives this form; none takes raw ciphertext.
+ *
+ * Where the DEK lives is the provider's: in the native library's protected memory, for a key file or
+ * a native ephemeral key, or in this process's memory, for a managed ephemeral key.
  *
  * Implementations must zero `plaintext` in every encrypt, before returning and on every failure
- * path - including when the key is unavailable and the call fails before any encryption happens.
- * decrypt never modifies its ciphertext. An omitted `aad` means none.
+ * path - including when the call fails before any encryption happens. decrypt never modifies
+ * `value`, and zeroes `result` when it fails. An omitted `aad` means none.
  */
 export interface CryptoProvider {
+  /** The one algorithm this provider's key is used with; fixed when it is created. */
+  readonly algorithm: AeadAlgorithm;
+
   /**
-   * Encrypts `plaintext` bound to `aad` into `result`, returning the number of bytes written.
-   * `plaintext` must not share memory with the bytes written to `result`: it is zeroed afterwards.
+   * Encrypts `plaintext` bound to `aad` and writes its value into `value`, returning the value's
+   * length, aeadValueLength(plaintext.length). `value` must hold at least
+   * {@link valueBufferLength}(plaintext.length) bytes. `plaintext` must not share memory with
+   * `value`: it is zeroed afterwards.
    */
-  encrypt(plaintext: Uint8Array, result: Uint8Array, aad?: Uint8Array): number;
+  encrypt(plaintext: Uint8Array, value: Uint8Array, aad?: Uint8Array): number;
 
-  /** Decrypts `ciphertext` encrypted with the same `aad` into `result`, returning the number of bytes written. */
-  decrypt(ciphertext: Uint8Array, result: Uint8Array, aad?: Uint8Array): number;
+  /**
+   * Authenticates and decrypts `value`, encrypted with the same `aad`, into `result`, returning the
+   * plaintext's length. `result` must hold at least {@link maxPlaintextLength}(value.length) bytes.
+   */
+  decrypt(value: Uint8Array, result: Uint8Array, aad?: Uint8Array): number;
 
-  /** How many bytes `result` must hold to encrypt a plaintext of `plaintextLength` bytes. */
-  encryptedAllocationLength(plaintextLength: number): number;
+  /** The buffer encrypt needs for a plaintext of `plaintextLength` bytes: aeadValueLength(n) plus any working room the provider needs. */
+  valueBufferLength(plaintextLength: number): number;
 
-  /** How many bytes `result` must hold to decrypt a ciphertext of `ciphertextLength` bytes; never negative. */
-  decryptedAllocationLength(ciphertextLength: number): number;
+  /** An upper bound on the plaintext in a value of `valueLength` bytes: aeadMaxPlaintextLength(m). */
+  maxPlaintextLength(valueLength: number): number;
 
-  /** Stops any background refresh (awaiting one in flight) and zeroes the key. Safe to call more than once. */
+  /** Releases the key - zeroing it, for a managed key. Later calls throw ClosedError. Safe to call more than once. */
   close(): Promise<void>;
 }
 
-/** How a crypto provider refreshes its key. */
-export interface CryptoProviderOptions {
-  /** Session lifetime and background refresh interval, in seconds: 1 to 300. */
-  expirySeconds: number;
-  /** Defaults to {@link RefreshFailurePolicy.default}: fail closed after 3 consecutive failures. */
-  refreshFailurePolicy?: RefreshFailurePolicy;
-  /** Cancels creating the provider (the first key reveal). */
-  signal?: AbortSignal;
-}
-
 /**
- * Mints crypto providers for a key ring - the cipher. Creating one reveals its first key through the
- * key wrapper, which may be a network call, so creation is asynchronous.
+ * Mints crypto providers for a key ring. A key file is opened by the native library alone - this
+ * process handles its path as a string and nothing more - so only a factory with a native library
+ * opens one; the managed factory refuses with UnsupportedPlatformError.
  */
 export interface CryptoProviderFactory {
-  /** A provider for an existing wrapped DEK, revealed through `wrapper`. The provider owns `wrapped` and zeroes it when closed. */
-  create(wrapper: KeyWrapper, wrapped: Uint8Array, options: CryptoProviderOptions): Promise<CryptoProvider>;
+  /**
+   * A provider over the key file at `keyFilePath` (fully qualified), wrapped under `serviceName`'s
+   * KEK, used with `algorithm`. Opening it runs every check a first call would, so a missing,
+   * untrusted or unusable key file fails here.
+   */
+  openKeyFile(serviceName: string, keyFilePath: string, algorithm: AeadAlgorithm, signal?: AbortSignal): Promise<CryptoProvider>;
 
-  /** A provider for a fresh DEK that `wrapper` generates and wraps. */
-  createEphemeral(wrapper: KeyWrapper, options: CryptoProviderOptions): Promise<CryptoProvider>;
+  /**
+   * A native ephemeral key: a DEK the native library generates and wraps under `serviceName`'s KEK
+   * and keeps in its protected memory; the provider holds only the wrapped payload, in memory.
+   */
+  createNativeEphemeral(serviceName: string, algorithm: AeadAlgorithm, signal?: AbortSignal): Promise<CryptoProvider>;
+
+  /** A managed ephemeral key: a random DEK in this process's memory, used with `algorithm`. */
+  createEphemeral(algorithm: AeadAlgorithm): CryptoProvider;
 }
 
 /**
- * One data encryption key: AEAD-encrypts and decrypts under it, bound to optional AAD. encrypt
- * consumes its plaintext - the buffer is zeroed before encrypt returns or throws, so callers that
- * still need the value must pass a copy.
+ * One data encryption key: AEAD-encrypts and decrypts under it, bound to optional AAD, in the value
+ * form (see {@link CryptoProvider}). encrypt consumes its plaintext - the buffer is zeroed before
+ * encrypt returns or throws, so callers that still need the value must pass a copy.
  */
 export interface DataEncryptionKey {
-  /** Encrypts `plaintext` bound to `aad`, returning the ciphertext. `plaintext` is zeroed. */
+  /** The one algorithm this key is used with. */
+  readonly algorithm: AeadAlgorithm;
+
+  /** Encrypts `plaintext` bound to `aad`, returning its value, sized exactly. `plaintext` is zeroed. */
   encrypt(plaintext: Uint8Array, aad?: Uint8Array): Uint8Array;
 
-  /** Decrypts `ciphertext` encrypted with the same `aad` into `result`, returning the number of bytes written. */
-  decrypt(ciphertext: Uint8Array, result: Uint8Array, aad?: Uint8Array): number;
+  /**
+   * Encrypts `plaintext` bound to `aad` into `value`, returning the value's length - for callers that
+   * format from a buffer of their own. Size `value` with {@link valueBufferLength}. `plaintext` is zeroed.
+   */
+  encryptInto(plaintext: Uint8Array, value: Uint8Array, aad?: Uint8Array): number;
+
+  /** The buffer {@link encryptInto} needs for a plaintext of `plaintextLength` bytes. */
+  valueBufferLength(plaintextLength: number): number;
+
+  /** Decrypts `value`, encrypted with the same `aad`, into `result`, returning the number of bytes written. */
+  decrypt(value: Uint8Array, result: Uint8Array, aad?: Uint8Array): number;
 }
 
 /**
@@ -137,19 +108,34 @@ export interface KeyRing {
 
   /** The key registered for `version`, or undefined. */
   tryGet(version: number): DataEncryptionKey | undefined;
+
+  /**
+   * Calls `onRotated` with the new version each time an added version supersedes the current one,
+   * while the superseded key is still registered - so a cache can re-encrypt what it holds under
+   * the new key before the old one is retired. Callbacks are held weakly (the ring never keeps
+   * their owner alive: hold the function as long as it should be called) and run synchronously,
+   * after the add; one that throws is ignored. Optional: a ring that doesn't implement it gives
+   * no notice, and values under a retired key are then gone.
+   */
+  addRotationCallback?(onRotated: (version: number) => void): void;
 }
 
-/** An encrypted value together with the key version it was encrypted under. */
+/**
+ * An encrypted value together with the key version it was encrypted under. `value` is the value form
+ * (see {@link CryptoProvider}): canonical base64 of nonce ‖ ciphertext ‖ tag, as ASCII bytes.
+ */
 export interface KeyTrackingValue {
   keyVersion: number;
   value: Uint8Array;
 }
 
-/** Converts between a {@link KeyTrackingValue} and the string it is stored as. */
+/** Converts between a key version and value, and the string they are stored as. */
 export interface EncryptedFormatProvider {
-  format(value: KeyTrackingValue): string;
+  /** The stored string for `value` (the value form) under `keyVersion`. */
+  format(keyVersion: number, value: Uint8Array): string;
+  /** The key version and value a stored string holds; refuses anything not in the canonical form. */
   parse(encrypted: string): KeyTrackingValue;
-  /** An upper bound on the decrypted plaintext's length, from the encoded payload's length alone. */
+  /** An upper bound on the decrypted plaintext's length, from the stored string's length alone. */
   maxDecryptedLength(encrypted: string): number;
 }
 
@@ -169,30 +155,33 @@ export interface DataProtector {
 }
 
 /**
+ * What a {@link SecretPipelineWriter} encrypts secrets with: a {@link PipelineDataProtector}, whose DEK is
+ * in this process, or @runsecure/hkdfguard-cryptoprovider-pipelineagent's PipelineAgent, whose DEK never is.
+ */
+export interface PipelineValueEncryptor {
+  /**
+   * Encrypts `plaintext` bound to `secretIdentifier`, via configurationAad, and formats the result. The
+   * caller's plaintext is not zeroed.
+   * @throws InvalidArgumentError plaintext is a string holding half of a surrogate pair, which has no UTF-8
+   */
+  encrypt(plaintext: Uint8Array | string, secretIdentifier: string): string;
+}
+
+/**
  * A short-lived protector for a pipeline that must encrypt secrets before a durable KEK exists. Each
  * value is bound to its secret identifier - the configuration key it will be stored under - via
  * configurationAad, so once this key is wrapped and registered at keyVersion, encrypted
  * configuration reveals it. close() zeroes the key.
  */
-export interface PipelineDataProtector {
+export interface PipelineDataProtector extends PipelineValueEncryptor {
   /** The version stamped on every value. */
   readonly keyVersion: number;
-
-  /** Encrypts `plaintext` bound to `secretIdentifier` and formats the result. */
-  encrypt(plaintext: Uint8Array | string, secretIdentifier: string): string;
 
   /** Decrypts a value encrypted for `secretIdentifier` into `result`, returning the number of bytes written. */
   decrypt(encrypted: string, secretIdentifier: string, result: Uint8Array): number;
 
   /** An upper bound on how many bytes decrypt writes for `encrypted`. */
   maxDecryptedLength(encrypted: string): number;
-
-  /**
-   * The key, base64-encoded as ASCII bytes, for the native wrap process at the end of the pipeline.
-   * The buffer is owned by the protector and zeroed on close: never convert it to a string, and
-   * pass it to the wrap tool on standard input, never as an argument or environment variable.
-   */
-  keyBase64(): Uint8Array;
 
   /**
    * Writes the key to `destination` exactly as the wrap tool's `--dek-stdin` reads it - its base64
@@ -214,10 +203,23 @@ export interface PipelineDataProtector {
   close(): void;
 }
 
+/** How {@link SecretPipelineWriter.writeProtectedSecretFiles} treats files already in the folder. */
+export interface WriteProtectedSecretFilesOptions {
+  /**
+   * Whether a file already in the folder by a secret's file name is replaced - true, the default, as
+   * before this option existed - or refused. With false, nothing is written if any of the files is
+   * already there, as a file, folder, link or anything else, compared ignoring ASCII case; and each
+   * file's final step refuses to replace anything that appeared at its name since. Pass false for a
+   * folder more than one run or writer writes into: "a/b" (the secret at a/b) and "a#b" (key b of the
+   * secret a) both write a__b.
+   */
+  readonly replaceExisting?: boolean;
+}
+
 /**
  * The end of a provisioning pipeline that delivers secrets from a secret store as one encrypted file
  * per secret - the folder layout FilePerSecretCache reads at runtime - before a durable KEK exists.
- * An implementation is given the secrets to pull and a {@link PipelineDataProtector} when it is
+ * An implementation is given the secrets to pull and a {@link PipelineValueEncryptor} when it is
  * created; {@link pullSecrets} reads each secret and encrypts it at once, bound to its file name,
  * keeping only the encrypted value; {@link writeProtectedSecretFiles} then writes one file per
  * secret, or {@link writeJsonSecrets} one JSON file of them all - each also to a stream
@@ -239,19 +241,27 @@ export interface SecretPipelineWriter {
    * {@link protectedSecrets} - replacing whatever an earlier pull kept.
    * @param signal cancels the reads
    * @throws SecretsNotFoundError (rejecting; ERR_HKDFGUARD_SECRETS_NOT_FOUND) a secret has no value;
-   *   every other secret is kept
+   *   every other secret is kept, but the incomplete set can be written only if the writer was made
+   *   to allow that
    */
   pullSecrets(signal?: AbortSignal): Promise<void>;
 
   /**
    * Writes every secret in {@link protectedSecrets} as a file in `folderPath`, creating the folder if
-   * it doesn't exist: the file named for it, holding its encrypted, formatted value as UTF-8.
+   * it doesn't exist: the file named for it, holding its encrypted, formatted value as UTF-8. A file
+   * already there by that name is replaced, unless `options.replaceExisting` is false: then nothing is
+   * written if any of them is there (in any ASCII case), so runs sharing a folder can't replace each
+   * other's values.
    * @param folderPath the folder to write to, absolute or relative to the working directory
-   * @throws TypeError (rejecting) folderPath isn't a string
+   * @param options `replaceExisting`: whether a file already there by a secret's name is replaced
+   *   (true, the default) or refused
+   * @throws TypeError (rejecting) folderPath isn't a string, or options isn't an object or its
+   *   replaceExisting isn't a boolean
    * @throws InvalidArgumentError (rejecting) folderPath is empty
-   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed
+   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed, or the last found secrets missing
+   * @throws Error (rejecting; code EEXIST) replaceExisting is false and a file is already there
    */
-  writeProtectedSecretFiles(folderPath: string): Promise<void>;
+  writeProtectedSecretFiles(folderPath: string, options?: WriteProtectedSecretFilesOptions): Promise<void>;
 
   /**
    * Writes every secret in {@link protectedSecrets} to one JSON file at `filePath`, creating its
@@ -260,7 +270,7 @@ export interface SecretPipelineWriter {
    * @param filePath the file to write, absolute or relative to the working directory
    * @throws TypeError (rejecting) filePath isn't a string
    * @throws InvalidArgumentError (rejecting) filePath is empty
-   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed
+   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed, or the last found secrets missing
    */
   writeJsonSecrets(filePath: string): Promise<void>;
 
@@ -269,10 +279,13 @@ export interface SecretPipelineWriter {
    * {@link writeProtectedSecretFiles} would write - for a remote tar to unpack, e.g. the stdin of
    * `ssh -T host sudo -n tar -x --no-same-owner -f - -C folder` - resolving once the stream has
    * accepted all of it. `destination` is left open: end it afterwards, so tar sees the end of its input.
+   * The remote tar replaces any file already there, as {@link writeProtectedSecretFiles} does by
+   * default: where runs share a folder, unpack into one just emptied, or add GNU tar's
+   * --keep-old-files, which refuses a file already there.
    * @param destination where to write the archive: a process's standard input
    * @param signal cancels the write: the destination, which may hold part of an archive, is destroyed
    * @throws TypeError (rejecting) destination isn't a Writable
-   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed, or
+   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed, or the last found secrets missing, or
    *   destination has already ended or been destroyed
    */
   writeProtectedSecretFilesTo(destination: Writable, signal?: AbortSignal): Promise<void>;
@@ -285,7 +298,7 @@ export interface SecretPipelineWriter {
    * @param destination where to write the JSON: a process's standard input
    * @param signal cancels the write
    * @throws TypeError (rejecting) destination isn't a Writable
-   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed, or
+   * @throws HkdfGuardError (rejecting; ERR_HKDFGUARD_INVALID_STATE) no pull has completed, or the last found secrets missing, or
    *   destination has already ended or been destroyed
    */
   writeJsonSecretsTo(destination: Writable, signal?: AbortSignal): Promise<void>;

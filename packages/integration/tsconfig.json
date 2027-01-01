@@ -5,10 +5,14 @@
   "references": [
     { "path": "../abstractions" },
     { "path": "../cache" },
-    { "path": "../cryptoprovider-aesgcm256" },
+    { "path": "../cryptoprovider-managed" },
+    { "path": "../cryptoprovider-pipelineagent" },
     { "path": "../dek" },
     { "path": "../encryptedconfig" },
-    { "path": "../keywrapping-native-v1" },
+    { "path": "../native" },
+    { "path": "../native-interop" },
+    { "path": "../pipeline" },
+    { "path": "../securefile" },
     { "path": "../test-support" }
   ]
 }

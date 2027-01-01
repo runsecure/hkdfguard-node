@@ -1,6 +1,7 @@
 // How a VaultClient reaches Vault, and what a request may set over the client's settings.
 import type { Agent, IncomingHttpHeaders } from 'node:http';
-import type { DataProtector } from '@runsecure/hkdfguard-abstractions';
+import type { DataProtector, KeyRing } from '@runsecure/hkdfguard-abstractions';
+import { ownOptions } from '@runsecure/hkdfguard-abstractions/internal';
 import { parseGoDuration } from './duration.js';
 import type { ReplicationForwardingMode } from './replication.js';
 import { VaultRateLimiter, type VaultRetryOptions } from './retry.js';
@@ -83,9 +84,21 @@ export interface VaultClientOptions {
   /** Allows an http address that isn't loopback, and redirects to one. Off: the token would cross the network in the clear. */
   readonly allowUnencryptedHttp?: boolean;
   /**
+   * Refuses an http address, and a redirect to one, even on loopback, where it is otherwise allowed
+   * for a local agent or dev server: any process on the host may take that port while Vault isn't
+   * listening, and be sent the token. Off by default; can't be combined with {@link allowUnencryptedHttp}.
+   */
+  readonly requireHttps?: boolean;
+  /**
    * The agent every https request is sent through, e.g. one of your own; can't be combined with
    * {@link tls}. Not destroyed by the client. Undefined for one {@link tls} makes - or the client's
    * own, verifying against Node's trust store.
+   *
+   * It must set `rejectUnauthorized: true` - left out, NODE_TLS_REJECT_UNAUTHORIZED=0 would turn
+   * verification off - allow only TLS 1.2 or later (`minVersion: 'TLSv1.2'`), and have no
+   * `checkServerIdentity` of its own, which would replace the check of Vault's host name. It is checked
+   * when the client is made and again before every request, so changing its options afterwards
+   * makes requests fail rather than weaken them.
    */
   readonly agent?: Agent;
   /** Which certificates to trust and to present; undefined for Node's trust store and no client certificate. */
@@ -121,10 +134,32 @@ export interface VaultClientOptions {
    * other 3xx fails with it either way.
    */
   readonly followRedirects?: boolean;
+  /**
+   * The hosts {@link followRedirects} may follow a redirect to, on any port, besides the address's
+   * own host on the address's own port - a cluster's other nodes, say, as their api_addr names them.
+   * Host names or IP addresses, compared ignoring case; unset for the address's host and port only.
+   * List the address's own host to follow a redirect to another of its ports, which may be another
+   * service. A redirect elsewhere fails with {@link VaultRedirectError}: it would carry the token,
+   * the namespace and the body there.
+   */
+  readonly redirectHosts?: readonly string[];
   /** The token every request is made with unless the request sets its own; undefined for none until {@link VaultClient.setToken}. */
   readonly token?: VaultTokenProvider;
   /** The namespace every request is made in unless the request sets its own - VAULT_NAMESPACE. Vault Enterprise. */
   readonly namespace?: string;
+}
+
+/** The code of the warning emitted whenever an environment variable replaces the CA certificates trusted. */
+export const CA_FROM_ENVIRONMENT_WARNING_CODE = 'HKDFGUARD_VAULT_CA_FROM_ENVIRONMENT';
+
+/** What {@link VaultClientOptions.fromEnvironment} may take from the environment, and the ring it protects the token on. */
+export interface VaultEnvironmentSettings {
+  /** Lets VAULT_SKIP_VERIFY turn TLS certificate verification off: for development only. */
+  readonly allowInsecureFromEnvironment?: boolean;
+  /** Lets VAULT_CACERT, VAULT_CACERT_BYTES or VAULT_CAPATH replace the CA certificates Vault's must chain to. */
+  readonly allowCaFromEnvironment?: boolean;
+  /** The ring the token protector is on, to keep VAULT_TOKEN encrypted under its current key. */
+  readonly keyRing?: KeyRing;
 }
 
 /** The defaults of {@link VaultClientOptions}, and reading them from the environment. */
@@ -148,43 +183,79 @@ export const VaultClientOptions = {
    *  - VAULT_TOKEN - token, protected with `tokenProtector`; ignored without one
    *  - VAULT_NAMESPACE - namespace
    *  - VAULT_SKIP_VERIFY, VAULT_CACERT, VAULT_CACERT_BYTES, VAULT_CAPATH, VAULT_CLIENT_CERT,
-   *    VAULT_CLIENT_KEY, VAULT_TLS_SERVER_NAME - tls
+   *    VAULT_CLIENT_KEY, VAULT_TLS_SERVER_NAME - tls. VAULT_SKIP_VERIFY turning verification off is
+   *    refused unless `settings.allowInsecureFromEnvironment` is true, and VAULT_CACERT,
+   *    VAULT_CACERT_BYTES and VAULT_CAPATH unless `settings.allowCaFromEnvironment` is: unlike
+   *    vault-client-go, a variable alone never turns off, or decides, the check that the server is
+   *    Vault.
    *  - VAULT_RETRY_WAIT_MIN, VAULT_RETRY_WAIT_MAX, VAULT_MAX_RETRIES - retry
    *
    * @param tokenProtector the protector the client will be given, to protect VAULT_TOKEN with;
    *   undefined to ignore VAULT_TOKEN
    * @param environment the variables; omitted for process.env
-   * @throws RangeError a variable is set to a value that isn't one
+   * @param settings `allowInsecureFromEnvironment`: true to let VAULT_SKIP_VERIFY turn TLS
+   *   certificate verification off - for development only; each time it takes effect the process is
+   *   warned (HKDFGUARD_VAULT_TLS_UNVERIFIED). `allowCaFromEnvironment`: true to let VAULT_CACERT,
+   *   VAULT_CACERT_BYTES or VAULT_CAPATH replace the CA certificates Vault's must chain to; whoever
+   *   sets one chooses which server gets every token, so each time one takes effect the process is
+   *   warned (HKDFGUARD_VAULT_CA_FROM_ENVIRONMENT). `keyRing`: the ring tokenProtector is on, to keep
+   *   VAULT_TOKEN encrypted under its current key as it rotates (StaticVaultToken.keepCurrent); give
+   *   it for any ring that retires keys
+   * @throws RangeError a variable is set to a value that isn't one, VAULT_SKIP_VERIFY is true
+   *   without allowInsecureFromEnvironment, or a CA variable is set without allowCaFromEnvironment
+   * @throws InvalidArgumentError settings isn't a plain object, or has a member that isn't one of these
    */
-  fromEnvironment(tokenProtector?: DataProtector, environment: Readonly<Record<string, string | undefined>> = process.env): VaultClientOptions {
+  fromEnvironment(tokenProtector?: DataProtector, environment: Readonly<Record<string, string | undefined>> = process.env,
+    settings: VaultEnvironmentSettings = {}): VaultClientOptions {
+    // Only their own members: a polluted Object.prototype can't turn verification off, nor stand in for a variable.
+    const { allowInsecureFromEnvironment, allowCaFromEnvironment, keyRing } = ownOptions(settings,
+      ['allowInsecureFromEnvironment', 'allowCaFromEnvironment', 'keyRing'], 'settings');
+    const allowInsecure = allowInsecureFromEnvironment === true;
+    const allowCa = allowCaFromEnvironment === true;
     // An unset variable and an empty one are the same, as in vault-client-go.
-    const value = (name: string) => (environment[name] === '' ? undefined : environment[name]);
-    const settings: { -readonly [K in keyof VaultClientOptions]: VaultClientOptions[K] } = {};
+    const value = (name: string) => (Object.hasOwn(environment, name) && environment[name] !== '' ? environment[name] : undefined);
+    const options: { -readonly [K in keyof VaultClientOptions]: VaultClientOptions[K] } = {};
     // Later variables win, as in vault-client-go.
     for (const name of ['VAULT_ADDR', 'VAULT_AGENT_ADDR']) {
       const address = value(name);
-      if (address !== undefined) settings.address = parse(name, address, parseAddress);
+      if (address !== undefined) options.address = parse(name, address, parseAddress, 'an absolute URI such as https://vault.example.com:8200');
     }
     const timeout = value('VAULT_CLIENT_TIMEOUT');
-    if (timeout !== undefined) settings.requestTimeoutMs = parse('VAULT_CLIENT_TIMEOUT', timeout, parseGoDuration);
+    if (timeout !== undefined) options.requestTimeoutMs = parse('VAULT_CLIENT_TIMEOUT', timeout, parseGoDuration, GO_DURATION);
     const rateLimit = value('VAULT_RATE_LIMIT');
-    if (rateLimit !== undefined) settings.rateLimiter = parse('VAULT_RATE_LIMIT', rateLimit, parseRateLimit);
+    if (rateLimit !== undefined) options.rateLimiter = parse('VAULT_RATE_LIMIT', rateLimit, parseRateLimit, 'a rate, optionally followed by \':\' and a burst, such as 10 or 10.5:20');
     const disableRedirects = value('VAULT_DISABLE_REDIRECTS');
-    if (disableRedirects !== undefined && parse('VAULT_DISABLE_REDIRECTS', disableRedirects, parseGoBool)) settings.followRedirects = false;
+    if (disableRedirects !== undefined && parse('VAULT_DISABLE_REDIRECTS', disableRedirects, parseGoBool, GO_BOOL)) options.followRedirects = false;
     const namespace = value('VAULT_NAMESPACE');
     if (namespace !== undefined) {
       if (!isValidNamespace(namespace)) throw new RangeError('VAULT_NAMESPACE contains non-printable characters.');
-      settings.namespace = namespace;
+      options.namespace = namespace;
     }
     const token = tokenProtector === undefined ? undefined : value('VAULT_TOKEN');
     if (token !== undefined) {
       if (!isValidToken(token)) throw new RangeError("VAULT_TOKEN isn't a token: printable ASCII, with no spaces.");
-      settings.token = StaticVaultToken.protect(tokenProtector!, token);
+      options.token = StaticVaultToken.protect(tokenProtector!, token, keyRing);
     }
 
     const tls: { -readonly [K in keyof VaultTlsOptions]: VaultTlsOptions[K] } = {};
     const skipVerify = value('VAULT_SKIP_VERIFY');
-    if (skipVerify !== undefined) tls.insecureSkipVerify = parse('VAULT_SKIP_VERIFY', skipVerify, parseGoBool);
+    if (skipVerify !== undefined) {
+      tls.insecureSkipVerify = parse('VAULT_SKIP_VERIFY', skipVerify, parseGoBool, GO_BOOL);
+      if (tls.insecureSkipVerify && !allowInsecure) {
+        throw new RangeError('VAULT_SKIP_VERIFY turns off the check that the server is Vault, and is taken from the environment only with '
+          + "fromEnvironment's allowInsecureFromEnvironment setting - for development only. Unset it, or set it to false.");
+      }
+    }
+    const caVariables = ['VAULT_CACERT', 'VAULT_CAPATH', 'VAULT_CACERT_BYTES'].filter((name) => value(name) !== undefined);
+    if (caVariables.length > 0) {
+      const names = caVariables.join(', ');
+      if (!allowCa) {
+        throw new RangeError(`${names} replaces the CA certificates Vault's must chain to, and is taken from the environment only with `
+          + "fromEnvironment's allowCaFromEnvironment setting: whoever sets it chooses which server gets every token. Unset it, or set the "
+          + "CA certificates in code (VaultClientOptions.tls).");
+      }
+      process.emitWarning(`The CA certificates Vault's must chain to come from the environment (${names}).`, { code: CA_FROM_ENVIRONMENT_WARNING_CODE });
+    }
     const files = [['VAULT_CACERT', 'serverCertificateFile'], ['VAULT_CAPATH', 'serverCertificateDirectory'],
       ['VAULT_CLIENT_CERT', 'clientCertificateFile'], ['VAULT_CLIENT_KEY', 'clientCertificateKeyFile']] as const;
     for (const [variable, option] of files) {
@@ -195,17 +266,17 @@ export const VaultClientOptions = {
     if (caBytes !== undefined) tls.serverCertificatePem = caBytes;
     const serverName = value('VAULT_TLS_SERVER_NAME');
     if (serverName !== undefined) tls.serverName = serverName;
-    if (Object.keys(tls).length > 0) settings.tls = tls;
+    if (Object.keys(tls).length > 0) options.tls = tls;
 
     const retry: { -readonly [K in keyof VaultRetryOptions]: VaultRetryOptions[K] } = {};
     const waitMin = value('VAULT_RETRY_WAIT_MIN');
-    if (waitMin !== undefined) retry.retryWaitMinMs = parse('VAULT_RETRY_WAIT_MIN', waitMin, parseGoDuration);
+    if (waitMin !== undefined) retry.retryWaitMinMs = parse('VAULT_RETRY_WAIT_MIN', waitMin, parseGoDuration, GO_DURATION);
     const waitMax = value('VAULT_RETRY_WAIT_MAX');
-    if (waitMax !== undefined) retry.retryWaitMaxMs = parse('VAULT_RETRY_WAIT_MAX', waitMax, parseGoDuration);
+    if (waitMax !== undefined) retry.retryWaitMaxMs = parse('VAULT_RETRY_WAIT_MAX', waitMax, parseGoDuration, GO_DURATION);
     const maxRetries = value('VAULT_MAX_RETRIES');
-    if (maxRetries !== undefined) retry.retryMax = parse('VAULT_MAX_RETRIES', maxRetries, parseInteger);
-    if (Object.keys(retry).length > 0) settings.retry = retry;
-    return settings;
+    if (maxRetries !== undefined) retry.retryMax = parse('VAULT_MAX_RETRIES', maxRetries, parseInteger, 'an integer');
+    if (Object.keys(retry).length > 0) options.retry = retry;
+    return options;
   },
 } as const;
 
@@ -238,12 +309,38 @@ export interface VaultRequestOptions {
    * methods; leading and trailing '/' are ignored.
    */
   readonly mountPath?: string;
+  /**
+   * Allows sys, auth and identity as a segment of a secrets engine's {@link mountPath} after its
+   * first, and of a KV version 1 secret's path: only for an engine that really is mounted at such a
+   * path or holds such secrets. Off, they are refused: Vault serves its own APIs at those names,
+   * under every namespace, so a mount path that is really a namespace would reach them. A mount
+   * path whose first segment is sys, auth or identity is refused whatever this says.
+   */
+  readonly allowReservedMountSegments?: boolean;
   /** Query parameters to add to the request; meant for the generic read, readRaw, list and delete. */
   readonly queryParameters?: readonly (readonly [string, string])[];
   /** Whether a performance standby forwards this request to the active node; undefined or none keeps the client's. */
   readonly replicationForwardingMode?: ReplicationForwardingMode;
   /** Aborts the request - and the waits between its retries - rejecting with the signal's reason. */
   readonly signal?: AbortSignal;
+}
+
+const REQUEST_OPTION_KEYS: (keyof VaultRequestOptions)[] = [
+  'token', 'namespace', 'mfaCredentials', 'responseWrappingTtlMs', 'customHeaders', 'requestCallbacks', 'responseCallbacks', 'mountPath',
+  'allowReservedMountSegments', 'queryParameters', 'replicationForwardingMode', 'signal',
+];
+
+/**
+ * `options`' own members, refusing one VaultRequestOptions doesn't have: every request setting is
+ * read from this copy, never from the caller's object, which also inherits from Object.prototype.
+ * @param extra names besides VaultRequestOptions' own that are allowed and kept
+ * @throws TypeError options isn't an object
+ * @throws InvalidArgumentError options isn't a plain object, or has an unknown member
+ */
+export function ownRequestOptions(options: VaultRequestOptions | undefined, extra: readonly string[] = []): VaultRequestOptions | undefined {
+  if (options === undefined || options === null) return undefined;
+  if (typeof options !== 'object') throw new TypeError('options must be a VaultRequestOptions object.');
+  return ownOptions(options, [...REQUEST_OPTION_KEYS, ...(extra as (keyof VaultRequestOptions)[])], 'VaultRequestOptions');
 }
 
 /** Whether `value` can go in a header: printable ASCII, spaces allowed. */
@@ -305,12 +402,16 @@ function checkHeader(name: unknown, value: unknown, allowVault: boolean): void {
   if (typeof value !== 'string' || !/^[\x20-\x7e\t]*$/.test(value)) throw new RangeError(`The header '${name}' has a value that can't be sent.`);
 }
 
-function parse<T>(name: string, value: string, parser: (value: string) => T): T {
+const GO_DURATION = "a Go duration such as 30s, 1m30s or 500ms";
+const GO_BOOL = 'a boolean: 1, t, T, TRUE, true, True, 0, f, F, FALSE, false or False';
+
+// An environment variable's value, converted. A value that can't be is never quoted, nor the
+// parser's error chained, which may quote it: a variable such as VAULT_ADDR can hold a credential.
+function parse<T>(name: string, value: string, parser: (value: string) => T, expected: string): T {
   try {
     return parser(value);
-  } catch (error) {
-    throw new RangeError(`Configuration error: could not convert the ${name} environment variable's value '${value}': ${(error as Error).message}`,
-      { cause: error });
+  } catch {
+    throw new RangeError(`Configuration error: could not convert the ${name} environment variable's value: expected ${expected}.`);
   }
 }
 

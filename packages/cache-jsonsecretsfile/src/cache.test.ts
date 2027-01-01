@@ -2,19 +2,20 @@ import { strict as assert } from 'node:assert';
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { inspect } from 'node:util';
 import { describe, it, mock, type TestContext } from 'node:test';
 import { SpanStatusCode } from '@opentelemetry/api';
 import {
-  AuthenticationFailedError, configurationPurpose, InvalidArgumentError, KeyNotFoundError, type PipelineDataProtector, type ProtectedReadOnlyCache,
+  AuthenticationFailedError, configurationPurpose, InvalidArgumentError, KeyNotFoundError, type ProtectedReadOnlyCache,
 } from '@runsecure/hkdfguard-abstractions';
 import { ProtectedCacheCollection } from '@runsecure/hkdfguard-cache';
-import { AesGcmCryptoProviderFactory, AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-aesgcm256';
+import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DataEncryptionKey, DefaultFormatProvider, KeyRing } from '@runsecure/hkdfguard-dek';
 import { AttributeNames, HkdfGuardTelemetry, MetricNames, SpanNames } from '@runsecure/hkdfguard-diagnostics';
 import { SecretPipelineWriter, type SecretRequest } from '@runsecure/hkdfguard-pipeline';
 import { FILE_TOO_LARGE, KeyFileError, KeyFileTrust } from '@runsecure/hkdfguard-securefile';
 import {
-  capturingLogger, FakeKeyWrapper, keyFileDirectory, RecordingKey, useMetricRecorder, useSpanRecorder, windowsCurrentUserSid,
+  capturingLogger, dekOf, keyFileDirectory, RecordingKey, TestProvider, useMetricRecorder, useSpanRecorder, windowsCurrentUserSid,
 } from '@runsecure/hkdfguard-test-support';
 import { InvalidSecretDataError, JsonSecretsFileReadOnlyCache, type JsonSecretsFileCacheOptions } from './index.js';
 
@@ -114,15 +115,16 @@ describe('JsonSecretsFileReadOnlyCache: loading', () => {
   it('decrypts what a pipeline writes under the key it wraps', async (t) => {
     const f = fixture(t);
     if (f === undefined) return;
-    const protector = new AesGcmPipelineDataProtector(new DefaultFormatProvider(), 1);
+    const protector = new PipelineDataProtector(new DefaultFormatProvider(), 1);
     t.after(() => protector.close());
     const writer = new InMemoryWriter(protector, new Map([['db-password', 'pässwörd'], ['api-key', 'key']]));
     await writer.pullSecrets();
     await writer.writeJsonSecrets(f.path);
 
     // What the application holds once the pipeline's key has been wrapped and unwrapped.
-    const key = new Uint8Array(Buffer.from(new TextDecoder().decode(protector.keyBase64()), 'base64'));
-    const provider = await new AesGcmCryptoProviderFactory().create(new FakeKeyWrapper(key), utf8('wrapped'), { expirySeconds: 60 });
+    const key = await dekOf(protector);
+    const provider = new TestProvider(); // AES-256-GCM over the key, as a key file's provider would be
+    provider.key.set(key);
     const ring = new KeyRing(new DefaultFormatProvider());
     ring.add(1, new DataEncryptionKey(provider));
     t.after(() => ring.close());
@@ -265,6 +267,24 @@ describe('JsonSecretsFileReadOnlyCache: refusals', () => {
     });
   }
 
+  it('names a member in the error thrown, but in no log entry or span while sensitive logging is off', async (t) => {
+    const f = fixture(t);
+    if (f === undefined) return;
+    f.writeRaw('{"db-password":1}');
+    const recorder = useSpanRecorder();
+    const log = capturingLogger();
+    try {
+      const cache = f.cache({ logger: log.logger });
+      for (let i = 0; i < 2; i++) await assert.rejects(cache.decrypt('item', new Uint8Array(16)), /no value for 'db-password'/);
+      assert.equal(log.withEventId(2).length, 1);
+      assert.match(String((log.withEventId(2)[0]!.attributes['error'] as Error).message), /no value for '\[redacted\]'/);
+      assert.equal(recorder.spans().filter((s) => s.events.length > 0).length, 3);
+      assert.doesNotMatch(inspect(recorder.spans().map((s) => [s.status, s.events]), { depth: 9 }), /db-password/);
+    } finally {
+      await recorder.dispose();
+    }
+  });
+
   it("never quotes a member name that isn't a secret's, however long: the file isn't the secrets file, so it is anything", async (t) => {
     const f = fixture(t);
     if (f === undefined) return;
@@ -331,7 +351,7 @@ describe('JsonSecretsFileReadOnlyCache: refusals', () => {
     if (f === undefined) return;
     f.writeRaw(JSON.stringify({
       item: f.encrypt('item', 'fine'),
-      old: new DefaultFormatProvider().format({ keyVersion: 7, value: new Uint8Array(randomBytes(40)) }),
+      old: new DefaultFormatProvider().format(7, new TextEncoder().encode(randomBytes(40).toString('base64'))),
     }));
 
     await assert.rejects(f.cache().decrypt('item', new Uint8Array(16)), KeyNotFoundError);
@@ -353,11 +373,17 @@ describe('JsonSecretsFileReadOnlyCache: refusals', () => {
     const f = fixture(t);
     if (f === undefined) return;
     f.write(['item', 'value']);
-    const untrusted = new JsonSecretsFileReadOnlyCache(f.path, KeyFileTrust.administratorsOnly, f.ring, new DefaultFormatProvider());
-
     const refused = (e: unknown) => e instanceof KeyFileError && e.code === 'EACCES' && e.message.includes('not trusted');
-    await assert.rejects(untrusted.decrypt('item', new Uint8Array(16)), refused);
-    await assert.rejects(untrusted.maxDecryptedLength('item'), refused);
+    const create = () => new JsonSecretsFileReadOnlyCache(f.path, KeyFileTrust.administratorsOnly, f.ring, new DefaultFormatProvider());
+
+    if (process.platform === 'win32') {
+      // On Windows the folders above the file are checked when the cache is made (security review L21).
+      assert.throws(create, refused);
+    } else {
+      const untrusted = create();
+      await assert.rejects(untrusted.decrypt('item', new Uint8Array(16)), refused);
+      await assert.rejects(untrusted.maxDecryptedLength('item'), refused);
+    }
     assert.equal(await get(f.cache(), 'item'), 'value');
   });
 
@@ -505,6 +531,7 @@ describe('JsonSecretsFileReadOnlyCache: telemetry', () => {
         assert.equal(points.get(key), count, result);
       }
 
+      assert.equal(withEventId(1).length, 3); // none for the load that failed
       const failures = withEventId(2);
       assert.equal(failures.length, 1);
       assert.equal(failures[0]!.message, 'hkdfguard.cache.populate failed.');

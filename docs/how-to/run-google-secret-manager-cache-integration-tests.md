@@ -67,9 +67,10 @@ gcloud secrets create $secret --replication-policy automatic --data-file secret.
 rm secret.json
 ```
 
-Secret Manager returns a payload's CRC32C with every read when the payload was added with one (recent
-`gcloud` releases add one), and the cache then checks it; a payload added without one is accepted
-unchecked. Use made-up values: the tests compare the secret with a copy you put in a local file.
+The cache refuses a payload that comes back without its CRC32C, and checks the one it gets. Secret
+Manager returns the checksum with a read when the version was added with one (recent `gcloud`
+releases add one, and the service now computes one when a client doesn't); a version added
+without one by an older client must be added again before the cache will read it. Use made-up values: the tests compare the secret with a copy you put in a local file.
 
 ## 4. Give yourself access
 
@@ -92,9 +93,7 @@ gcloud secrets add-iam-policy-binding $secret --member "user:$me" --role roles/s
 The tests read the secret's resource name as `HKDFGUARD_TEST_GOOGLE_SECRET_NAME` and, optionally,
 the JSON object it holds as `HKDFGUARD_TEST_GOOGLE_SECRET_JSON`. Rather than set them for every
 command, add them to `google.test.properties` in the repository root, next to `package-lock.json` -
-the file the Cloud KMS integration tests read too
-([Run the Google Cloud KMS integration tests](run-google-kms-integration-tests.md)), this
-repository's counterpart of hkdfguard-dotnet's `google.runsettings`, and the same file as
+this repository's counterpart of hkdfguard-dotnet's `google.runsettings`, and the same file as
 hkdfguard-java's and hkdfguard-python's, so you can copy either:
 
 ```properties

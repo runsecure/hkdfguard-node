@@ -48,9 +48,7 @@ If the subscription isn't the one you want, run `az account set --subscription "
 ## 2. Create a test vault
 
 Use a vault only for tests, never one that holds real secrets. Vault names are globally unique: 3
-to 24 letters, digits and hyphens. The key wrapping tests' vault
-([Run the Azure Key Vault integration tests](run-azure-key-vault-integration-tests.md)) can hold the
-test secret too.
+to 24 letters, digits and hyphens.
 
 ```bash
 rg=hkdfguard-test-rg
@@ -108,8 +106,7 @@ The tests read three settings:
 | `HKDFGUARD_TEST_AZURE_SEPARATE_SECRETS` | `true` when the vault also holds each member as a secret named by its key | The separate-secrets check is skipped |
 
 Rather than set them for every command, add them to `azure.test.properties` in the repository root,
-next to `package-lock.json` - the same file the key wrapping integration tests read, and the same
-file hkdfguard-java and hkdfguard-python read:
+next to `package-lock.json` - the same file hkdfguard-java and hkdfguard-python read:
 
 ```properties
 # The secret the secret cache reads: its identifier without a version.

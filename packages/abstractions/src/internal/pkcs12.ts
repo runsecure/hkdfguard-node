@@ -28,13 +28,25 @@ import * as der from './der.js';
 import { DerError, type Element } from './der.js';
 
 /**
- * The most iterations one key derivation may ask for, and a whole file all of its derivations: a file
- * can't make reading it take minutes, which it would on the calling thread. Generous beside what tools
- * write (OpenSSL 2048, keytool 10000, Windows 2000-10000, .NET's PBES2 default 100000 and its loader's
- * 600000 cap). As the Go and Python ports.
+ * The most iterations one key derivation may ask for: .NET's loader's cap, generous beside what tools
+ * write (OpenSSL 2048, keytool 10000, Windows 2000-10000, .NET's PBES2 default 100000).
  */
-export const MAX_ITERATIONS = 1_000_000;
-export const MAX_TOTAL_ITERATIONS = 4_000_000;
+export const MAX_ITERATIONS = 600_000;
+/**
+ * The most hash blocks all of a file's derivations may compute: each derivation is charged its
+ * iterations times the blocks it needs (a 24-byte 3DES key from 20-byte SHA-1 digests is two). The
+ * PKCS#12 derivation is a JavaScript loop on the calling thread, measured at 3.3-5.7 microseconds a
+ * SHA-512 block, so a file at this cap blocks the event loop for about 8-14 seconds - not minutes,
+ * but long enough to matter. A trust-only file with no password costs two candidate passwords at
+ * MAX_ITERATIONS each before any MAC is checked: about 7 seconds. Read such files at startup, or
+ * off the event loop's hot path.
+ */
+export const MAX_TOTAL_ITERATIONS = 2_400_000;
+/**
+ * The fewest iterations a derivation may use: below it, a password guess costs next to nothing (a
+ * MAC count of 1, -nomaciter, is the usual case). Every current tool writes 2000 or more.
+ */
+export const MIN_ITERATIONS = 1000;
 
 /** Why a file was refused, for the package to choose its own error by. */
 export type Pkcs12ErrorKind =
@@ -46,7 +58,7 @@ export type Pkcs12ErrorKind =
   | 'unsupported'
   /** With requireIntegrity: there is no MAC. */
   | 'noMac'
-  /** With requireIntegrity: a key the caller reads isn't encrypted. */
+  /** With requireIntegrity: a key isn't encrypted, whether or not the caller reads keys. */
   | 'unencryptedKey';
 
 /** A file refused. `message` is a predicate: put the file's description before it. */
@@ -79,12 +91,12 @@ export class Pkcs12Contents {
 /** How {@link readPkcs12} reads a file. */
 export interface Pkcs12ReadOptions {
   /**
-   * Requires the integrity MAC, and refuses a key in a plaintext key bag outside encrypted contents:
-   * for a file whose password is meant to protect it. Without it, a file with no MAC is read, and a
+   * Requires the integrity MAC, and refuses a key in a plaintext key bag outside encrypted contents,
+   * whatever readKeys says: for a file whose password is meant to protect it. Without it, a file with no MAC is read, and a
    * plaintext key given as it is.
    */
   readonly requireIntegrity: boolean;
-  /** Whether keys are read at all; false for a trust store, whose keys are neither decrypted nor checked. True by default. */
+  /** Whether keys are read at all; false for a trust store, whose encrypted keys are passed over, never decrypted. True by default. */
   readonly readKeys?: boolean;
   /** What the messages call the file: "file" (the default) or "store". */
   readonly noun?: string;
@@ -142,16 +154,30 @@ export const PKCS12_KEY_ID = 1;
 export const PKCS12_IV_ID = 2;
 export const PKCS12_MAC_ID = 3;
 
-/** The key-derivation iterations one file has spent, against {@link MAX_ITERATIONS} and {@link MAX_TOTAL_ITERATIONS}. */
+/**
+ * The hash blocks one file's key derivations have cost, against {@link MAX_ITERATIONS} and
+ * {@link MAX_TOTAL_ITERATIONS}; charged before any hashing.
+ */
 export class IterationBudget {
   spent = 0;
 
-  /** @throws Pkcs12Error ('malformed') one count, or the file's total, is out of range */
-  spend(iterations: number): void {
-    if (!Number.isSafeInteger(iterations) || iterations < 1 || iterations > MAX_ITERATIONS || this.spent + iterations > MAX_TOTAL_ITERATIONS) {
-      throw new Pkcs12Error('malformed', `asks for an iteration count out of range: at most ${MAX_ITERATIONS} a derivation and ${MAX_TOTAL_ITERATIONS} a file are read.`);
+  /**
+   * Charges a derivation of `iterations` that computes `blocks` hash blocks (its output length over
+   * the digest length, rounded up).
+   * @throws Pkcs12Error 'malformed' when the count, or the file's total, is out of range;
+   *   'unsupported' when the count is below {@link MIN_ITERATIONS}
+   */
+  spend(iterations: number, blocks = 1): void {
+    if (!Number.isSafeInteger(iterations) || iterations < 1 || iterations > MAX_ITERATIONS || !Number.isSafeInteger(blocks) || blocks < 1
+      || this.spent + iterations * blocks > MAX_TOTAL_ITERATIONS) {
+      throw new Pkcs12Error('malformed', `asks for an iteration count out of range: at most ${MAX_ITERATIONS} a derivation and ${MAX_TOTAL_ITERATIONS} `
+        + 'hash blocks a file are read.');
     }
-    this.spent += iterations;
+    if (iterations < MIN_ITERATIONS) {
+      throw new Pkcs12Error('unsupported', `uses ${iterations} key-derivation iterations, below the ${MIN_ITERATIONS} required: a password guess against it `
+        + 'costs next to nothing. Export it again with the tool\'s default count (OpenSSL without -nomaciter or -noiter).');
+    }
+    this.spent += iterations * blocks;
   }
 }
 
@@ -375,7 +401,8 @@ function verifyMac(macData: Element, authSafe: Buffer, candidates: (Uint8Array |
   if (hash === undefined) throw new Pkcs12Error('unsupported', `has a MAC of digest ${algorithm}, which isn't supported.`);
   const size = createHash(hash).digest().length;
   for (const candidate of candidates) {
-    budget.spend(iterations);
+    // The MAC key is one digest long: one block.
+    budget.spend(iterations, 1);
     const bmp = bmpPassword(candidate);
     let key: Buffer | undefined;
     let actual: Buffer | undefined;
@@ -481,16 +508,19 @@ function readSafeContents(contents: Pkcs12Contents, safe: Buffer, password: Uint
       const certificate = certificateOf(value);
       if (certificate !== undefined) contents.certificates.push({ der: certificate, ...attributesOf(items[2]) });
     } else if (type === KEY_BAG) {
-      if (!options.readKeys) continue;
       if (refusePlaintextKeys) {
         throw new Pkcs12Error('unencryptedKey', "holds a private key that isn't encrypted: export it with the key encrypted (not -keypbe NONE).");
       }
+      if (!options.readKeys) continue;
+      // Attributes first: one that is malformed throws before there is a key to leave unwiped.
+      const attributes = attributesOf(items[2]);
       const key = Buffer.alloc(value.encoding.length);
       value.encoding.copy(key);
-      contents.keys.push({ der: key, ...attributesOf(items[2]) });
+      contents.keys.push({ der: key, ...attributes });
     } else if (type === SHROUDED_KEY_BAG) {
       if (!options.readKeys) continue;
-      contents.keys.push({ der: decryptPrivateKeyInfo(value.encoding, password, budget, options.noun), ...attributesOf(items[2]) });
+      const attributes = attributesOf(items[2]);
+      contents.keys.push({ der: decryptPrivateKeyInfo(value.encoding, password, budget, options.noun), ...attributes });
     } else if (type === SAFE_CONTENTS_BAG) {
       readSafeContents(contents, value.encoding, password, budget, depth + 1, refusePlaintextKeys, options);
     }
@@ -549,9 +579,9 @@ function decrypt(algorithm: Element | undefined, password: Uint8Array | undefine
       const items = der.sequence(parameters, 'PKCS#12 PBE parameters', 2, 2);
       const salt = der.octets(items[0], 'A salt');
       const iterations = der.integer(items[1], 'An iteration count');
-      // The key and the IV are each a derivation of their own.
-      budget.spend(iterations);
-      budget.spend(iterations);
+      // The key and the IV are each a derivation of their own; the 3DES key takes two SHA-1 blocks.
+      budget.spend(iterations, oid === PBE_SHA_3DES ? 2 : 1);
+      budget.spend(iterations, 1);
       const bmp = bmpPassword(password);
       try {
         const threeKey = oid === PBE_SHA_3DES;
@@ -605,12 +635,13 @@ function pbes2Key(parameters: Element | undefined, password: Uint8Array | undefi
     if (chosen === undefined) throw new Pkcs12Error('unsupported', `is encrypted with PBKDF2 PRF ${named}, which isn't supported.`);
     prf = chosen;
   }
-  budget.spend(iterations);
   const encryption = der.algorithm(scheme, 'A PBES2 cipher');
   if (LEGACY[encryption.oid] !== undefined) throw legacy(LEGACY[encryption.oid]!, encryption.oid);
   const cipher = CIPHERS[encryption.oid];
   if (cipher === undefined) throw new Pkcs12Error('unsupported', `is encrypted with PBES2 cipher ${encryption.oid}, which isn't supported: AES-CBC or 3DES-CBC are.`);
   if (keyLength !== undefined && keyLength !== cipher.keyLength) throw new DerError("PBKDF2's key length doesn't fit its cipher.");
+  // PBKDF2 computes one PRF output per block of the key.
+  budget.spend(iterations, Math.ceil(cipher.keyLength / createHash(prf).digest().length));
   const iv = der.octets(encryption.parameters, 'An IV');
   if (iv.length !== cipher.blockLength) throw new DerError("The cipher's IV isn't one block.");
   const key = pbkdf2Sync(password ?? new Uint8Array(0), salt, iterations, cipher.keyLength, prf);

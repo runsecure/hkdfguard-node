@@ -5,7 +5,7 @@ import { protos, SecretManagerServiceClient } from '@google-cloud/secret-manager
 import * as grpc from '@grpc/grpc-js';
 import { InvalidArgumentError, isZero } from '@runsecure/hkdfguard-abstractions';
 import { crc32c } from '@runsecure/hkdfguard-abstractions/internal';
-import { AesGcmPipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-aesgcm256';
+import { PipelineDataProtector } from '@runsecure/hkdfguard-cryptoprovider-managed';
 import { DefaultFormatProvider } from '@runsecure/hkdfguard-dek';
 import { decryptPipelineValue, PIPELINE_FORMAT_LIMIT, secretPipelineWriterContract } from '@runsecure/hkdfguard-test-support';
 import { ResponseCapture, type AccessedSecretVersion } from './capture.js';
@@ -114,7 +114,7 @@ async function startFake(t: TestContext): Promise<{ google: FakeSecretManager; c
   return { google, client, port };
 }
 
-const newProtector = () => new AesGcmPipelineDataProtector(new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT), 3);
+const newProtector = () => new PipelineDataProtector(new DefaultFormatProvider(PIPELINE_FORMAT_LIMIT), 3);
 
 /** A fake, a client, a protector, and writers over them - all closed when the test ends. */
 async function setUp(t: TestContext) {
@@ -157,7 +157,7 @@ secretPipelineWriterContract('GoogleSecretManagerSecretPipelineWriter over a fak
     const { google, client } = await startFake(t);
     return {
       // No key ring anywhere: the only key is the protector's.
-      createWriter: (protector, secretNames) => new GoogleSecretManagerSecretPipelineWriter(client, PROJECT_ID, protector, secretNames),
+      createWriter: (protector, secretNames, options) => new GoogleSecretManagerSecretPipelineWriter(client, PROJECT_ID, protector, secretNames, options),
       setText: (name, text) => google.set(name, text),
       setKeys: (name, json) => google.set(name, json),
       failReads: () => {
@@ -215,6 +215,19 @@ describe('GoogleSecretManagerSecretPipelineWriter', () => {
     assertTheOneResponseWasZeroed(parsed);
   });
 
+  it('refuses a payload without its checksum, and zeroes it', async (t) => {
+    const { google, create } = await setUp(t);
+    const parsed = recordParsed(t);
+    google.set('item', 's3cret');
+    google.tamper = (r) => ({ name: r.name, payload: { data: r.payload!.data } });
+    const writer = create(['item']);
+
+    await assert.rejects(writer.pullSecrets(), (e: unknown) => e instanceof InvalidSecretDataError && /came without its CRC32C/.test((e as Error).message));
+
+    assert.equal(writer.protectedSecrets.size, 0);
+    assertTheOneResponseWasZeroed(parsed);
+  });
+
   it('refuses a payload not matching its checksum, and zeroes it', async (t) => {
     const { google, create } = await setUp(t);
     const parsed = recordParsed(t);
@@ -238,16 +251,16 @@ describe('GoogleSecretManagerSecretPipelineWriter', () => {
     });
   }
 
-  it('finds nothing in a response without a payload, and accepts one without a checksum', async (t) => {
+  it('finds nothing in a response without a payload', async (t) => {
     const { google, create, decrypt } = await setUp(t);
     google.set('none', 'x');
-    google.set('unchecked', 's3cret');
-    google.tamper = (r) => (r.name!.includes('/none/') ? { name: r.name } : { name: r.name, payload: { data: r.payload!.data } });
-    const writer = create(['none', 'unchecked']);
+    google.set('checked', 's3cret');
+    google.tamper = (r) => (r.name!.includes('/none/') ? { name: r.name } : r);
+    const writer = create(['none', 'checked']);
 
     await assert.rejects(writer.pullSecrets(), (error: unknown) => error instanceof SecretsNotFoundError && error.secretNames.join() === 'none');
 
-    assert.equal(decrypt(writer.protectedSecrets.get('unchecked'), 'unchecked'), 's3cret');
+    assert.equal(decrypt(writer.protectedSecrets.get('checked'), 'checked'), 's3cret');
   });
 
   it('retries UNAVAILABLE, as the client does', async (t) => {
@@ -318,5 +331,20 @@ describe('GoogleSecretManagerSecretPipelineWriter', () => {
     assert.throws(() => create(client, 'projects/x'), InvalidArgumentError);
     assert.throws(() => create(client, PROJECT_ID, { timeoutMs: 0 }), InvalidArgumentError);
     assert.throws(() => create(client, PROJECT_ID, null as unknown as object), InvalidArgumentError);
+    assert.throws(() => create(client, PROJECT_ID, { allowpartial: true }), InvalidArgumentError);
+  });
+
+  it('reads no option from a polluted Object.prototype', async (t) => {
+    const { client, protector } = await setUp(t);
+    // Either value is refused if it is read at all.
+    const polluted = { allowPartial: 'yes', timeoutMs: -1 };
+    for (const [name, value] of Object.entries(polluted)) Object.defineProperty(Object.prototype, name, { value, configurable: true, writable: true });
+    try {
+      new GoogleSecretManagerSecretPipelineWriter(client, PROJECT_ID, protector, ['item']);
+      new GoogleSecretManagerSecretPipelineWriter(client, PROJECT_ID, protector, ['item'], {});
+      await GoogleSecretManagerSecretPipelineWriter.create(PROJECT_ID, protector, ['item'], {}).close();
+    } finally {
+      for (const name of Object.keys(polluted)) delete (Object.prototype as Record<string, unknown>)[name];
+    }
   });
 });

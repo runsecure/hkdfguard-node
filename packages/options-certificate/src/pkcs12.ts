@@ -25,26 +25,26 @@ export class Pkcs12Contents {
  * Reads a PKCS#12 file with a UTF-8 password - undefined for a file without one, which is tried as
  * both the empty password and no password, as tools write either.
  *
- * With a password, the file must carry its integrity MAC, and every private key in it must be
- * encrypted. RFC 7292 makes the MAC optional, but it is the only thing that ties the file to the
+ * With `requireProtection`, which a password always brings, the file must carry its integrity MAC, and
+ * every private key in it must be encrypted. RFC 7292 makes the MAC optional, but it is the only thing that ties the file to the
  * password: without one, a file holding a plaintext key and certificate - anyone's - reads under any
  * password at all. OpenSSL, keytool and Windows always write one unless told not to (-nomac). A
  * plaintext key is refused for the same reason as in a PEM key file: the password was named to
- * protect it, and it doesn't. Without a password - a file read under AllowUnprotectedPrivateKey -
- * neither is required: nothing is claimed to protect it. With `readKeys` false its keys are passed
- * over, never decrypted: the certificates alone.
+ * protect it, and it doesn't. A file read under AllowUnprotectedPrivateKey with no password needs
+ * neither: nothing is claimed to protect it. With `readKeys` false its encrypted keys are passed over,
+ * never decrypted: the certificates alone.
  * @throws WrongPasswordError the file's MAC doesn't verify, or its contents don't decrypt
- * @throws InvalidCertificateFileError it isn't a PKCS#12 file; or, with a password, it has no MAC or
- *   holds a key that isn't encrypted
+ * @throws InvalidCertificateFileError it isn't a PKCS#12 file; or, where protection is required, it has
+ *   no MAC or holds a key that isn't encrypted
  * @throws UnsupportedCertificateError legacy RC2/RC4, PBMAC1, or public-key (enveloped or signed) contents
  */
-export function decodePkcs12(data: Buffer, password: Uint8Array | undefined, readKeys = true): Pkcs12Contents {
+export function decodePkcs12(data: Buffer, password: Uint8Array | undefined, readKeys = true, requireProtection = false): Pkcs12Contents {
   const hasPassword = password !== undefined && password.length > 0;
   let read: pkcs12.Pkcs12Contents;
   try {
-    read = pkcs12.readPkcs12(data, password, { requireIntegrity: hasPassword, readKeys });
+    read = pkcs12.readPkcs12(data, password, { requireIntegrity: hasPassword || requireProtection, readKeys });
   } catch (error) {
-    throw certificateError(error, 'The PKCS#12 file');
+    throw certificateError(error, 'The PKCS#12 file', hasPassword);
   }
   const contents = new Pkcs12Contents();
   for (const certificate of read.certificates) contents.certificates.push(certificate.der);
@@ -67,8 +67,10 @@ export function decryptPkcs8(encrypted: Buffer, password: Uint8Array | undefined
   }
 }
 
+const ALLOW = ' Or set File.AllowUnprotectedPrivateKey to accept it, for development only.';
+
 // The shared reader's refusal as this package's error, its message under `subject`.
-function certificateError(error: unknown, subject: string): unknown {
+function certificateError(error: unknown, subject: string, hasPassword = true): unknown {
   if (!(error instanceof pkcs12.Pkcs12Error)) return error;
   switch (error.kind) {
     case 'wrongPassword':
@@ -76,9 +78,11 @@ function certificateError(error: unknown, subject: string): unknown {
     case 'unsupported':
       return new UnsupportedCertificateError(`${subject} ${error.message}`);
     case 'unencryptedKey':
+      if (!hasPassword) return new InvalidCertificateFileError(`${subject} ${error.message}${ALLOW}`);
       return new InvalidCertificateFileError(`${subject} holds a private key that isn't encrypted, but File.PasswordSecretName names a password `
         + 'for it; export it with the key encrypted (not -keypbe NONE), or leave PasswordSecretName unset and set AllowUnprotectedPrivateKey.');
     case 'noMac':
+      return new InvalidCertificateFileError(`${subject} ${error.message}${hasPassword ? '' : ALLOW}`);
     case 'malformed':
       return new InvalidCertificateFileError(`${subject} ${error.message}`);
   }

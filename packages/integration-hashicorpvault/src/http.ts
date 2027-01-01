@@ -6,16 +6,42 @@ import {
   Agent as HttpAgent, request as httpRequest, type ClientRequest, type IncomingMessage, type OutgoingHttpHeaders,
 } from 'node:http';
 import { Agent as HttpsAgent, request as httpsRequest, type AgentOptions } from 'node:https';
-import { HkdfGuardError, wipe, type DataProtector } from '@runsecure/hkdfguard-abstractions';
+import { HkdfGuardError, KeyNotFoundError, wipe, type DataProtector } from '@runsecure/hkdfguard-abstractions';
 import { delay, untilAborted } from '@runsecure/hkdfguard-abstractions/internal';
-import { checkTlsOptions, connectTo, NAMESPACE_HEADER, REQUEST_HEADER, retryDelay, TOKEN_HEADER, type VaultApiBase } from './connection.js';
+import { checkCallerAgent, checkTlsOptions, connectTo, NAMESPACE_HEADER, REQUEST_HEADER, retryDelay, TOKEN_HEADER, type VaultApiBase } from './connection.js';
 import { VaultRequestError } from './errors.js';
-import { createSecureContextOptions, type VaultTlsOptions } from './tls.js';
+import { createSecureContextOptions, MIN_TLS_VERSION, type VaultTlsOptions } from './tls.js';
 import { isValidToken, MAX_TOKEN_LENGTH, type VaultTokenProvider, type VaultTokenSource } from './token.js';
 
 // Failures another attempt may not meet: no answer at all (connection refused or reset, DNS), a
 // connection lost mid-response, the attempt's own timeout.
 const TRANSIENT = new WeakSet<object>();
+
+/** What a request to Vault is made with: every one of Node's request options an integration sets. */
+export interface NodeRequest {
+  readonly hostname: string;
+  readonly port: number | undefined;
+  readonly path: string;
+  readonly method: string;
+  readonly headers: OutgoingHttpHeaders;
+  readonly agent: HttpAgent;
+}
+
+/**
+ * A request Node makes with `given` and nothing inherited. Node 22 copies the options into an ordinary
+ * object and reads from it every option it knows, so one a polluted Object.prototype holds - an auth,
+ * a setHost, a localAddress - would change the request (Node 24 copies them into an object with no
+ * prototype). Each that decides where a request goes or what it carries is therefore said, as
+ * undefined, which Node reads as unset.
+ */
+export function nodeRequest(https: boolean, given: NodeRequest): ClientRequest {
+  return (https ? httpsRequest : httpRequest)({
+    host: given.hostname, socketPath: undefined, lookup: undefined, createConnection: undefined, protocol: undefined, defaultPort: undefined,
+    localAddress: undefined, localPort: undefined, family: undefined, hints: undefined, auth: undefined, setHost: undefined, timeout: undefined,
+    signal: undefined, insecureHTTPParser: undefined, maxHeaderSize: undefined, uniqueHeaders: undefined, joinDuplicateHeaders: undefined,
+    ...given,
+  });
+}
 
 /** Marks `error` as one another attempt may not meet - no answer, a lost connection, a timeout - and returns it. */
 export function markTransient<T>(error: T): T {
@@ -87,17 +113,33 @@ export function invalidTokenError(message: string): HkdfGuardError {
 /**
  * Has `source` copy its token into `destination` (at least MAX_TOKEN_LENGTH bytes, zeroed by the
  * caller), within `timeoutMs`, and returns its length.
+ *
+ * The source writes into a buffer of this call's own, copied to `destination` only once it is a
+ * token, and zeroed before this returns. A source still running when the call gives up (the timeout
+ * passed, or `signal` was aborted) may write after the caller has zeroed and dropped `destination`:
+ * it writes into that buffer instead, which is zeroed again once the source finishes (security
+ * review L36).
  * @throws HkdfGuardError ERR_HKDFGUARD_INVALID_VAULT_TOKEN: the source supplied no token, or one that isn't one
  */
 export async function copyTokenWithin(source: VaultTokenSource, destination: Buffer, timeoutMs: number, signal?: AbortSignal): Promise<number> {
-  const length: unknown = await runWithin((either) => source.copyToken(destination, either), timeoutMs, signal,
-    `The Vault token source supplied no token within ${timeoutMs} ms.`);
-  if (typeof length !== 'number' || !Number.isInteger(length) || length <= 0 || length > MAX_TOKEN_LENGTH || length > destination.length
-    || !isValidToken(destination.subarray(0, length))) {
-    throw invalidTokenError(
-      `The Vault token source supplied no token, or one that isn't a token: 1-${MAX_TOKEN_LENGTH} printable ASCII characters, with no spaces.`);
+  // Buffer.alloc, never the shared pool.
+  const scratch = Buffer.alloc(Math.max(destination.length, MAX_TOKEN_LENGTH));
+  let running: Promise<unknown> | undefined;
+  try {
+    const length: unknown = await runWithin((either) => (running = Promise.resolve(source.copyToken(scratch, either))), timeoutMs, signal,
+      `The Vault token source supplied no token within ${timeoutMs} ms.`);
+    if (typeof length !== 'number' || !Number.isInteger(length) || length <= 0 || length > MAX_TOKEN_LENGTH || length > destination.length
+      || !isValidToken(scratch.subarray(0, length))) {
+      throw invalidTokenError(
+        `The Vault token source supplied no token, or one that isn't a token: 1-${MAX_TOKEN_LENGTH} printable ASCII characters, with no spaces.`);
+    }
+    scratch.copy(destination, 0, 0, length);
+    return length;
+  } finally {
+    wipe(scratch);
+    const wipeLater = () => wipe(scratch);
+    running?.then(wipeLater, wipeLater);
   }
-  return length;
 }
 
 /**
@@ -130,14 +172,24 @@ export function checkProtectedToken(token: unknown): string {
 export function decryptToken(protector: DataProtector, protectedToken: string, whose: string): { buffer: Uint8Array; length: number } {
   let buffer: Uint8Array | undefined;
   let length = -1;
+  let retired = false;
   try {
     const maxLength = protector.maxDecryptedLength(protectedToken);
     if (Number.isSafeInteger(maxLength) && maxLength >= 0) {
       buffer = new Uint8Array(maxLength);
       length = protector.decrypt(protectedToken, buffer);
     }
-  } catch {
+  } catch (error) {
     length = -1;
+    retired = error instanceof KeyNotFoundError;
+  }
+  if (retired) {
+    // Usually a token protected once, under a key the ring has since retired; it can also be a key
+    // version from another ring.
+    wipe(buffer);
+    throw invalidTokenError('The Vault token provider returned a token protected under a key version the key ring no longer holds: retired since '
+      + 'the token was protected, or from another ring. Protect it with StaticVaultToken.protect(tokenProtector, token, keyRing), or call '
+      + 'keepCurrent, so it is encrypted again as the ring rotates.');
   }
   if (buffer === undefined || !Number.isSafeInteger(length) || length < 0 || length > buffer.length) {
     wipe(buffer);
@@ -155,7 +207,7 @@ export function decryptToken(protector: DataProtector, protectedToken: string, w
  * The headers every request carries - `X-Vault-Request: true`, and X-Vault-Namespace when
  * `namespace` is given - added to `headers`.
  */
-export function vaultHeaders(namespace: string | undefined, headers: OutgoingHttpHeaders = {}): OutgoingHttpHeaders {
+export function vaultHeaders(namespace: string | undefined, headers: OutgoingHttpHeaders = Object.create(null) as OutgoingHttpHeaders): OutgoingHttpHeaders {
   headers[REQUEST_HEADER] = 'true';
   if (namespace !== undefined) headers[NAMESPACE_HEADER] = namespace;
   return headers;
@@ -271,7 +323,10 @@ export function httpsAgentFor(agent: HttpAgent | undefined, tls: VaultTlsOptions
   if (agent !== undefined) return { agent, own: false };
   // rejectUnauthorized is said, not left to Node's default, which NODE_TLS_REJECT_UNAUTHORIZED=0 turns off
   // for the whole process: Vault's certificate goes unverified only through VaultTlsOptions.insecureSkipVerify.
-  return { agent: tls !== undefined ? createVaultAgent(tls) : new HttpsAgent({ keepAlive: true, rejectUnauthorized: true }), own: true };
+  return {
+    agent: tls !== undefined ? createVaultAgent(tls) : new HttpsAgent({ keepAlive: true, rejectUnauthorized: true, minVersion: MIN_TLS_VERSION }),
+    own: true,
+  };
 }
 
 /**
@@ -303,12 +358,16 @@ export class VaultConnector {
     this.#ownAgent = chosen.own;
   }
 
-  /** A request to `path` on Vault, through the connector's agent; sent once the caller ends it. */
+  /**
+   * A request to `path` on Vault, through the connector's agent; sent once the caller ends it.
+   * @throws InvalidArgumentError the caller's agent no longer passes {@link checkCallerAgent}
+   */
   request(method: string, path: string, headers: OutgoingHttpHeaders): ClientRequest {
+    if (this.https && !this.#ownAgent) checkCallerAgent(this.agent);
     const to = connectTo(this.https, this.hostname, this.port);
-    return (this.https ? httpsRequest : httpRequest)({
+    return nodeRequest(this.https, {
       hostname: to.hostname, port: this.port, path, method, agent: this.agent,
-      headers: to.host === undefined ? headers : { ...headers, Host: to.host },
+      headers: to.host === undefined ? headers : Object.assign(Object.create(null) as OutgoingHttpHeaders, headers, { Host: to.host }),
     });
   }
 

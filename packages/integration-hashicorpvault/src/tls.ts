@@ -3,7 +3,8 @@ import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createSecureContext, type SecureContext } from 'node:tls';
 import { InvalidArgumentError, wipe, type DataProtector } from '@runsecure/hkdfguard-abstractions';
-import { FILE_TOO_LARGE, KeyFileError, KeyFileTrust, readTrustedFileSync } from '@runsecure/hkdfguard-securefile';
+import { ownOptions } from '@runsecure/hkdfguard-abstractions/internal';
+import { FILE_TOO_LARGE, KeyFileError, KeyFileTrust, readTrustedFileSync, verifyTrustedLocationSync } from '@runsecure/hkdfguard-securefile';
 import { MAX_KEY_STORE_LENGTH, readPkcs12, type Pkcs12Certificate, type Pkcs12Key } from './pkcs12.js';
 
 /**
@@ -21,7 +22,7 @@ export const UNVERIFIED_WARNING_CODE = 'HKDFGUARD_VAULT_TLS_UNVERIFIED';
 const MAX_PEM_LENGTH = 1024 * 1024;
 
 /**
- * Which certificates a Vault client - or the HashiCorp Vault transit key wrapper or secret cache -
+ * Which certificates a Vault client - or the HashiCorp Vault secret cache or pipeline writer -
  * trusts Vault's to be signed by, and which it presents for the cert auth method or a Vault
  * requiring mutual TLS: the Node counterpart of the .NET, Java and Python VaultTlsOptions. All unset,
  * Node's trust store (plus NODE_EXTRA_CA_CERTS) decides. Files are read, and passwords decrypted,
@@ -150,7 +151,15 @@ export interface VaultTlsAgentOptions {
   secureContext?: SecureContext;
   rejectUnauthorized?: boolean;
   servername?: string;
+  minVersion: typeof MIN_TLS_VERSION;
 }
+
+/**
+ * The oldest TLS version any connection to Vault uses: TLS 1.2, said explicitly on every agent and
+ * secure context this package builds, so neither Node's --tls-min-v1.0 / --tls-min-v1.1 nor a
+ * changed tls.DEFAULT_MIN_VERSION can lower it.
+ */
+export const MIN_TLS_VERSION = 'TLSv1.2';
 
 /**
  * The agent options `tls` comes to: one secure context holding its CA certificates and client
@@ -158,9 +167,13 @@ export interface VaultTlsAgentOptions {
  * @throws InvalidArgumentError tls isn't consistent, a file can't be read, a key store can't be
  *   opened or holds no usable key or certificate, or OpenSSL refuses the certificates or key
  */
-export function createSecureContextOptions(tls: VaultTlsOptions): VaultTlsAgentOptions {
+export function createSecureContextOptions(given: VaultTlsOptions): VaultTlsAgentOptions {
+  // Only tls's own members, and none it doesn't know: a misspelt serverCertificateFile would
+  // otherwise trust Node's whole store, and a polluted Object.prototype could skip verification
+  // (security review L34, H16).
+  const tls = ownOptions(given, TLS_FIELDS, 'tls');
   check(tls);
-  const result: VaultTlsAgentOptions = {};
+  const result: VaultTlsAgentOptions = { minVersion: MIN_TLS_VERSION };
   if (tls.serverName !== undefined) result.servername = tls.serverName;
   // Said either way, not left to Node's default: NODE_TLS_REJECT_UNAUTHORIZED=0 would turn verification
   // off for the whole process, with none of the warning below.
@@ -175,7 +188,8 @@ export function createSecureContextOptions(tls: VaultTlsOptions): VaultTlsAgentO
   const identity = clientIdentity(tls);
   if (ca === undefined && identity === undefined) return result;
   try {
-    const details: { ca?: string[]; cert?: string; key?: Buffer } = {};
+    // The context's own minimum too: a connection given a secure context takes its versions from it.
+    const details: { ca?: string[]; cert?: string; key?: Buffer; minVersion: typeof MIN_TLS_VERSION } = { minVersion: MIN_TLS_VERSION };
     if (ca !== undefined) details.ca = ca;
     if (identity !== undefined) {
       details.cert = identity.chain;
@@ -193,6 +207,12 @@ export function createSecureContextOptions(tls: VaultTlsOptions): VaultTlsAgentO
   return result;
 }
 
+const TLS_FIELDS: (keyof VaultTlsOptions)[] = [
+  'serverCertificateFile', 'serverCertificatePem', 'serverCertificateDirectory', 'clientCertificateFile', 'clientCertificatePem',
+  'clientCertificateKeyFile', 'clientCertificateKeyPem', 'serverName', 'insecureSkipVerify', 'fileTrust', 'trustStoreFile',
+  'trustStorePassword', 'clientKeyStoreFile', 'clientKeyStorePassword', 'clientKeyStoreAlias', 'passwordProtector',
+];
+
 function check(tls: VaultTlsOptions): void {
   const set = (name: keyof VaultTlsOptions) => tls[name] !== undefined && tls[name] !== null;
   const strings: (keyof VaultTlsOptions)[] = ['serverCertificateFile', 'serverCertificateDirectory', 'clientCertificateFile',
@@ -205,6 +225,8 @@ function check(tls: VaultTlsOptions): void {
     if (set(name) && typeof tls[name] !== 'string' && !(tls[name] instanceof Uint8Array)) {
       throw new InvalidArgumentError(`tls.${name} must be a string or a Uint8Array.`);
     }
+    // As a file is limited: far more than any certificate or key needs.
+    if (set(name) && tls[name]!.length > MAX_PEM_LENGTH) throw new InvalidArgumentError(`tls.${name} is over ${MAX_PEM_LENGTH} bytes.`);
   }
   if (set('insecureSkipVerify') && typeof tls.insecureSkipVerify !== 'boolean') throw new InvalidArgumentError('tls.insecureSkipVerify must be a boolean.');
   if (set('fileTrust') && !(tls.fileTrust instanceof KeyFileTrust)) throw new InvalidArgumentError('tls.fileTrust must be a KeyFileTrust.');
@@ -247,9 +269,13 @@ function serverCertificates(tls: VaultTlsOptions): string[] | undefined {
     const directory = tls.serverCertificateDirectory;
     let names: string[];
     try {
+      // On Windows the folder and those above it first: only then are its entries listed and stat'd,
+      // which follows links - none of which an untrusted account can have made (security review L21).
+      verifyTrustedLocationSync(directory, trust, 'folder');
       names = readdirSync(directory).sort(byCodeUnits);
     } catch (error) {
-      throw new InvalidArgumentError(`The server CA certificate directory '${directory}' can't be read: ${(error as NodeJS.ErrnoException).code ?? error}.`);
+      const why = error instanceof KeyFileError ? `${error.code} - ${error.message}` : String((error as NodeJS.ErrnoException).code ?? error);
+      throw new InvalidArgumentError(`The server CA certificate directory '${directory}' can't be read: ${why}.`);
     }
     const certificates: string[] = [];
     for (const name of names) {
@@ -399,10 +425,21 @@ function readFile(path: string, what: string, maxLength: number, trust: KeyFileT
   return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
 }
 
+const BEGIN_CERTIFICATE = '-----BEGIN CERTIFICATE-----';
+const END_CERTIFICATE = '-----END CERTIFICATE-----';
+
 // The certificates in PEM text, each checked, as PEM.
 function pemCertificates(pem: Buffer, what: string): string[] {
   const text = pem.toString('latin1');
-  const blocks = text.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) ?? [];
+  const blocks: string[] = [];
+  // Scanned, not matched with a pattern: over many BEGIN lines with no END, a lazy one takes time
+  // quadratic in the text's length.
+  for (let begin = text.indexOf(BEGIN_CERTIFICATE); begin >= 0;) {
+    const end = text.indexOf(END_CERTIFICATE, begin + BEGIN_CERTIFICATE.length);
+    if (end < 0) break;
+    blocks.push(text.slice(begin, end + END_CERTIFICATE.length));
+    begin = text.indexOf(BEGIN_CERTIFICATE, end + END_CERTIFICATE.length);
+  }
   if (blocks.length === 0) throw new InvalidArgumentError(`The ${what} holds no PEM certificate.`);
   return blocks.map((block) => {
     try {
@@ -413,12 +450,25 @@ function pemCertificates(pem: Buffer, what: string): string[] {
   });
 }
 
+// One DER certificate as node:crypto parses it. X509Certificate reads PEM before DER, so raw DER
+// holding another certificate's PEM text (in an extension's value, say) would parse as that other
+// certificate: it is handed the DER as a PEM block of its own, and what it parses must encode to
+// exactly `der`.
 function toCertificate(der: Buffer, what: string): X509Certificate {
+  let certificate: X509Certificate;
   try {
-    return new X509Certificate(der);
+    certificate = new X509Certificate(certificatePem(der));
   } catch {
     throw new InvalidArgumentError(`The ${what} holds a certificate that can't be parsed.`);
   }
+  if (!certificate.raw.equals(der)) throw new InvalidArgumentError(`The ${what} holds a certificate that isn't exactly one DER certificate.`);
+  return certificate;
+}
+
+// `der` as a CERTIFICATE PEM block, base64 in lines of 64.
+function certificatePem(der: Buffer): string {
+  const body = der.toString('base64').replace(/.{64}/g, '$&\n').replace(/\n$/, '');
+  return `-----BEGIN CERTIFICATE-----\n${body}\n-----END CERTIFICATE-----\n`;
 }
 
 const BASE64 = Buffer.from('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/', 'latin1');

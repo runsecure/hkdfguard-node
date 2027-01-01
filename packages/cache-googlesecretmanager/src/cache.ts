@@ -3,12 +3,12 @@ import { stringify } from 'node:querystring';
 import { protos, SecretManagerServiceClient } from '@google-cloud/secret-manager';
 import { InvalidArgumentError, type KeyRing } from '@runsecure/hkdfguard-abstractions';
 import { abortReason, crc32c, delay as sleep, untilAborted } from '@runsecure/hkdfguard-abstractions/internal';
-import { InvalidSecretDataError, RemoteSecretCache, SecretNameMatching, type SecretValueSink } from '@runsecure/hkdfguard-cache';
+import { InvalidSecretDataError, RemoteSecretCache, SecretNameMatching, type RemoteSecretCacheOptions, type SecretValueSink } from '@runsecure/hkdfguard-cache';
 import type { Logger } from '@runsecure/hkdfguard-diagnostics';
 import { ResponseCapture, type AccessedSecretVersion } from './capture.js';
 
 /** The options of a {@link GoogleSecretManagerSecretCache}. */
-export interface GoogleSecretManagerSecretCacheOptions {
+export interface GoogleSecretManagerSecretCacheOptions extends RemoteSecretCacheOptions {
   /** Receives a debug entry per fetched name while sensitive logging is enabled, and an error entry per failed fetch. */
   readonly logger?: Logger;
   /**
@@ -137,8 +137,8 @@ export class GoogleSecretManagerSecretCache extends RemoteSecretCache {
    * @param ring supplies the key every fetched secret is encrypted under; owned by the caller - the
    *   cache never closes keys
    * @throws InvalidArgumentError `client` isn't a SecretManagerServiceClient; `projectId` is empty, or
-   *   holds anything but ASCII letters, digits, hyphens, dots and colons; or `timeoutMs` isn't a
-   *   positive number
+   *   holds anything but ASCII letters, digits, hyphens, dots and colons; `timeoutMs` isn't a
+   *   positive number; or `missLifetimeMs` isn't from 0 to an hour
    * @throws TypeError ring is missing
    */
   constructor(client: SecretManagerServiceClient, projectId: string, ring: KeyRing, options: GoogleSecretManagerSecretCacheOptions = {}) {
@@ -147,7 +147,7 @@ export class GoogleSecretManagerSecretCache extends RemoteSecretCache {
     }
     checkProjectId(projectId);
     const timeoutMs = checkOptions(options);
-    super(ring, SecretNameMatching.exact, options.logger);
+    super(ring, SecretNameMatching.exact, options.logger, options);
     this.#client = client;
     this.#projectId = projectId;
     this.#timeoutMs = timeoutMs;
@@ -316,13 +316,19 @@ function withHeaders(resourceName: string): (options: unknown, nextCall: (option
 }
 
 // The response must be a version of the secret asked for (its project comes back as a number, so
-// only the secret ID can be compared), and match its checksum when it has one.
+// only the secret ID can be compared), and carry its checksum and match it. Secret Manager always
+// sends the checksum with a payload; one without it, empty payloads aside, is refused rather than
+// taken unchecked.
 function checkResponse(version: AccessedSecretVersion, name: string): void {
   const reported = SECRET_VERSION_NAME.exec(version.name);
   if (reported === null || reported[1] !== name) {
-    throw new InvalidSecretDataError(`Secret Manager answered a request for secret '${name}' with '${version.name}'.`);
+    throw new InvalidSecretDataError(`Secret Manager answered a request for secret '${name}' with another secret.`);
   }
-  if (version.dataCrc32c !== undefined && version.dataCrc32c !== BigInt(crc32c(version.data))) {
+  if (version.dataCrc32c === undefined) {
+    if (version.data.length === 0) return;
+    throw new InvalidSecretDataError(`The payload of secret '${name}' came without its CRC32C, so it can't be checked.`);
+  }
+  if (version.dataCrc32c !== BigInt(crc32c(version.data))) {
     throw new InvalidSecretDataError(`The payload of secret '${name}' doesn't match its CRC32C: it was corrupted in transit.`);
   }
 }

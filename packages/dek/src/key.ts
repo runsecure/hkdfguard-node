@@ -1,93 +1,98 @@
 import {
-  EncryptionLimitReachedError, wipe, type CryptoProvider, type DataEncryptionKey as DataEncryptionKeyContract,
+  aeadAlgorithmName, EncryptionLimitReachedError, wipe,
+  type AeadAlgorithm, type CryptoProvider, type DataEncryptionKey as DataEncryptionKeyContract,
 } from '@runsecure/hkdfguard-abstractions';
 import { AttributeNames, HkdfGuardTelemetry, SpanNames } from '@runsecure/hkdfguard-diagnostics';
+import { quietly } from './quietly.js';
 
 /**
- * A wall-clock point after which a key stops encrypting, and an earlier one from which that is
- * announced. Decryption is never limited. buildKeyRing gives every key-file key one, from the
- * file's age, so a key file that is never rotated stops encrypting rather than encrypting without
- * bound: the per-process encryption budget can't see earlier runs of the process.
- */
-export interface EncryptionDeadline {
-  /** Epoch milliseconds from which {@link onWarning} is called, once. */
-  warnAt: number;
-  /** Epoch milliseconds from which encrypt throws EncryptionLimitReachedError. */
-  refuseAt: number;
-  /** The EncryptionLimitReachedError message. */
-  reason: string;
-  /** Called once, the first time the deadline is checked at or after warnAt but before refuseAt. */
-  onWarning?: () => void;
-  /** Called once, the first time the deadline is checked at or after refuseAt. */
-  onExpired?: () => void;
-}
-
-/**
- * A data encryption key backed by a {@link CryptoProvider}, which owns the key material - how it is
- * revealed and refreshed - and performs the AEAD. This class sizes the output through the provider,
- * trims it to exactly what was written, and records telemetry. It owns its provider: close() closes
- * it, stopping any background refresh and zeroing its key.
+ * A data encryption key backed by a {@link CryptoProvider}, which holds the key material and
+ * performs the AEAD in the value form. This class sizes the value buffer through the provider, trims
+ * the result to exactly what was written, and records telemetry. It owns its provider: close()
+ * closes it, zeroing or releasing its key.
+ *
+ * It sets no limits of its own. A provider refuses to encrypt once its key has reached its
+ * encryption budget or, for a native key, the native policy's encrypt_max_age_seconds: encrypt then
+ * throws EncryptionLimitReachedError, and decrypt keeps working. A ring holding this key as an
+ * ephemeral version is told, so it can rotate early; the call still throws.
  */
 export class DataEncryptionKey implements DataEncryptionKeyContract {
   #closed = false;
-  #warned = false;
-  #expired = false;
-
-  /** @param deadline When this key stops encrypting; it encrypts without a time limit when omitted. */
-  constructor(private readonly provider: CryptoProvider, readonly deadline?: EncryptionDeadline) {}
+  readonly #algorithmName: string;
 
   /**
-   * Encrypts `plaintext` bound to `aad`, returning the ciphertext. `plaintext` is zeroed.
-   * @throws EncryptionLimitReachedError the key has passed its deadline; it must be rotated, and decryption still works.
+   * Told when encrypt fails with EncryptionLimitReachedError. Set by the key ring on its ephemeral
+   * keys only, so key files never rotate early. Run quietly: whatever it throws, the caller sees the
+   * original error. @internal
+   */
+  onEncryptionLimitReached: ((error: EncryptionLimitReachedError) => void) | undefined;
+
+  /** @param provider holds the key material and performs the AEAD; owned from here on */
+  constructor(private readonly provider: CryptoProvider) {
+    this.algorithm = provider.algorithm;
+    this.#algorithmName = aeadAlgorithmName(provider.algorithm);
+  }
+
+  readonly algorithm: AeadAlgorithm;
+
+  /**
+   * Encrypts `plaintext` bound to `aad`, returning its value, sized exactly. `plaintext` is zeroed.
+   * @throws EncryptionLimitReachedError the key must be rotated; decryption still works
    */
   encrypt(plaintext: Uint8Array, aad?: Uint8Array): Uint8Array {
+    let buffer: Uint8Array;
+    try {
+      buffer = new Uint8Array(this.provider.valueBufferLength(plaintext.length));
+    } catch (error) {
+      wipe(plaintext);
+      throw error;
+    }
+    const written = this.encryptInto(plaintext, buffer, aad);
+    // A provider that needs working room past the value (the native NUL) over-allocates by it.
+    return written === buffer.length ? buffer : buffer.slice(0, written);
+  }
+
+  /** Encrypts `plaintext` bound to `aad` into `value`, returning the value's length. `plaintext` is zeroed. */
+  encryptInto(plaintext: Uint8Array, value: Uint8Array, aad?: Uint8Array): number {
     const telemetry = HkdfGuardTelemetry.dataProtection;
-    return telemetry.withSpan(SpanNames.dataProtection.keyWrappedKeyEncrypt, (span) => {
-      telemetry.logSensitiveOperation(span, SpanNames.dataProtection.keyWrappedKeyEncrypt, {
-        [AttributeNames.plaintextLength]: plaintext.length, [AttributeNames.aadLength]: aad?.length ?? 0,
+    try {
+      return telemetry.withSpan(SpanNames.dataProtection.keyWrappedKeyEncrypt, (span) => {
+        quietly(() => span.setAttribute(AttributeNames.algorithm, this.#algorithmName));
+        telemetry.logSensitiveOperation(span, SpanNames.dataProtection.keyWrappedKeyEncrypt, {
+          [AttributeNames.plaintextLength]: plaintext.length, [AttributeNames.aadLength]: aad?.length ?? 0,
+        });
+        return this.provider.encrypt(plaintext, value, aad);
       });
-      if (this.checkDeadline()) {
-        wipe(plaintext); // the provider never sees it, so honor the contract here
-        throw new EncryptionLimitReachedError(this.deadline!.reason);
+    } catch (error) {
+      // The provider zeroes plaintext on every path it reaches; this covers a telemetry hook that
+      // threw before it was called.
+      wipe(plaintext);
+      if (error instanceof EncryptionLimitReachedError) {
+        const report = this.onEncryptionLimitReached;
+        if (report !== undefined) quietly(() => report(error));
       }
-      const buffer = new Uint8Array(this.provider.encryptedAllocationLength(plaintext.length));
-      const written = this.provider.encrypt(plaintext, buffer, aad);
-      // Providers that size exactly (AES-GCM) need no trim; others may over-allocate.
-      return written === buffer.length ? buffer : buffer.slice(0, written);
-    });
+      throw error;
+    }
   }
 
-  /**
-   * Checks the deadline against the clock, announcing a warning or expiry the first time each is
-   * reached; returns whether this key has stopped encrypting. A throwing callback is ignored, so a
-   * faulty logger never decides whether a value is encrypted. @internal Also called by buildKeyRing,
-   * so a current key file nearing or past its age is reported at startup.
-   */
-  checkDeadline(now = Date.now()): boolean {
-    const deadline = this.deadline;
-    if (deadline === undefined) return false;
-    if (now >= deadline.refuseAt) {
-      if (!this.#expired) {
-        this.#expired = this.#warned = true;
-        try { deadline.onExpired?.(); } catch { /* see above */ }
-      }
-      return true;
-    }
-    if (now >= deadline.warnAt && !this.#warned) {
-      this.#warned = true;
-      try { deadline.onWarning?.(); } catch { /* see above */ }
-    }
-    return false;
+  valueBufferLength(plaintextLength: number): number {
+    return this.provider.valueBufferLength(plaintextLength);
   }
 
-  /** Decrypts `ciphertext` encrypted with the same `aad` into `result`, returning the bytes written. Never limited by the deadline. */
-  decrypt(ciphertext: Uint8Array, result: Uint8Array, aad?: Uint8Array): number {
+  /** An upper bound on the plaintext in a value of `valueLength` bytes. */
+  maxPlaintextLength(valueLength: number): number {
+    return this.provider.maxPlaintextLength(valueLength);
+  }
+
+  /** Decrypts `value`, encrypted with the same `aad`, into `result`, returning the bytes written. */
+  decrypt(value: Uint8Array, result: Uint8Array, aad?: Uint8Array): number {
     const telemetry = HkdfGuardTelemetry.dataProtection;
     return telemetry.withSpan(SpanNames.dataProtection.keyWrappedKeyDecrypt, (span) => {
+      quietly(() => span.setAttribute(AttributeNames.algorithm, this.#algorithmName));
       telemetry.logSensitiveOperation(span, SpanNames.dataProtection.keyWrappedKeyDecrypt, {
-        [AttributeNames.ciphertextLength]: ciphertext.length, [AttributeNames.aadLength]: aad?.length ?? 0,
+        [AttributeNames.valueLength]: value.length, [AttributeNames.aadLength]: aad?.length ?? 0,
       });
-      return this.provider.decrypt(ciphertext, result, aad);
+      return this.provider.decrypt(value, result, aad);
     });
   }
 
