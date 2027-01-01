@@ -198,7 +198,8 @@ function routed(path: string): string {
   } catch {
     // Not percent-encoding Vault would read: compared as it is.
   }
-  return decoded.replace(/\/{2,}/g, '/').replace(/\/+$/, '');
+  // Once repeated slashes are one, at most one trails.
+  return decoded.replace(/\/{2,}/g, '/').replace(/\/$/, '');
 }
 
 // The path is sys/wrapping/unwrap's or rewrap's, or cubbyhole/response's, under any prefix.

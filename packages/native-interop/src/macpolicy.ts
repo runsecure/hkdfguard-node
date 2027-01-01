@@ -181,11 +181,17 @@ export const MAC_ALLOWED_DYLD_PREFIX = 'DYLD_PRINT_';
  * keeps that code out.
  */
 export function macRefuseShadowing(environment: Readonly<Record<string, string | undefined>>): void {
-  for (const name of Object.keys(environment).sort()) {
+  for (const name of Object.keys(environment).sort(byCodeUnits)) {
     if (name.startsWith('DYLD_') && !name.startsWith(MAC_ALLOWED_DYLD_PREFIX) && (environment[name] ?? '') !== '') {
       throw new UntrustedError(`${name} is set, so dyld may inject code into this process or substitute a library the HkdfGuard native library uses; refusing to load it. Unset ${name}.`);
     }
   }
+}
+
+// Ordinal order, UTF-16 code unit by code unit: the same on every machine, unlike localeCompare.
+function byCodeUnits(a: string, b: string): number {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
 }
 
 /** Requires that the file dyld reports having loaded (null: no probe export, or dyld can't say) is the verified one. */

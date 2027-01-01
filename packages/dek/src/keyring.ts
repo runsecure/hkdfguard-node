@@ -33,13 +33,22 @@ function isClosable(value: unknown): value is Closable {
   return typeof (value as Closable | undefined)?.close === 'function';
 }
 
+// Assigned by KeyRing's static block, the only code outside its methods that can reach #rotation.
+let readRotation: (ring: KeyRing) => Rotation | undefined;
+let writeRotation: (ring: KeyRing, rotation: Rotation | undefined) => void;
+
 /**
  * A ring's rotation, if it has one. @internal For buildKeyRing and the package's tests; not exported
  * from the package, so code handed a ring can't stop or drive its rotation.
  */
-export let rotationOf: (ring: KeyRing) => Rotation | undefined;
+export function rotationOf(ring: KeyRing): Rotation | undefined {
+  return readRotation(ring);
+}
+
 /** Sets a ring's rotation. @internal As {@link rotationOf}. */
-export let setRotation: (ring: KeyRing, rotation: Rotation | undefined) => void;
+export function setRotation(ring: KeyRing, rotation: Rotation | undefined): void {
+  writeRotation(ring, rotation);
+}
 
 /**
  * Tracks data encryption keys by version. The highest registered version is the current one,
@@ -76,8 +85,8 @@ export class KeyRing implements KeyRingContract {
   #rotation: Rotation | undefined;
 
   static {
-    rotationOf = (ring) => ring.#rotation;
-    setRotation = (ring, rotation) => {
+    readRotation = (ring) => ring.#rotation;
+    writeRotation = (ring, rotation) => {
       ring.#rotation = rotation;
     };
   }

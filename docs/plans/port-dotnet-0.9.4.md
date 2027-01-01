@@ -101,7 +101,8 @@ provisioned host at every step that touches native code.
 **Status (2026-12-21): done, committed.**
 - L7/L8: recovered from the saved source diff, and its tests and docs rewritten. 18 writer tests
   and 2 resolver tests fail without the source change.
-- Corpus: `packages/dek/src/compatibility/corpus-node-0.9.2.json` (25 entries) was generated at
+- Corpus: `packages/dek/src/compatibility/corpus-node-0.9.2.json` (25 entries; now in
+  `packages/dek/testdata/compatibility/`) was generated at
   `4613951` and the generator deleted. `corpus-dotnet-0.9.2.json` was copied beside it. Both read
   back in `compatibility.test.ts` (102 tests).
 - Vectors: `packages/cryptoprovider-aesgcm256/src/vectors/` (native-linux `e36006e`).

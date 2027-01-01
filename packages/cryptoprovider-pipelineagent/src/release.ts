@@ -122,7 +122,7 @@ function text(entry: Record<string, unknown>, name: string): string {
 
 function time(entry: Record<string, unknown>, name: string): Date {
   const value = entry[name];
-  const date = new Date(typeof value === 'number' && Number.isSafeInteger(value) ? value * 1000 : NaN);
+  const date = new Date(typeof value === 'number' && Number.isSafeInteger(value) ? value * 1000 : Number.NaN);
   if (Number.isNaN(date.getTime())) throw new Error(`manifest.json has no time '${name}' where it should.`);
   return date;
 }

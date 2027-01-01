@@ -15,7 +15,7 @@ import { KeyRing } from './keyring.js';
  * from hkdfguard-dotnet). Every value must read back to its plaintext through a ring holding the
  * corpus DEK: pipeline values through the protector bound to configurationPurpose(key), which is
  * what encrypted configuration reads them with; protector values through createProtector(name).
- * The files are never edited. When the API changes, this test changes with it and the values stay.
+ * The files, in testdata/compatibility, hold made-up plaintexts and no real credential, and are never edited. When the API changes, this test changes with it and the values stay.
  */
 
 interface CorpusEntry {
@@ -36,7 +36,7 @@ interface Corpus {
   entries: CorpusEntry[];
 }
 
-const corpusDirectory = join(__dirname, '..', 'src', 'compatibility');
+const corpusDirectory = join(__dirname, '..', 'testdata', 'compatibility');
 const load = (file: string): Corpus => JSON.parse(readFileSync(join(corpusDirectory, file), 'utf8')) as Corpus;
 
 function ringFor(corpus: Corpus, version: number): KeyRing {

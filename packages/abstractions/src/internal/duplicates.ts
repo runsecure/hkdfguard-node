@@ -12,8 +12,10 @@ export function duplicateJsonMember(document: string): string | undefined {
   // One entry per open container: the names an object has had so far, or undefined for an array.
   const open: (Set<string> | undefined)[] = [];
   let expectingName = false;
-  for (let i = 0; i < document.length; i++) {
-    switch (document.charCodeAt(i)) {
+  let next = 0;
+  while (next < document.length) {
+    const start = next++;
+    switch (document.charCodeAt(start)) {
       case 0x7b: // {
         open.push(new Set());
         expectingName = true;
@@ -31,11 +33,12 @@ export function duplicateJsonMember(document: string): string | undefined {
         expectingName = true;
         break;
       case 0x22: { // "
-        const start = i;
-        for (i++; document.charCodeAt(i) !== 0x22; i++) if (document.charCodeAt(i) === 0x5c) i++;
+        // To the closing quote, a backslash taking the character after it along; then past it.
+        while (document.charCodeAt(next) !== 0x22) next += document.charCodeAt(next) === 0x5c ? 2 : 1;
+        next++;
         const names = open[open.length - 1];
         if (expectingName && names !== undefined) {
-          const name = JSON.parse(document.slice(start, i + 1)) as string;
+          const name = JSON.parse(document.slice(start, next)) as string;
           if (names.has(name)) return name;
           names.add(name);
         }

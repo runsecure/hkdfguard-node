@@ -99,13 +99,19 @@ export function windowsKeyFileRoots(): { roots?: string[]; problem?: string } {
     return { roots: [`${drive}\\${WINDOWS_DEFAULT_KEY_ROOT_NAME}`] };
   }
   const line = query.stdout.split(/\r?\n/).find((l) => l.includes('KeyRootPaths'));
-  const match = line === undefined ? null : /KeyRootPaths\s+(REG_\w+)\s*(.*)$/.exec(line.trim());
+  const match = line === undefined ? null : /KeyRootPaths\s+(REG_\w+)(.*)/.exec(line.trim());
   if (match === null || match[1] !== 'REG_MULTI_SZ') {
     return { problem: 'HKLM\\Software\\Policies\\HkdfGuard\\KeyRootPaths is not a REG_MULTI_SZ, so the library refuses every key file (POLICY_INVALID).' };
   }
-  const roots = match[2]!.split('\\0').map((e) => e.trim().replaceAll('/', '\\').replace(/\\+$/, '')).filter((e) => e.length > 0);
+  const roots = match[2]!.split('\\0').map((e) => withoutTrailingBackslashes(e.trim().replaceAll('/', '\\'))).filter((e) => e.length > 0);
   return roots.length > 0 ? { roots }
     : { problem: 'HKLM\\Software\\Policies\\HkdfGuard\\KeyRootPaths lists no folder, so the library refuses every key file (POLICY_INVALID).' };
+}
+
+function withoutTrailingBackslashes(path: string): string {
+  let end = path.length;
+  while (end > 0 && path[end - 1] === '\\') end--;
+  return path.slice(0, end);
 }
 
 /**

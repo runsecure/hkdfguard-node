@@ -126,7 +126,8 @@ export class NativeSecretSource implements ProtectedReadOnlyCache {
     }
 
     const native = internals.native ?? installedNative;
-    if ((native.capabilities & NativeCapabilities.secrets) !== NativeCapabilities.secrets) {
+    const hasSecrets = (native.capabilities & NativeCapabilities.secrets) === NativeCapabilities.secrets;
+    if (!hasSecrets) {
       throw new UnsupportedPlatformError(noSecretsMessage(platform === 'linux'));
     }
     this.#native = native;

@@ -72,7 +72,8 @@ function resolveService(): Promise<{ service?: string; skipReason?: string }> {
     try {
       // A test host is a developer machine: on macOS its library may be the per-user install.
       allowMacUserInstall();
-      if ((HkdfGuardNative.capabilities & NativeCapabilities.aead) === 0) {
+      const canEncrypt = (HkdfGuardNative.capabilities & NativeCapabilities.aead) === NativeCapabilities.aead;
+      if (!canEncrypt) {
         throw new Error(`The installed native library (${HkdfGuardNative.libraryVersion ?? 'unknown version'}) can't encrypt: install 0.9.4 or later.`);
       }
     } catch (error) {

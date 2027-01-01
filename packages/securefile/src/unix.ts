@@ -350,7 +350,7 @@ export function parseMountinfo(text: string): MountEntry[] {
     if (fields.length < 7 || separator < 0 || fields.length < separator + 4) continue;
     mounts.push({
       device: fields[2]!,
-      mountPoint: fields[4]!.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8))),
+      mountPoint: fields[4]!.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8))),
       fstype: fields[separator + 1]!,
       superOptions: fields[separator + 3]!,
     });
