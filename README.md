@@ -202,7 +202,7 @@ interface; the `pipeline-*` writers use `pipeline`, which uses `cache` only for
 | `@runsecure/hkdfguard-integration-configurationresolver` | HkdfGuard.Integration.ConfigurationResolver | Resolves `${name}` templates from the protected caches |
 | `@runsecure/hkdfguard-options-certificate` | HkdfGuard.Options.Certificate | `CertificateOptions` (Windows store, macOS keychain, Linux OpenSSL provider, or a password-protected PKCS#12/PEM file) and `CertificateOptionsLoader`. Its own N-API add-on on Windows and macOS. Depends on `securefile` |
 
-0.9.4 removed `@runsecure/hkdfguard-keywrapping-awskms`, `-azurekeyvault`, `-googlekms` and
+0.9.5 removed `@runsecure/hkdfguard-keywrapping-awskms`, `-azurekeyvault`, `-googlekms` and
 `-hashicorpvault`, and renamed `@runsecure/hkdfguard-keywrapping-native-v1` to
 `@runsecure/hkdfguard-native-interop` and `@runsecure/hkdfguard-cryptoprovider-aesgcm256` to
 `@runsecure/hkdfguard-cryptoprovider-managed`. See the [release notes](docs/release-notes.md).

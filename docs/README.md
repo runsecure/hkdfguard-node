@@ -27,7 +27,7 @@ protected caches: see [Resolve configuration templates](how-to/resolve-configura
 **Calling Vault's API** from Node (logging in, managing engines, policies, PKI): see
 [Call Vault's API with the HashiCorp Vault client](how-to/use-hashicorp-vault-client.md).
 
-**What's in this release:** see the [release notes](release-notes.md) for 0.9.4's contents and
+**What's in this release:** see the [release notes](release-notes.md) for 0.9.5's contents and
 what a host needs.
 
 **Porting from another HkdfGuard library:** the same pages exist in `hkdfguard-dotnet/docs`, with
@@ -61,7 +61,7 @@ deployment serves them all.
 | Explanation | Key hierarchy: KEK, wrapped DEK, native sessions, algorithms | Planned (see the README's *Key concepts*) |
 | Explanation | Threat model and fail-closed behavior | Planned |
 | Explanation | How the native library is verified before loading | Planned (see the README's *The native add-on* and the package comment of `native-interop`) |
-| Release notes | [Release notes](release-notes.md): what 0.9.4 contains, and what a host needs | Draft |
+| Release notes | [Release notes](release-notes.md): what 0.9.5 contains, and what a host needs | Draft |
 
 ## Conventions
 
