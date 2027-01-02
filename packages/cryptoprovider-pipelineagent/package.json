@@ -1,6 +1,6 @@
 {
   "name": "@runsecure/hkdfguard-cryptoprovider-pipelineagent",
-  "version": "0.9.4",
+  "version": "0.9.5",
   "description": "Encrypts a pipeline's secrets under a DEK held by the native hkdfguard-pipeline agent, never by the Node process (Linux), for HkdfGuard's secret pipeline writers.",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
@@ -28,8 +28,8 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@runsecure/hkdfguard-abstractions": "0.9.4",
-    "@runsecure/hkdfguard-dek": "0.9.4",
-    "@runsecure/hkdfguard-diagnostics": "0.9.4"
+    "@runsecure/hkdfguard-abstractions": "0.9.5",
+    "@runsecure/hkdfguard-dek": "0.9.5",
+    "@runsecure/hkdfguard-diagnostics": "0.9.5"
   }
 }

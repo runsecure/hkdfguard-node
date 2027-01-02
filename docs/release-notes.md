@@ -1,6 +1,6 @@
 # Release notes
 
-## 0.9.4 (pre-release)
+## 0.9.5 (pre-release)
 
 The native HkdfGuard libraries now do the encryption and decryption. On a host, every data
 encryption key (DEK) stays inside the native library, in protected memory, and Node never sees it
